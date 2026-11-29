@@ -170,6 +170,32 @@ describe("REST", () => {
     expect((await rest(s, "GET", "/v1/sandboxes", s.routerKey)).status).toBe(401);
   });
 
+  it("records which key made a sandbox, reports the GitHub run it belongs to, and answers a retried create with the same box", async () => {
+    const s = await setup();
+    const { rows: keys } = await s.f.db.query<{ id: string }>("SELECT id FROM api_keys WHERE scope = 'router'");
+    const send = () =>
+      fetch(`${s.url}/v1/sandboxes`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${s.routerKey}`, "idempotency-key": "run-7-1-test" },
+        body: JSON.stringify({ metadata: { "github.repository": "acme/app", "github.run_id": "7", secret: "stays home" } }),
+      });
+    const first = await send();
+    const again = await send();
+    expect([first.status, again.status]).toEqual([201, 200]);
+    const made = (await first.json()) as { id: string; metadata: Record<string, string> };
+    expect(((await again.json()) as { id: string }).id).toBe(made.id);
+    expect(s.fake.calls.filter((c) => c.op === "create")).toHaveLength(1);
+    expect(made.metadata["sandboxrouting.owner"]).toBe(`key:${keys[0]!.id}`);
+
+    // The dashboard's row carries the allowlisted keys only.
+    const { rows } = await s.f.db.query<{ metadata: Record<string, string> | string }>("SELECT metadata FROM sandboxes WHERE id = $1", [made.id]);
+    const reported = typeof rows[0]!.metadata === "string" ? JSON.parse(rows[0]!.metadata) : rows[0]!.metadata;
+    expect(reported).toEqual({ "sandboxrouting.owner": `key:${keys[0]!.id}`, "github.repository": "acme/app", "github.run_id": "7" });
+
+    const spoof = await rest(s, "POST", "/v1/sandboxes", s.routerKey, { metadata: { "sandboxrouting.owner": "session:x" } });
+    expect(spoof.status).toBe(400);
+  });
+
   it("refuses a create past the account's live limit", async () => {
     const s = await setup({ hosted: { maxLive: 1 } });
     expect((await rest(s, "POST", "/v1/sandboxes", s.routerKey, {})).status).toBe(201);

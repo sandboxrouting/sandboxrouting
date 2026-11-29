@@ -9,7 +9,7 @@ import type { Principal, ResolvedPlugins } from "../plugins.js";
 import { applyBatch } from "../ingest.js";
 import type { AccountCredentials } from "./credentials.js";
 import { PostgresLedger } from "./ledger.js";
-import { hostedAdapters, observeInto, providerSnapshots, SandboxRouter, toRouterConfig, type ProviderAdapter } from "./from-router.js";
+import { hostedAdapters, observeInto, OWNER_KEY, providerSnapshots, SandboxRouter, toRouterConfig, type ProviderAdapter } from "./from-router.js";
 
 export interface AccountRouterDeps {
   db: Db;
@@ -24,6 +24,28 @@ export interface AccountRouterDeps {
   now?: () => number;
   log: (msg: string, err?: unknown) => void;
 }
+
+/**
+ * Sandbox metadata the hosted router reports to the dashboard's tables: who made each sandbox,
+ * and the GitHub Actions run it belongs to. Nothing else a caller puts in metadata leaves the ledger.
+ */
+export const HOSTED_METADATA_KEYS = [
+  OWNER_KEY,
+  "github.repository",
+  "github.workflow_ref",
+  "github.run_id",
+  "github.run_attempt",
+  "github.job",
+  "github.ref",
+  "github.sha",
+] as const;
+
+/**
+ * Finished records stay in the ledger this long, then fold into monthly totals (which free
+ * tiers and budgets still read). Their history lives on in the dashboard's tables, so the
+ * ledger row a busy account rewrites on every write stays small.
+ */
+export const HOSTED_COMPACT_AFTER_DAYS = 3;
 
 /** Who the router acts for: a caller (its key is re-checked under the lock on every write), or the sweep. */
 export type Acting = { principal: Principal } | { sweep: true; accountId: string };
@@ -44,7 +66,7 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
     authorized:
       "principal" in acting ? async (q, account) => account.status === "active" && (await plugins.auth.stillAuthorized(acting.principal, q)) : undefined,
     afterWrite: async (q, data, report) => {
-      observeInto(report, data, now(), [], snapshots);
+      observeInto(report, data, now(), HOSTED_METADATA_KEYS, snapshots);
       const events = report.pending;
       report.pending = [];
       if (!events.length) return;
@@ -53,5 +75,8 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
     },
   });
 
-  return new SandboxRouter({ config, providers: adapters, ledger, env, maxLive: deps.maxLive, now });
+  // Each sandbox records the credential that made it. Every credential still sees the whole
+  // account (`sees` unset); a credential scoped to its own sandboxes passes `sees`.
+  const owner = "principal" in acting ? { owner: { tag: `${acting.principal.via}:${acting.principal.credentialId}` } } : {};
+  return new SandboxRouter({ config, providers: adapters, ledger, env, maxLive: deps.maxLive, now, compactAfterDays: HOSTED_COMPACT_AFTER_DAYS, ...owner });
 }

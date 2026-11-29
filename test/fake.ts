@@ -45,9 +45,12 @@ export function fakeProvider(o: FakeOpts): Fake {
       created.push(id);
       return { providerSandboxId: id };
     },
-    async exec(id, command) {
+    async exec(id, command, opts) {
       if (killed.includes(id)) throw Object.assign(new Error("sandbox not found"), { status: 404 });
-      return { stdout: `${id}: ${command}\n`, stderr: "", exitCode: command.startsWith("exit ") ? Number(command.slice(5)) : 0 };
+      // Like every adapter, it hands its output to the callbacks too.
+      const stdout = `${id}: ${command}\n`;
+      opts.onStdout?.(stdout);
+      return { stdout, stderr: "", exitCode: command.startsWith("exit ") ? Number(command.slice(5)) : 0 };
     },
     async readFile(id, path) {
       const data = files.get(`${id}:${path}`);

@@ -1,0 +1,47 @@
+// What a caller can do with a router, wherever it runs: in this process (`createRouter`, the
+// SandboxRouter class) or behind REST (`connectRouter`, src/client/). One definition; the CLI and
+// anyone who wants code that works with both write against these.
+
+import type { RouteAttempt } from "./errors.js";
+import type { ExecOptions, ExecResult, FileInfo, SandboxSpec } from "./types.js";
+import type { Plan } from "./policy.js";
+import type { CreateOptions, ProviderStatus, SandboxView, StrategyInfo } from "./router.js";
+
+/** A sandbox you hold: the same shape whatever provider, and whether the router is local or remote. */
+export interface SandboxHandle {
+  /** Router id (`sbr_…`). */
+  readonly id: string;
+  readonly provider: string;
+  readonly providerSandboxId: string;
+  /** How the router picked the provider. Empty for a sandbox you connected to, or a create that returned an existing one. */
+  readonly route: RouteAttempt[];
+  /** True when a create returned the sandbox its idempotency key had already made. */
+  readonly reused: boolean;
+  readonly commands: { run(command: string, opts?: ExecOptions): Promise<ExecResult> };
+  readonly files: {
+    read(path: string): Promise<string>;
+    readBytes(path: string): Promise<Uint8Array>;
+    write(path: string, content: string | Uint8Array): Promise<void>;
+    list(path?: string): Promise<FileInfo[]>;
+  };
+  info(): Promise<SandboxView | undefined>;
+  getUrl(port: number): Promise<string>;
+  setTimeout(timeoutSec: number): Promise<void>;
+  pause(): Promise<void>;
+  resume(timeoutSec?: number): Promise<void>;
+  kill(): Promise<void>;
+}
+
+/** The router's operations on sandboxes and routing, local or remote. Jobs are local only for now. */
+export interface RouterApi {
+  status(opts?: { refreshUsage?: boolean }): Promise<ProviderStatus[]>;
+  listStrategies(): Promise<StrategyInfo[]>;
+  plan(spec?: SandboxSpec): Promise<Plan>;
+  planAll(spec?: SandboxSpec): Promise<Record<string, Plan>>;
+  create(spec?: SandboxSpec, opts?: CreateOptions): Promise<SandboxHandle>;
+  connect(id: string): Promise<SandboxHandle>;
+  get(id: string): Promise<SandboxView | undefined>;
+  list(opts?: { all?: boolean }): Promise<SandboxView[]>;
+  kill(id: string): Promise<void>;
+  move(id: string, opts?: { workdir?: string; spec?: SandboxSpec }): Promise<SandboxHandle>;
+}

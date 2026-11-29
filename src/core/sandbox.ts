@@ -5,12 +5,13 @@
 import type { ExecOptions, ExecResult, FileInfo, ProviderAdapter } from "./types.js";
 import type { SandboxRouter, SandboxView } from "./router.js";
 import { classify, SandboxRouterError, type RouteAttempt } from "./errors.js";
+import type { SandboxHandle } from "./api.js";
 
 export const shellQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const UNSUPPORTED = Symbol("unsupported");
 const WRITE_CHUNK = 48 * 1024; // base64 bytes per exec call; keeps argv well under limits
 
-export class Sandbox {
+export class Sandbox implements SandboxHandle {
   readonly commands: { run: (command: string, opts?: ExecOptions) => Promise<ExecResult> };
   readonly files: {
     read: (path: string) => Promise<string>;

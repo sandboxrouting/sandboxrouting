@@ -32,7 +32,6 @@
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { checkCallerSpec, type SandboxRouter } from "../core/router.js";
-import { strategyNameFor } from "../core/config.js";
 import { classify, NoProviderAvailableError, SandboxRouterError, type ErrorKind } from "../core/errors.js";
 import type { JobManagerApi, JobRunOptions, JobSpec, JobView } from "../core/jobs/types.js";
 import type { SandboxSpec } from "../core/types.js";
@@ -206,16 +205,10 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
     if (resource === "providers" && method === "GET") {
       return send(res, 200, await router.status({ refreshUsage: url.searchParams.get("refresh") === "1" }));
     }
-    if (resource === "strategies" && method === "GET") {
-      const active = strategyNameFor(router.config);
-      return send(res, 200, router.strategies().map((s) => ({ name: s.name, description: s.description, active: s.name === active })));
-    }
+    if (resource === "strategies" && method === "GET") return send(res, 200, await router.listStrategies());
     if (resource === "route" && method === "POST") {
       const spec = await json<SandboxSpec>(req);
-      if (url.searchParams.get("compare") !== "1") return send(res, 200, await router.plan(spec));
-      // The same request under every strategy, so the request's own `strategy` doesn't matter.
-      const plans = await Promise.all(router.strategies().map((s) => router.plan({ ...spec, strategy: s.name })));
-      return send(res, 200, Object.fromEntries(plans.map((p) => [p.strategy, p])));
+      return send(res, 200, url.searchParams.get("compare") === "1" ? await router.planAll(spec) : await router.plan(spec));
     }
     if (resource === "sweep" && method === "POST") {
       const sandboxes = await router.sweep({ remote: true });

@@ -6,11 +6,17 @@
 //   const r = await sbx.commands.run("echo hi");
 //   await sbx.kill();
 //
+//   // The same operations on a router elsewhere (the hosted one, or `sbr serve`):
+//   const remote = await connectRouter({ url: "https://mcp.sandboxrouting.com", token: process.env.SBR_TOKEN });
+//
 //   // Work that survives a box dying or running out: see docs/routing.md.
 //   await router.jobs.run({ steps: [{ run: "make" }, { run: "make test" }] });
 
-export { SandboxRouter, createRouter, type RouterOptions, type ProviderStatus, type SandboxView } from "./core/router.js";
+export { SandboxRouter, createRouter, checkCallerSpec, type RouterOptions, type CreateOptions, type ProviderStatus, type SandboxView, type StrategyInfo } from "./core/router.js";
 export { Sandbox } from "./core/sandbox.js";
+export type { RouterApi, SandboxHandle } from "./core/api.js";
+export { connectRouter, RemoteRouter, RemoteSandbox, type ConnectOptions } from "./client/remote.js";
+export { staticToken, type Auth } from "./client/auth.js";
 export { loadConfig, parseConfig, configSchema, strategyNameFor, type RouterConfig, type ProviderConfig, type RoutingConfig, type JobPolicy } from "./core/config.js";
 export { FileLedger, MemoryLedger, type Ledger, type LedgerData, type ProviderMark, type HealthSample } from "./core/ledger.js";
 export { SandboxRouterError, NoProviderAvailableError, ConflictError, classify, type ErrorKind, type RouteAttempt } from "./core/errors.js";

@@ -20,6 +20,7 @@ import { Sandbox } from "./sandbox.js";
 import type { CheckpointStore } from "./jobs/types.js";
 import { FileCheckpointStore, MemoryCheckpointStore } from "./jobs/checkpoint.js";
 import { moveSandbox } from "./jobs/move.js";
+import type { RouterApi } from "./api.js";
 import { JobManager } from "./jobs/manager.js";
 
 export interface RouterOptions {
@@ -102,6 +103,12 @@ function idempotentHit(data: LedgerData, key: string, owner: string | undefined,
   return hit;
 }
 
+export interface StrategyInfo {
+  name: string;
+  description: string;
+  active: boolean;
+}
+
 export interface ProviderStatus {
   id: string;
   name: string;
@@ -138,7 +145,7 @@ export interface SandboxView {
 const DAY = 86_400_000;
 const until = (t: number | undefined) => (t === undefined ? {} : { until: t });
 
-export class SandboxRouter {
+export class SandboxRouter implements RouterApi {
   readonly config: RouterConfig;
   readonly ledger: Ledger;
   readonly checkpoints: CheckpointStore;
@@ -187,6 +194,18 @@ export class SandboxRouter {
   /** Every strategy this router knows, built-in and registered. */
   strategies(): RoutingStrategy[] {
     return this.registry.list();
+  }
+
+  /** Every strategy with its description, and whether it is the configured one. */
+  async listStrategies(): Promise<StrategyInfo[]> {
+    const active = strategyNameFor(this.config);
+    return this.strategies().map((s) => ({ name: s.name, description: s.description, active: s.name === active }));
+  }
+
+  /** The plan for one request under every strategy, by strategy name (the request's own `strategy` doesn't matter). */
+  async planAll(spec: SandboxSpec = {}): Promise<Record<string, Plan>> {
+    const plans = await Promise.all(this.strategies().map((s) => this.plan({ ...spec, strategy: s.name })));
+    return Object.fromEntries(plans.map((p) => [p.strategy, p]));
   }
 
   /** The strategy a request would use (its own `strategy`, else config). Throws if unknown. */

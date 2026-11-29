@@ -18,6 +18,7 @@ import type { CreateOptions, ProviderStatus, SandboxView, StrategyInfo } from ".
 import type { ExecOptions, ExecResult, FileInfo, SandboxSpec } from "../core/types.js";
 import { packageVersion } from "../version.js";
 import { authFromEnv, type Auth } from "./auth.js";
+import { withRunMetadata } from "./github.js";
 
 export interface ConnectOptions {
   /** Base URL, without /v1. Default: SBR_ROUTER_URL. */
@@ -74,6 +75,7 @@ export class RemoteRouter implements RouterApi {
   private readonly fetch: typeof fetch;
   private readonly attempts: number;
   private readonly retryDelayMs: number;
+  private readonly env: Record<string, string | undefined>;
 
   constructor(opts: ConnectOptions = {}) {
     const env = opts.env ?? process.env;
@@ -84,6 +86,7 @@ export class RemoteRouter implements RouterApi {
     this.fetch = opts.fetch ?? fetch;
     this.attempts = opts.attempts ?? 4;
     this.retryDelayMs = opts.retryDelayMs ?? 500;
+    this.env = env;
   }
 
   // ------------------------------------------------------------------ transport
@@ -171,7 +174,9 @@ export class RemoteRouter implements RouterApi {
     // Always a key: it is what makes retrying a create safe. The caller's, when it gave one, so
     // its own retries (a re-run step) are safe too.
     const key = opts.idempotencyKey ?? randomUUID();
-    const res = await this.request({ method: "POST", path: "/sandboxes", body: spec, headers: { "idempotency-key": key }, retry: "create" });
+    // Inside GitHub Actions, the run it belongs to, unless the spec says otherwise.
+    const body = { ...spec, metadata: withRunMetadata(spec.metadata, this.env) };
+    const res = await this.request({ method: "POST", path: "/sandboxes", body, headers: { "idempotency-key": key }, retry: "create" });
     const view = (await res.json()) as SandboxView & { route?: RouteAttempt[] };
     return this.handle(view, view.route ?? [], res.status === 200);
   }

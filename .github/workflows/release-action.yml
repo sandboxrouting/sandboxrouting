@@ -1,0 +1,78 @@
+# Publishes the GitHub Action when an action version tag (action-v1.0.0, …) is pushed. Its sources
+# live here in action/; workflows use it as sandboxrouting/action@v1, so this copies action.yml,
+# setup/, the bundles, README and LICENSE to the root of github.com/sandboxrouting/action, tags
+# that commit vX.Y.Z and moves the major tag vX to it.
+#
+# Each step checks what is already there and skips it, so re-running a failed release finishes
+# what the first run didn't instead of failing on what already went out.
+#
+# One-time setup: create github.com/sandboxrouting/action (public, empty), and store a token that
+# may push to it (a fine-grained token with Contents: read and write on that repository only, or a
+# GitHub App's) as the ACTION_REPO_TOKEN secret. Without the secret the publish step is skipped.
+name: Release action
+
+on:
+  push:
+    tags: ["action-v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-action
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Tag and action/package.json agree on the version
+        run: |
+          set -euo pipefail
+          v="$(node -p 'require("./action/package.json").version')"
+          test "action-v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME but action/package.json says $v"; exit 1; }
+
+      - run: npm ci
+      # The same checks as CI, through hushrun; the build fails if the committed bundles are stale.
+      - run: npm run lint -w action
+      - run: npm run typecheck -w action
+      - run: npm test -w action
+      - run: npm run build -w action
+
+      - name: Publish to sandboxrouting/action
+        env:
+          TOKEN: ${{ secrets.ACTION_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TOKEN}" ]; then echo "ACTION_REPO_TOKEN is not set; skipping"; exit 0; fi
+          v="$(node -p 'require("./action/package.json").version')"
+          major="v${v%%.*}"
+          src="$(git rev-parse HEAD)"
+          git clone --quiet "https://x-access-token:${TOKEN}@github.com/sandboxrouting/action.git" out
+          cd out
+          git config user.name "sandboxrouting release"
+          git config user.email "release@sandboxrouting.com"
+          if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then
+            echo "v$v is already published"
+          else
+            # The action repository holds exactly what a workflow runs: nothing else to drift.
+            find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+            cp ../action/action.yml ../action/README.md ../LICENSE .
+            mkdir -p setup
+            cp -R ../action/dist dist
+            cp ../action/setup/action.yml setup/
+            cp -R ../action/setup/dist setup/dist
+            git add -A
+            git commit --quiet --allow-empty -m "v$v from sandboxrouting/sandboxrouting@$src"
+            git tag "v$v"
+            git push --quiet origin HEAD "refs/tags/v$v"
+          fi
+          # The major tag follows the newest release of that major version.
+          git tag -f "$major" "v$v^{commit}"
+          git push --quiet --force origin "refs/tags/$major"

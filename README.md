@@ -394,6 +394,11 @@ Notes:
 | `azure-sandboxes` | `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, `AZURE_SANDBOX_GROUP`, `AZURE_REGION` + `AZURE_ACCESS_TOKEN` or `AZURE_TENANT_ID`/`AZURE_CLIENT_ID`/`AZURE_CLIENT_SECRET` | REST management.{region}.azuredevcompute.io |
 | `docker` | none (`SBR_DOCKER=0` turns it off) | `docker` CLI |
 
+Any of these variables can hold a 1Password secret reference instead of the key
+(`E2B_API_KEY=op://Sandbox/E2B/credential`). The router reads it with the 1Password CLI or SDK
+just before calling that provider, and never stores it. A sandbox's `env` takes references too.
+See [docs/1password.md](docs/1password.md).
+
 `npm install sandboxrouting` is all every provider needs but four: the adapters speak each
 provider's HTTP, Connect, gRPC or WebSocket API themselves, with no provider SDK installed.
 The four still marked "SDK" in the table load an SDK that is an optional peer dependency,
@@ -555,7 +560,8 @@ running at once agree on what is live and what is spent.
 `strategies()`, `registerStrategy(s)`, and `jobs` (`run`, `submit`, `resume`, `get`, `list`,
 `cancel`, `workspace`, `sweep`). A sandbox has:
 
-- `commands.run(cmd, {cwd, env, timeoutSec, onStdout, onStderr})`
+- `commands.run(cmd, {cwd, env, timeoutSec, onStdout, onStderr})`: `env` values may be `op://`
+  references; values resolved by the router are masked as `***` in the output
 - `files.read`, `files.readBytes`, `files.write`, `files.list`
 - `getUrl(port)`, `setTimeout(sec)`, `pause()`, `resume()`, `kill()`
 
@@ -577,6 +583,8 @@ sbr kill "$id"
 sbr job run --step "make" --step "make test"   # steps that survive losing a box
 sbr job status <job-id>       # where it ran, why it moved, how each step ended
 sbr job download <job-id>     # the final workdir, as a .tgz
+sbr run --env OPENAI_API_KEY=op://Sandbox/OpenAI/credential -- python3 agent.py  # from 1Password
+sbr secrets Sandbox OpenAI    # an item's fields and their op:// references (never values)
 ```
 
 **REST API:** `sbr serve --port 8787`. Set `serverToken` in config (or `SBR_SERVER_TOKEN`)
@@ -584,7 +592,7 @@ to require `Authorization: Bearer …`. The endpoints are listed at the top of
 [src/server/http.ts](src/server/http.ts): `POST /v1/sandboxes`,
 `POST /v1/sandboxes/{id}/exec`, `GET|PUT /v1/sandboxes/{id}/files?path=`,
 `GET /v1/providers`, `POST /v1/route[?compare=1]`, `GET /v1/strategies`,
-`POST /v1/sandboxes/{id}/move`, and the jobs: `POST /v1/jobs` (202 with the job's id; `?wait=1`
+`POST /v1/sandboxes/{id}/move`, `GET /v1/secrets` (1Password references callers may use), and the jobs: `POST /v1/jobs` (202 with the job's id; `?wait=1`
 to wait for the end), `GET /v1/jobs[/{id}]`, `POST /v1/jobs/{id}/resume|cancel`,
 `GET /v1/jobs/{id}/workspace`. Every 5 minutes the server reconciles with the providers,
 reaps boxes left behind by finished jobs, and resumes orphaned jobs. `POST /v1/sweep` does it
@@ -592,7 +600,8 @@ on demand and returns `{ sandboxes, jobs }`.
 
 **MCP server:** `sbr mcp` (stdio). Its tools are `list_providers`, `list_strategies`,
 `create_sandbox`, `run_command`, `read_file`, `write_file`, `list_files`, `get_url`,
-`set_timeout`, `move_sandbox`, `list_sandboxes`, `kill_sandbox`, and for jobs `run_job`,
+`set_timeout`, `move_sandbox`, `list_sandboxes`, `kill_sandbox`, `list_secret_refs` (1Password
+references an agent can pass in `env`, never values), and for jobs `run_job`,
 `job_status`, `list_jobs`, `resume_job` and `cancel_job`. `run_job` waits up to `waitSec`,
 then returns the job's id to poll with `job_status`. For Claude Code:
 
@@ -644,6 +653,10 @@ Every field is optional. See [sandboxrouting.example.json](sandboxrouting.exampl
 ```
 
 `routing` also takes `weights` for `balanced`, `circuitBreaker` settings, and
+`secrets` says how 1Password references (`op://…`) are read (the `op` CLI or `@1password/sdk`),
+how long values are cached, which references callers may use (`allow`) and whether output is
+masked: see [docs/1password.md](docs/1password.md).
+
 `activeCpuShare`, the expected busy share of the vCPUs used to rank providers that bill only
 active CPU (default 0.3). A provider's `pricing` override takes `vcpuSecondUsd`,
 `gibSecondUsd`, `sandboxSecondUsd`, `billing` (`"wall"` or `"active-cpu"`) and
@@ -707,8 +720,13 @@ API under `/v1` (no jobs: they need a process that stays up), to router keys mad
 page. Each request runs a router for that account alone: the providers it saved keys for (the
 audited list on the Provider keys page), its Routing config, and a ledger in Postgres whose every
 write updates the dashboard in the same transaction. Its MCP server adds `list_connections`,
-`connect_provider`, `remove_provider`, `get_config` and `set_config`. Every outgoing connection
-goes through a guard that refuses private, loopback, link-local and metadata addresses.
+`connect_provider`, `remove_provider`, `get_config` and `set_config`, and `onepassword_status`,
+`connect_1password` and `remove_1password`. With a 1Password service-account token saved on the
+Provider keys page (or sent per request in an `X-1Password-Token` header, never stored), provider
+keys can be saved as `op://` references and sandboxes' env can hold them: the hosted router keeps
+the token instead of your keys ([docs/1password.md](docs/1password.md#the-hosted-router)). Every
+outgoing connection goes through a guard that refuses private, loopback, link-local and metadata
+addresses.
 
 Nothing has to run in the background: whatever changes with time (a sandbox past its deadline,
 a mark that lapsed, a job whose runner stopped) is worked out when the dashboard reads it, with

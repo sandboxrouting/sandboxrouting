@@ -19,7 +19,7 @@ export const ONEPASSWORD_ENTRY: CatalogEntry = {
       kind: "secret",
       label: "Service account token",
       required: true,
-      help: "Starts with ops_. Make one for a vault you keep for this (Developer > Service accounts), read access is enough. Then a provider key, or a sandbox's env, can be a reference like op://Vault/Item/credential.",
+      help: "Starts with ops_. Make a service account in 1Password with read access to a vault you keep for this. Then a provider key, or a sandbox's env, can be a reference like op://Vault/Item/credential.",
     },
   ],
 };

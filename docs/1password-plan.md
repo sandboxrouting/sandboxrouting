@@ -1,6 +1,8 @@
 # 1Password integration: research and plan
 
-Status: proposal, nothing built yet. Written 2026-11-29.
+Status: phases 0–3 are built (2026-11-29); phase 4 waits on 1Password. How to use it:
+[docs/1password.md](1password.md). Where the build differs from this plan, it says so below
+("Built:").
 
 People already use 1Password to get secrets to agents running in sandboxes. This plan covers two
 asks:
@@ -25,11 +27,10 @@ MCP server) and on the hosted router (Cloud Run and Postgres).
 
 Two problems exist today, with or without 1Password:
 
-- **Job env is stored in plain text.** `JobSpec` is kept whole in the ledger
-  (`~/.sandboxrouting/ledger.json`, or `router_ledgers` on the hosted router), and
-  `GET /v1/jobs/{id}` and `job_status` hand it back. A secret passed to a job stays on disk and can
-  be read back through the API. `SECURITY.md` counts "keys leaking into … ledger files" as in
-  scope.
+- **Job env is stored as given.** `JobSpec` is kept whole in the ledger
+  (`~/.sandboxrouting/ledger.json`, written with mode 0600; the hosted router has no jobs), so a
+  secret passed to a job stays on disk. *Correction:* an earlier draft said `GET /v1/jobs/{id}`
+  and `job_status` return it. They don't: `JobView` has no spec.
 - **Secrets pass through the model.** For an MCP agent to give a sandbox `OPENAI_API_KEY`, the
   value has to sit in the agent's context. 1Password's own guidance is the opposite: keep values
   out of the model's context and inject them at runtime.
@@ -138,6 +139,9 @@ Config (`sandboxrouting.json`):
   (`ctxFor`), so only providers that are about to be used cost a lookup.
 - `isConfigured` treats a reference as present. If resolving fails, we set an `auth` mark on the
   provider with the reason, and routing fails over the way it does for a bad key today.
+  *Built:* a 1Password rate limit marks `rate_limit` instead. `providers.<id>.env` in config was
+  left out: on the hosted router it would be a way to set host variables, and env references
+  already cover it.
   `sbr providers` / `list_providers` show "key from 1Password (op://…)" and any resolve error.
 - **No code needed, from day one:** document
   `claude mcp add sandboxes -- op run --env-file ~/.sandboxrouting/.env -- npx -y sandboxrouting mcp`
@@ -165,9 +169,9 @@ now to ideal:
   us holding anything; the cost is the token sitting in their MCP config.
 - Schema: a new `secret_sources` table (account, kind `onepassword`, sealed token, `version`,
   hints such as the last 4 characters and the service account's name), plus a way for
-  `provider_credentials` to hold references. Either a `refs jsonb` column next to `ciphertext`, or
-  references stored inside the sealed JSON. The column is better: the dashboard can show
-  references, and saving them doesn't need a seal.
+  `provider_credentials` to hold references. *Built:* references sit in the sealed JSON like any
+  value, and the hints show a reference in full. That needed no schema change to
+  `provider_credentials`.
 - `AccountCredentials.env()` resolves references through an `SdkResolver` per account. The cache
   key adds the source's version and a hash of the references. Cache resolved values for **15 min**
   to fit Teams' and Individual's daily limits. With N Cloud Run instances, multiply the cost: about
@@ -179,7 +183,10 @@ now to ideal:
   - (b) Can one process hold clients for many tokens with no state shared between them?
   - (c) What does its WASM core cost in memory per client?
 
-  This is a spike, not an assumption.
+  This is a spike, not an assumption. *Built:* (a) the SDK's WASM core calls the global `fetch`,
+  so the egress guard applies; (b) each token gets its own client, and each account its own
+  `Secrets` (cache and masking); (c) not measured, so at most 200 connections are kept in
+  memory.
 
 **H2: workload identity / Credential Broker (phase 4, Business customers, after GA).**
 The customer's admin trusts our Cloud Run service's Google OIDC identity as a Generic OIDC
@@ -208,10 +215,9 @@ timeline. Registering an OAuth client needs a 1Password Business account on our 
   job loads every variable in a 1Password Environment (`environments.getVariables`). This is
   simpler than listing references when a project already keeps an Environment.
 - **Jobs store references, not values.** The job spec in the ledger keeps the reference. Each new
-  box a job moves to resolves it again, which also picks up a key rotated mid-job. Separately,
-  **fix the existing leak**: a *literal* value in `JobSpec.env` shouldn't be persisted or returned
-  by `GET /v1/jobs/{id}` / `job_status`. Return names with values masked, and keep the values only
-  in the running process. If that's too limiting for resume, document that resume needs references.
+  box a job moves to resolves it again, which also picks up a key rotated mid-job. *Built:* literal
+  values stay as they were (a 0600 file, needed to resume elsewhere; never returned by the API),
+  and the docs recommend references.
 - **Masking.** A resolved value that shows up in `stdout`, `stderr` or an error we return (REST,
   MCP, job history) is replaced with `***`, as GitHub Actions does. It is a seatbelt, not a
   boundary: base64 or a split string gets through. Say so in the docs.
@@ -242,9 +248,9 @@ timeline. Registering an OAuth client needs a 1Password Business account on our 
 ## 5. Open questions and decisions
 
 1. **H1 stored token vs H1b header-only on the hosted router.** Recommendation: build both. Saved
-   is what most people want; header-only is for those who want us to hold nothing.
+   is what most people want; header-only is for those who want us to hold nothing. *Built: both.*
 2. **SDK as an optional peer (14 MB WASM) vs CLI only.** Recommendation: both locally, SDK on the
-   hosted router (no CLI on Cloud Run).
+   hosted router (no CLI on Cloud Run). *Built: as recommended. The SDK is a dependency of back.*
 3. **Partner outreach.** Someone needs to contact 1Password about the OAuth / Credential Broker
    env-var preview, since H3 is the only way to stop holding any secret. Do we have, or want, a
    Business account for OAuth client registration?

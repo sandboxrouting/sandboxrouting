@@ -23,7 +23,7 @@ Usage:
   sbr route --compare [spec flags]   the plan under every strategy
   sbr create [spec flags]            create a sandbox; prints its id
   sbr run [spec flags] -- <command>  create, run one command, kill (exit code passes through)
-  sbr exec <id> -- <command>         run a command in a sandbox
+  sbr exec <id> [--env K=V] -- <cmd> run a command in a sandbox
   sbr move <id> [--workdir <dir>]    copy its workdir (default $HOME/work) to a new box routed by
                                      the spec flags, then kill the old one; prints the new id
   sbr ls [--all]                     sandboxes the router created
@@ -46,6 +46,9 @@ Usage:
   sbr sweep                          reconcile with providers (close what's gone) and reap boxes
                                      left behind by jobs
   sbr reset <provider>               clear quota/rate-limit/auth marks on a provider
+  sbr secrets [vault] [item]         1Password vaults, a vault's items, or an item's fields, with
+                                     their op:// references (never values); needs
+                                     secrets.onepassword.allow in config
   sbr serve [--port 8787]            REST API; every 5 minutes it also resumes orphaned jobs
   sbr mcp                            MCP server over stdio
   sbr --version                      the installed version
@@ -56,6 +59,8 @@ Spec flags:
   --avoid <id>      (repeatable) last in its lane
   --image <ref>     OCI image                  --template <provider>=<name>
   --cpu <n>  --memory <MiB>  --timeout <sec>   --env KEY=VALUE (repeatable)
+  --env-from <id>   (repeatable) every variable of a 1Password Environment (--env overrides)
+                    A value may be a 1Password reference: --env OPENAI_API_KEY=op://Dev/OpenAI/credential
   --needs <cap>     ports|pause|customImage|gpu|snapshot|fileList|extendTimeout
   --strategy <name> how to rank providers (see sbr strategies)
   --min-isolation <level>  container|gvisor|microvm|vm; weaker or unknown is skipped
@@ -102,6 +107,7 @@ const { values, positionals } = parseOrExit(() => parseArgs({
     memory: { type: "string" },
     timeout: { type: "string" },
     env: { type: "string", multiple: true },
+    "env-from": { type: "string", multiple: true },
     needs: { type: "string", multiple: true },
     strategy: { type: "string" },
     "min-isolation": { type: "string" },
@@ -126,15 +132,16 @@ const { values, positionals } = parseOrExit(() => parseArgs({
 
 const out = (v: unknown) => console.log(typeof v === "string" ? v : JSON.stringify(v, null, 2));
 
+const kv = (list: string[] | undefined) =>
+  Object.fromEntries(
+    (list ?? []).map((s) => {
+      const i = s.indexOf("=");
+      if (i < 1) throw new Error(`expected KEY=VALUE, got "${s}"`);
+      return [s.slice(0, i), s.slice(i + 1)];
+    }),
+  );
+
 function spec(): SandboxSpec {
-  const kv = (list: string[] | undefined) =>
-    Object.fromEntries(
-      (list ?? []).map((s) => {
-        const i = s.indexOf("=");
-        if (i < 1) throw new Error(`expected KEY=VALUE, got "${s}"`);
-        return [s.slice(0, i), s.slice(i + 1)];
-      }),
-    );
   return {
     providers: values.provider,
     exclude: values.exclude,
@@ -144,6 +151,7 @@ function spec(): SandboxSpec {
     memoryMiB: values.memory ? Number(values.memory) : undefined,
     timeoutSec: values.timeout ? Number(values.timeout) : undefined,
     env: values.env ? kv(values.env) : undefined,
+    envFrom: values["env-from"]?.map((environment) => ({ onepassword: { environment } })),
     needs: values.needs as Capability[] | undefined,
     strategy: values.strategy,
     avoid: values.avoid,
@@ -281,6 +289,7 @@ async function main(router: SandboxRouter): Promise<number> {
       if (!after.length) throw new Error("usage: sbr exec <id> -- <command>");
       const sbx = await router.connect(need(a1, "sandbox id"));
       const r = await sbx.commands.run(after.join(" "), {
+        env: values.env ? kv(values.env) : undefined,
         onStdout: (s) => process.stdout.write(s),
         onStderr: (s) => process.stderr.write(s),
       });
@@ -369,6 +378,16 @@ async function main(router: SandboxRouter): Promise<number> {
       const sandboxes = await router.sweep({ remote: true });
       // Not resumeOrphans: this process exits right away, so it can't drive them.
       out({ sandboxes, jobs: await router.jobs.sweep() });
+      return 0;
+    }
+    case "secrets": {
+      const listing = await router.secrets.list({ ...(a1 ? { vault: a1 } : {}), ...(a2 ? { item: a2 } : {}) });
+      if (values.json) return out(listing), 0;
+      const rows: string[][] = [];
+      if (listing.vaults) rows.push(["VAULT", "ID"], ...listing.vaults.map((v) => [v.title, v.id]));
+      if (listing.items) rows.push(["ITEM", "CATEGORY", "REFERENCE"], ...listing.items.map((i) => [i.title, i.category ?? "", i.ref]));
+      if (listing.fields) rows.push(["FIELD", "TYPE", "REFERENCE"], ...listing.fields.map((f) => [f.section ? `${f.section}/${f.title}` : f.title, f.type ?? "", f.ref]));
+      out(rows.length > 1 ? table(rows) : "nothing you may use here");
       return 0;
     }
     case "reset":

@@ -16,7 +16,13 @@ export interface SandboxSpec {
   memoryMiB?: number;
   /** Lifetime in seconds before the provider stops it. Default 300. */
   timeoutSec?: number;
+  /**
+   * The sandbox's environment. A value may be a secret reference (`op://vault/item/field`): the
+   * router resolves it just before the provider call, and only the provider sees the value.
+   */
   env?: Record<string, string>;
+  /** Whole sets of variables to start from, e.g. a 1Password Environment. `env` overrides them. */
+  envFrom?: EnvSource[];
   /** Free-form labels. The router adds `sandboxrouting.id`. */
   metadata?: Record<string, string>;
   /** Capabilities the sandbox must have; providers lacking one are skipped. */
@@ -47,6 +53,9 @@ export interface SandboxSpec {
   os?: SandboxOS;
 }
 
+/** A set of variables kept elsewhere: a 1Password Environment, by its id. */
+export type EnvSource = { onepassword: { environment: string } };
+
 /** Operating systems a provider can run. Providers are `linux` unless their info says otherwise. */
 export type SandboxOS = "linux" | "macos";
 export const SANDBOX_OS: readonly SandboxOS[] = ["linux", "macos"];
@@ -72,6 +81,7 @@ export type Capability =
 
 export interface ExecOptions {
   cwd?: string;
+  /** Variables for this command; a value may be a secret reference (`op://…`). */
   env?: Record<string, string>;
   timeoutSec?: number;
   onStdout?: (chunk: string) => void;

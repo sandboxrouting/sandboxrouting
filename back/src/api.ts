@@ -216,6 +216,11 @@ export interface CredentialsView extends Timed {
   /** Saving keys is set up on this server (SBR_KMS_KEY or SBR_SECRETS_KEY). */
   enabled: boolean;
   providers: (CatalogEntry & { connection: ConnectionView })[];
+  /**
+   * The account's 1Password connection: a service-account token the hosted router reads secret
+   * references (op://…) with, in provider keys and sandbox env. PUT/DELETE /v1/onepassword.
+   */
+  onepassword: CatalogEntry & { connection: ConnectionView };
 }
 
 /** PUT/DELETE /v1/credentials/:provider: the row as it is now (on 409 too, so the caller can show it). */

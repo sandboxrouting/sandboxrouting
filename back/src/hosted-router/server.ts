@@ -2,13 +2,17 @@
 // sign-in), builds that account's router (account.ts), answers, and keeps nothing:
 //
 //   POST /mcp                      MCP over streamable HTTP, stateless: the router's sandbox tools
-//                                  (not jobs) plus list_connections, connect_provider,
-//                                  remove_provider, get_config and set_config
+//                                  (not jobs; list_secret_refs with a 1Password connection) plus
+//                                  list_connections, connect_provider, remove_provider,
+//                                  connect_1password, remove_1password, get_config and set_config
 //   /v1/…                          the router's REST API (src/server/http.ts), without /v1/jobs
 //   POST /internal/sweep           sweep token: reconciles every account with sandboxes that may
 //                                  still be running (deadlines the provider doesn't enforce, boxes
 //                                  the ledger closed but the provider still runs)
 //   GET  /health                   checks the database
+//
+// /mcp and /v1 take an X-1Password-Token header: a service-account token used for that request
+// instead of the account's saved one, and never stored.
 //
 // Nothing runs between requests: Cloud Scheduler calls the sweep.
 
@@ -19,9 +23,11 @@ import { sameSecret } from "../keys.js";
 import { resolvePlugins, type BackPlugins, type Principal, type ResolvedPlugins } from "../plugins.js";
 import type { SecretBox } from "../secrets.js";
 import { AccountCredentials } from "./credentials.js";
+import { AccountSecrets } from "./onepassword.js";
+import { ONEPASSWORD_HEADER } from "../hosted.js";
 import { accountRouter, type AccountRouterDeps } from "./account.js";
 import { registerVaultTools } from "./tools.js";
-import { createMcpServer, handleRequest, type ProviderAdapter } from "./from-router.js";
+import { createMcpServer, handleRequest, type OpSdkOptions, type ProviderAdapter } from "./from-router.js";
 
 export interface HostedOptions {
   db: Db;
@@ -35,6 +41,8 @@ export interface HostedOptions {
   /** The providers it runs. Default: the hosted catalog's. */
   adapters?: () => ProviderAdapter[];
   version?: string;
+  /** How the 1Password SDK is loaded; tests pass a fake. */
+  onePasswordSdk?: OpSdkOptions["load"];
   now?: () => number;
   log?: (msg: string, err?: unknown) => void;
 }
@@ -63,6 +71,12 @@ async function readJson(req: IncomingMessage, limit: number): Promise<unknown> {
   }
 }
 
+/** The 1Password token a caller sent for this request, if any. */
+const headerToken = (req: IncomingMessage): string | undefined => {
+  const h = req.headers[ONEPASSWORD_HEADER];
+  return typeof h === "string" && h.trim() ? h.trim() : undefined;
+};
+
 const bearer = (req: IncomingMessage) => {
   const h = req.headers.authorization ?? "";
   return h.toLowerCase().startsWith("bearer ") ? h.slice(7).trim() : "";
@@ -85,6 +99,7 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
     db,
     plugins,
     credentials: new AccountCredentials(opts.secrets, { log, ...(opts.now ? { now: opts.now } : {}) }),
+    accountSecrets: new AccountSecrets(opts.secrets, { version, log, ...(opts.onePasswordSdk ? { load: opts.onePasswordSdk } : {}), ...(opts.now ? { now: opts.now } : {}) }),
     maxLive: opts.maxLive ?? 10,
     version,
     log,
@@ -113,9 +128,9 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
 
   async function mcp(req: IncomingMessage, res: ServerResponse, p: Principal) {
     const body = await readJson(req, MCP_BODY_LIMIT);
-    const router = await accountRouter(deps, { principal: p });
+    const router = await accountRouter(deps, { principal: p, onepasswordToken: headerToken(req) });
     const server = createMcpServer(router, { jobs: false, version });
-    registerVaultTools(server, { db, plugins, secrets: opts.secrets, principal: p });
+    registerVaultTools(server, { db, plugins, secrets: opts.secrets, principal: p, version, ...(opts.onePasswordSdk ? { onePasswordSdk: opts.onePasswordSdk } : {}) });
     // Stateless: no session id, a new server and transport per request, answers as plain JSON.
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
@@ -177,7 +192,7 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
       if (path === "/v1" || path.startsWith("/v1/")) {
         const p = await authenticate(req, res);
         if (!p) return;
-        const router = await accountRouter(deps, { principal: p });
+        const router = await accountRouter(deps, { principal: p, onepasswordToken: headerToken(req) });
         return await handleRequest(router, req, res, { jobs: false });
       }
       send(res, 404, { error: "not found" });

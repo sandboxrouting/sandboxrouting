@@ -12,3 +12,5 @@ export { observeInto, providerSnapshots } from "../../../src/report/reporter.js"
 export { newOutbox, type OutboxData } from "../../../src/report/outbox.js";
 export { hostedAdapters } from "../../../src/hosted/catalog.js";
 export { toRouterConfig } from "../../../src/hosted/config.js";
+export { Secrets, OpSdkResolver, type OpSdkOptions } from "../../../src/core/secrets/index.js";
+export type { RouterConfig } from "../../../src/core/config.js";

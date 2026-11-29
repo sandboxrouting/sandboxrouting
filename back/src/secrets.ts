@@ -23,6 +23,8 @@ export interface Sealed {
 }
 
 export const credentialAad = (accountId: string, provider: string, version: number) => Buffer.from(`sbr-credentials|${accountId}|${provider}|${version}`);
+/** For a secret source (the account's 1Password token): a different label, so a provider row can't stand in for it. */
+export const sourceAad = (accountId: string, kind: string, version: number) => Buffer.from(`sbr-secret-source|${accountId}|${kind}|${version}`);
 
 const IV = 12;
 const TAG = 16;

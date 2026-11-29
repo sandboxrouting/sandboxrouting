@@ -37,6 +37,8 @@ export interface SecretsOptions {
   errorTtlMs?: number;
   /** Whether `list` works without `allow` (the hosted router: the token's vault scope is the limit). */
   listWithoutAllow?: boolean;
+  /** Without a resolver: what to tell someone who used a reference anyway. */
+  unavailableReason?: string;
   now?: () => number;
 }
 
@@ -90,7 +92,7 @@ export class Secrets {
 
   private resolver(): Promise<SecretResolver> {
     const r = this.opts.resolver;
-    if (!r) return Promise.reject(new SecretError("unavailable", "secret references aren't turned on here"));
+    if (!r) return Promise.reject(new SecretError("unavailable", this.opts.unavailableReason ?? "secret references aren't turned on here"));
     if (typeof r !== "function") return Promise.resolve(r);
     this.resolverP ??= r().catch((err) => {
       this.resolverP = undefined;

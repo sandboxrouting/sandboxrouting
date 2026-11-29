@@ -14,6 +14,9 @@ import { cn } from "@/lib/utils";
 
 type Entry = CredentialsView["providers"][number];
 
+/** The 1Password connection is saved and removed at its own path; providers at theirs. */
+const pathOf = (entry: Entry) => (entry.id === "1password" ? "onepassword" : `credentials/${entry.id}`);
+
 /**
  * One provider's edit, from opening the form to back's answer. `seen` is the version the form was
  * opened on: the save is a compare-and-set on it, so a change made elsewhere meanwhile is a 409,
@@ -45,7 +48,7 @@ export function ConnectionsClient() {
 
   async function save(entry: Entry, seen: number, values: Record<string, string>) {
     setEdit(entry.id, { state: "saving", seen, values });
-    const out = await api<ConnectionResult>(`credentials/${entry.id}`, { method: "PUT", body: { values, expectedVersion: seen } });
+    const out = await api<ConnectionResult>(pathOf(entry), { method: "PUT", body: { values, expectedVersion: seen } });
     if (out.ok) setEdit(entry.id, { state: "done", message: "Saved." });
     else if (out.failure.kind === "http" && out.failure.status === 400) setEdit(entry.id, { state: "failed", message: out.failure.message, values, seen });
     else setEdit(entry.id, { state: "failed", message: failureText(out, "saved") });
@@ -54,8 +57,9 @@ export function ConnectionsClient() {
 
   async function remove(entry: Entry, seen: number) {
     setEdit(entry.id, { state: "removing", seen });
-    const out = await api<ConnectionResult>(`credentials/${entry.id}?expectedVersion=${seen}`, { method: "DELETE" });
-    setEdit(entry.id, out.ok ? { state: "done", message: "Removed. The hosted router no longer has these keys." } : { state: "failed", message: failureText(out, "removed") });
+    const out = await api<ConnectionResult>(`${pathOf(entry)}?expectedVersion=${seen}`, { method: "DELETE" });
+    const gone = entry.id === "1password" ? "Removed. Keys saved as op:// references stop working until you connect 1Password again." : "Removed. The hosted router no longer has these keys.";
+    setEdit(entry.id, out.ok ? { state: "done", message: gone } : { state: "failed", message: failureText(out, "removed") });
     view.refresh();
   }
 
@@ -63,7 +67,7 @@ export function ConnectionsClient() {
     <>
       <PageHeader
         title="Provider keys"
-        description="Your own API keys for the providers the hosted router runs. They're encrypted when saved and never shown again: only their last 4 characters. The hosted router uses them to make sandboxes on your accounts."
+        description="Your own API keys for the providers the hosted router runs. They're encrypted when saved and never shown again: only their last 4 characters. Or keep them in 1Password: connect it below, then save a key as a reference like op://Vault/Item/credential."
       >
         <Freshness view={view} onRetry={view.refresh} />
       </PageHeader>
@@ -78,6 +82,27 @@ export function ConnectionsClient() {
                   Saving provider keys isn&apos;t set up on this server. Set <code className="font-mono text-[12.5px]">SBR_SECRETS_KEY</code> (or <code className="font-mono text-[12.5px]">SBR_KMS_KEY</code>) on back.
                 </p>
               )}
+              <section aria-labelledby="onepassword-heading" className="mb-8">
+                <h2 id="onepassword-heading" className="mb-1 text-sm font-semibold">
+                  1Password
+                </h2>
+                <p className="mb-3 max-w-prose text-[13px] text-muted-foreground">
+                  A service-account token for a vault you choose. With it, a provider key here, or a sandbox&apos;s <code className="font-mono text-[12.5px]">env</code>, can be an{" "}
+                  <code className="font-mono text-[12.5px]">op://</code> reference, read just before use and never stored. Revoke the token in 1Password and the hosted router can&apos;t read
+                  anything. A client can also send its own token in the <code className="font-mono text-[12.5px]">X-1Password-Token</code> header instead.
+                </p>
+                <ul className="rounded-xl border bg-panel">
+                  <ProviderRow
+                    entry={d.onepassword}
+                    now={now}
+                    enabled={d.enabled}
+                    edit={edits[d.onepassword.id]}
+                    onEdit={(e) => setEdit(d.onepassword.id, e)}
+                    onSave={(seen, values) => save(d.onepassword, seen, values)}
+                    onRemove={(seen) => remove(d.onepassword, seen)}
+                  />
+                </ul>
+              </section>
               <ul className="divide-y rounded-xl border bg-panel">
                 {d.providers.map((p) => (
                   <ProviderRow
@@ -162,7 +187,7 @@ function ProviderRow({
           <div className="flex items-center gap-2">
             {edit?.state === "confirm-remove" || edit?.state === "removing" ? (
               <>
-                <span className="text-[12.5px] text-muted-foreground">Remove these keys?</span>
+                <span className="text-[12.5px] text-muted-foreground">{entry.id === "1password" ? "Remove this token?" : "Remove these keys?"}</span>
                 <Button size="xs" variant="destructive" disabled={busy} onClick={() => onRemove(edit.seen)}>
                   {edit.state === "removing" && <Loader2 className="animate-spin" />}
                   {edit.state === "removing" ? "Removing…" : "Remove"}
@@ -212,6 +237,11 @@ function ProviderRow({
                 onChange={(e) => onEdit({ state: "editing", seen, values: { ...values, [f.name]: e.target.value } })}
               />
               {f.help && <p className="text-[12px] text-muted-foreground">{f.help}</p>}
+              {f.kind === "secret" && entry.id !== "1password" && (
+                <p className="text-[12px] text-muted-foreground">
+                  Or a 1Password reference, e.g. <code className="font-mono">op://Vault/{entry.name}/credential</code>, once 1Password is connected.
+                </p>
+              )}
             </div>
           ))}
           {connected && <p className="text-[12px] text-muted-foreground">Saving replaces the keys saved now.</p>}

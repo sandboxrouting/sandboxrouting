@@ -4,3 +4,4 @@
 export { HOSTED_CATALOG, catalogEntry, checkCredentials, credentialHints } from "../../src/hosted/catalog.js";
 export { checkHostedConfig } from "../../src/hosted/config.js";
 export { builtinStrategies } from "../../src/core/routing/strategies.js";
+export { ONEPASSWORD_ENTRY, ONEPASSWORD_HEADER, ONEPASSWORD_ID, ONEPASSWORD_TOKEN, checkOnePasswordToken, onePasswordHints } from "../../src/hosted/onepassword.js";

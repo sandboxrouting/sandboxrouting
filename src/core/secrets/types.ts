@@ -45,7 +45,7 @@ export interface SecretResolver {
 }
 
 /** A reference the router resolves: `op://vault/item[/section]/field`, with optional `?query`. */
-export const isSecretRef = (v: unknown): v is string => typeof v === "string" && /^op:\/\/[^/\r\n]+\/[^/\r\n]+\/[^\r\n]*[^/\r\n]$/.test(v);
+export const isSecretRef = (v: unknown): boolean => typeof v === "string" && /^op:\/\/[^/\r\n]+\/[^/\r\n]+\/[^\r\n]*[^/\r\n]$/.test(v);
 
 /** True when any value is a reference. */
 export const hasSecretRefs = (env: Record<string, string | undefined> | undefined): boolean =>

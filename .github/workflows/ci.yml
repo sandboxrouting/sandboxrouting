@@ -37,6 +37,11 @@ jobs:
       - run: npm run typecheck -w dashboard
       - run: npm test -w dashboard
       - run: npm run build -w dashboard
+      # The GitHub Action (action/): its build also checks the committed dist/ is up to date.
+      - run: npm run lint -w action
+      - run: npm run typecheck -w action
+      - run: npm test -w action
+      - run: npm run build -w action
       # The site (web/): generated from the router, so it runs after the router's checks.
       - run: npm run lint -w web
       - run: npm run typecheck -w web

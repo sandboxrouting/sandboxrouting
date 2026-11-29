@@ -36,6 +36,7 @@ export const HOSTED_METADATA_KEYS = [
   "github.run_id",
   "github.run_attempt",
   "github.job",
+  "github.job_instance",
   "github.ref",
   "github.sha",
 ] as const;

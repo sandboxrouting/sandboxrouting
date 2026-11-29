@@ -37,7 +37,8 @@ Usage:
                                      out of the box into --out (default .)
   sbr cleanup [--run <id>] [--attempt <n>]
                                      kill every live sandbox of a GitHub Actions run (default: this
-                                     run, from GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT)
+                                     run, from GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT; after the setup
+                                     action, only this job's, not its matrix siblings')
   sbr read <id> <path> [--out file]  read a file
   sbr write <id> <path> [--in file]  write a file (stdin if --in is omitted)
   sbr files <id> [path]              list a directory
@@ -365,7 +366,14 @@ async function main(router: RouterApi): Promise<number> {
       const run = values.run ?? process.env["GITHUB_RUN_ID"];
       if (!run) throw new SandboxRouterError("invalid", "name the run: --run <id> (or run inside GitHub Actions, which sets GITHUB_RUN_ID)");
       const attempt = values.attempt ?? (values.run ? undefined : process.env["GITHUB_RUN_ATTEMPT"]);
-      const mine = (await router.list()).filter((s) => s.metadata["github.run_id"] === run && (attempt === undefined || s.metadata["github.run_attempt"] === attempt));
+      // Inside a job set up by sandboxrouting/action/setup: only this job's, not its matrix siblings'.
+      const instance = values.run ? undefined : process.env["SBR_JOB_INSTANCE"];
+      const mine = (await router.list()).filter(
+        (s) =>
+          s.metadata["github.run_id"] === run &&
+          (attempt === undefined || s.metadata["github.run_attempt"] === attempt) &&
+          (instance === undefined || s.metadata["github.job_instance"] === instance),
+      );
       let failed = 0;
       for (const s of mine) {
         await router.kill(s.id).then(

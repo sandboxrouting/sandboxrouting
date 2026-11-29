@@ -1,0 +1,101 @@
+name: sandboxrouting
+description: Run a step in a cloud sandbox the router picks (free tiers first, failover, cleanup), with its logs streamed here.
+author: sandboxrouting
+branding:
+  icon: box
+  color: green
+
+inputs:
+  run:
+    description: Shell script to run in the sandbox (sh -e), in working-directory.
+    required: true
+  router-key:
+    description: A router key (sbrk_…) from the dashboard's API keys page. Keep it in a secret. Default the SBR_TOKEN variable.
+    required: false
+  router-url:
+    description: The router to use. Default the hosted one; set your own if you self-host.
+    required: false
+    default: https://mcp.sandboxrouting.com
+  image:
+    description: OCI image for the sandbox, e.g. node:22. Only providers that run any image are eligible.
+    required: false
+  template:
+    description: Provider-native templates, one provider=name per line.
+    required: false
+  cpu:
+    description: vCPUs.
+    required: false
+  memory:
+    description: Memory in MiB.
+    required: false
+  timeout:
+    description: Sandbox lifetime in seconds. It stops then even if this job dies first.
+    required: false
+  providers:
+    description: Only these providers (comma or newline separated), in this order of preference.
+    required: false
+  exclude:
+    description: Never these providers.
+    required: false
+  prefer:
+    description: Rank these first within their lane.
+    required: false
+  avoid:
+    description: Rank these last within their lane.
+    required: false
+  strategy:
+    description: Routing strategy (free-first, cheapest, balanced, fastest, spread).
+    required: false
+  needs:
+    description: Capabilities the sandbox must have (ports, pause, customImage, gpu, snapshot, fileList, extendTimeout).
+    required: false
+  min-isolation:
+    description: Weakest isolation allowed (container, gvisor, microvm, vm). Use microvm for untrusted code.
+    required: false
+  exec-timeout:
+    description: Longest the script may run, in seconds; providers that cut commands off sooner are skipped.
+    required: false
+  env:
+    description: KEY=VALUE lines, set for the script in the sandbox. Every value is masked in the log. They go to the sandbox's provider.
+    required: false
+  workspace:
+    description: "upload: send workspace-path (a git checkout's files, minus what git ignores). clone: the sandbox clones this public repository at this commit. none: nothing."
+    required: false
+    default: upload
+  workspace-path:
+    description: Local directory to upload. Default the job's workspace.
+    required: false
+  working-directory:
+    description: Directory in the sandbox for the workspace and the script. Relative paths are under $HOME.
+    required: false
+    default: work
+  artifacts:
+    description: Globs in the sandbox (relative to working-directory) to copy back after the script, even when it fails.
+    required: false
+  artifacts-path:
+    description: Local directory the artifacts land in, ready for actions/upload-artifact.
+    required: false
+    default: sbr-artifacts
+  keep:
+    description: Leave the sandbox running after the step (its timeout still applies). Its id is the sandbox-id output.
+    required: false
+    default: "false"
+
+outputs:
+  sandbox-id:
+    description: The router's id for the sandbox (sbr_…).
+  provider:
+    description: The provider it ran on.
+  exit-code:
+    description: The script's exit code.
+  duration-sec:
+    description: Seconds from create to the end of the step.
+  cost-usd:
+    description: What the sandbox cost at the provider's list price, as the router metered it.
+  route:
+    description: JSON list of every provider tried or skipped, and why.
+
+runs:
+  using: node24
+  main: dist/run.mjs
+  post: dist/run-post.mjs

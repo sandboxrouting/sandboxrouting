@@ -12,6 +12,9 @@ const FROM_ENV: Record<string, string> = {
   "github.job": "GITHUB_JOB",
   "github.ref": "GITHUB_REF",
   "github.sha": "GITHUB_SHA",
+  // Set by sandboxrouting/action/setup: one job's sandboxes, apart from its matrix siblings,
+  // which share the run, attempt and job name.
+  "github.job_instance": "SBR_JOB_INSTANCE",
 };
 
 /** The run's metadata when running in GitHub Actions (GITHUB_ACTIONS=true), else nothing. */

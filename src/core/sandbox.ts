@@ -27,6 +27,8 @@ export class Sandbox {
     readonly providerSandboxId: string,
     /** How the router picked this provider: every provider tried or skipped, and why. */
     readonly route: RouteAttempt[],
+    /** True when a create returned the sandbox its idempotency key had already made. */
+    readonly reused = false,
   ) {
     this.commands = { run: (c, o) => this.run(c, o) };
     this.files = {

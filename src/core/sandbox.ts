@@ -2,9 +2,10 @@
 // SDK shape most providers share: `sandbox.commands.run`, `sandbox.files.*`, `getUrl`,
 // `setTimeout`, `kill`. Where an adapter lacks a native call, it falls back to exec.
 
-import type { ExecOptions, ExecResult, FileInfo, ProviderAdapter } from "./types.js";
+import type { ExecOptions, ExecResult, FileInfo, ProviderAdapter, ProviderContext } from "./types.js";
 import type { SandboxRouter, SandboxView } from "./router.js";
 import { classify, SandboxRouterError, type RouteAttempt } from "./errors.js";
+import { hasSecretRefs } from "./secrets/index.js";
 
 export const shellQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const UNSUPPORTED = Symbol("unsupported");
@@ -41,8 +42,9 @@ export class Sandbox {
     return this.router.adapter(this.provider);
   }
 
-  private get ctx() {
-    return this.router.ctxFor(this.adapter);
+  /** The provider's context, with references in its variables resolved. */
+  private ctx(): Promise<ProviderContext> {
+    return this.router.contextFor(this.adapter);
   }
 
   /**
@@ -56,7 +58,7 @@ export class Sandbox {
       const err = classify(raw, this.provider);
       if (err.kind === "not_found" && on === "file") {
         // The probe is a box call: it records the box as gone only if the box says not found.
-        await this.run("true").catch(() => undefined);
+        await this.raw("true").catch(() => undefined);
       } else if (err.kind === "not_found") {
         await this.router.markGone(this.id).catch(() => undefined);
       } else if (err.kind === "quota" || err.kind === "rate_limit" || err.kind === "auth") {
@@ -80,19 +82,31 @@ export class Sandbox {
     return this.router.get(this.id);
   }
 
-  run(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
-    return this.call(() => this.adapter.exec(this.providerSandboxId, command, opts, this.ctx));
+  /**
+   * Runs a command. References in `opts.env` are resolved first (and checked against
+   * `secrets.onepassword.allow`); values resolved anywhere in this router are masked in its output.
+   */
+  async run(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
+    const s = this.router.secrets;
+    const env = hasSecretRefs(opts.env) ? await s.callerEnv(opts.env) : opts.env;
+    const masked: ExecOptions = { ...opts, env, onStdout: s.maskStream(opts.onStdout), onStderr: s.maskStream(opts.onStderr) };
+    return s.maskResult(await this.raw(command, masked));
+  }
+
+  /** Runs a command as given, output unmasked: the router's own file fallbacks. */
+  private raw(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
+    return this.call(async () => this.adapter.exec(this.providerSandboxId, command, opts, await this.ctx()));
   }
 
   private async readBytes(path: string): Promise<Uint8Array> {
     const a = this.adapter;
     if (a.readFile) {
-      const native = await this.native(() => a.readFile!(this.providerSandboxId, path, this.ctx));
+      const native = await this.native(async () => a.readFile!(this.providerSandboxId, path, await this.ctx()));
       if (native !== UNSUPPORTED) return native;
     }
     // Check first: in a pipeline the exit status is tr's, which would hide a missing file.
     const q = shellQuote(path);
-    const r = await this.run(`[ -f ${q} ] && [ -r ${q} ] || { echo "no such file: ${path.replace(/[`"$\\]/g, "")}" >&2; exit 1; }; base64 < ${q} | tr -d '\\n'`);
+    const r = await this.raw(`[ -f ${q} ] && [ -r ${q} ] || { echo "no such file: ${path.replace(/[`"$\\]/g, "")}" >&2; exit 1; }; base64 < ${q} | tr -d '\\n'`);
     if (r.exitCode !== 0) throw new SandboxRouterError("not_found", `read ${path}: ${r.stderr.trim()}`, this.provider);
     return Buffer.from(r.stdout.trim(), "base64");
   }
@@ -100,20 +114,20 @@ export class Sandbox {
   private async write(path: string, data: Uint8Array): Promise<void> {
     const a = this.adapter;
     if (a.writeFile) {
-      const native = await this.native(() => a.writeFile!(this.providerSandboxId, path, data, this.ctx));
+      const native = await this.native(async () => a.writeFile!(this.providerSandboxId, path, data, await this.ctx()));
       if (native !== UNSUPPORTED) return;
     }
     const b64 = Buffer.from(data).toString("base64");
     const q = shellQuote(path);
     const tmp = shellQuote(`${path}.sbr-upload`);
-    let r = await this.run(`mkdir -p "$(dirname ${q})" && : > ${tmp}`);
+    let r = await this.raw(`mkdir -p "$(dirname ${q})" && : > ${tmp}`);
     for (let i = 0; i < b64.length && r.exitCode === 0; i += WRITE_CHUNK) {
-      r = await this.run(`printf '%s' ${shellQuote(b64.slice(i, i + WRITE_CHUNK))} >> ${tmp}`);
+      r = await this.raw(`printf '%s' ${shellQuote(b64.slice(i, i + WRITE_CHUNK))} >> ${tmp}`);
     }
-    if (r.exitCode === 0) r = await this.run(`base64 -d < ${tmp} > ${q} && rm -f ${tmp}`);
+    if (r.exitCode === 0) r = await this.raw(`base64 -d < ${tmp} > ${q} && rm -f ${tmp}`);
     if (r.exitCode !== 0) {
       // Every outcome clears the scratch file, not just success.
-      await this.run(`rm -f ${tmp}`).catch(() => undefined);
+      await this.raw(`rm -f ${tmp}`).catch(() => undefined);
       throw new SandboxRouterError("transient", `write ${path}: ${r.stderr.trim()}`, this.provider);
     }
   }
@@ -121,10 +135,10 @@ export class Sandbox {
   private async list(path: string): Promise<FileInfo[]> {
     const a = this.adapter;
     if (a.listFiles) {
-      const native = await this.native(() => a.listFiles!(this.providerSandboxId, path, this.ctx));
+      const native = await this.native(async () => a.listFiles!(this.providerSandboxId, path, await this.ctx()));
       if (native !== UNSUPPORTED) return native;
     }
-    const r = await this.run(`cd ${shellQuote(path)} && ls -1Ap`);
+    const r = await this.raw(`cd ${shellQuote(path)} && ls -1Ap`);
     if (r.exitCode !== 0) throw new SandboxRouterError("not_found", `list ${path}: ${r.stderr.trim()}`, this.provider);
     const base = path.endsWith("/") ? path : `${path}/`;
     return r.stdout
@@ -141,7 +155,7 @@ export class Sandbox {
   async getUrl(port: number): Promise<string> {
     const a = this.adapter;
     if (!a.getUrl) throw new SandboxRouterError("unsupported", `${this.provider} does not expose ports`, this.provider);
-    return this.call(() => a.getUrl!(this.providerSandboxId, port, this.ctx));
+    return this.call(async () => a.getUrl!(this.providerSandboxId, port, await this.ctx()));
   }
 
   /** Moves the deadline to `timeoutSec` from now. */
@@ -152,7 +166,7 @@ export class Sandbox {
     // it, in the write that checks it fits; a refusal by the provider gives it back.
     const before = await this.router.reserveDeadline(this.id, timeoutSec);
     try {
-      await this.call(() => a.setTimeout!(this.providerSandboxId, timeoutSec, this.ctx));
+      await this.call(async () => a.setTimeout!(this.providerSandboxId, timeoutSec, await this.ctx()));
     } catch (err) {
       await this.router.restoreDeadline(this.id, before).catch(() => undefined);
       throw err;
@@ -162,7 +176,7 @@ export class Sandbox {
   async pause(): Promise<void> {
     const a = this.adapter;
     if (!a.pause) throw new SandboxRouterError("unsupported", `${this.provider} cannot pause`, this.provider);
-    await this.call(() => a.pause!(this.providerSandboxId, this.ctx));
+    await this.call(async () => a.pause!(this.providerSandboxId, await this.ctx()));
     await this.router.apply(this.id, { type: "paused" });
   }
 
@@ -172,7 +186,7 @@ export class Sandbox {
     // Same as setTimeout: what it may spend is reserved in the write that checks it fits.
     await this.router.reserveResume(this.id, timeoutSec);
     try {
-      await this.call(() => a.resume!(this.providerSandboxId, this.ctx));
+      await this.call(async () => a.resume!(this.providerSandboxId, await this.ctx()));
     } catch (err) {
       await this.router.pauseAgain(this.id).catch(() => undefined);
       throw err;
@@ -187,7 +201,7 @@ export class Sandbox {
     // The provider is asked even when the ledger already said the box was over: that record
     // may be wrong (a false "gone"), and deleting a deleted box is harmless.
     try {
-      await this.adapter.kill(this.providerSandboxId, this.ctx);
+      await this.adapter.kill(this.providerSandboxId, await this.ctx());
     } catch (raw) {
       const err = classify(raw, this.provider);
       // The record stays stopped; the remote sweep deletes the box if it is still alive.

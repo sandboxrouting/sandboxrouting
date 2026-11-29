@@ -21,6 +21,8 @@ import type { CheckpointStore } from "./jobs/types.js";
 import { FileCheckpointStore, MemoryCheckpointStore } from "./jobs/checkpoint.js";
 import { moveSandbox } from "./jobs/move.js";
 import { JobManager } from "./jobs/manager.js";
+import { hasSecretRefs, onePasswordResolver, Secrets } from "./secrets/index.js";
+import { packageVersion } from "../version.js";
 
 export interface RouterOptions {
   config?: RouterConfig | unknown;
@@ -39,6 +41,11 @@ export interface RouterOptions {
    * The hosted router sets it per account. Default: no limit.
    */
   maxLive?: number;
+  /**
+   * How secret references (`op://…`) are resolved. Default: from config `secrets` and the
+   * environment (the 1Password CLI, or its SDK with OP_SERVICE_ACCOUNT_TOKEN).
+   */
+  secrets?: Secrets;
 }
 
 export interface ProviderStatus {
@@ -88,6 +95,8 @@ export class SandboxRouter {
   private usageCache = new Map<string, { at: number; usage: ProviderUsage }>();
   private jobManager?: JobManager;
   private readonly maxLive?: number;
+  /** Secret references: resolved at the last moment, masked in command output. */
+  readonly secrets: Secrets;
 
   constructor(opts: RouterOptions = {}) {
     this.config = parseConfig(opts.config ?? {});
@@ -96,6 +105,16 @@ export class SandboxRouter {
     this.now = opts.now ?? Date.now;
     this.checkpoints = opts.checkpoints ?? new MemoryCheckpointStore(this.now);
     if (opts.maxLive !== undefined) this.maxLive = opts.maxLive;
+    const sc = this.config.secrets;
+    this.secrets =
+      opts.secrets ??
+      new Secrets({
+        resolver: onePasswordResolver(sc.onepassword, this.env, packageVersion),
+        ...(sc.onepassword.allow ? { allow: sc.onepassword.allow } : {}),
+        mask: sc.mask,
+        cacheTtlMs: sc.onepassword.cacheTtlSec * 1000,
+        now: this.now,
+      });
     this.registry = new StrategyRegistry();
     for (const s of opts.strategies ?? []) this.registry.register(s);
     for (const p of opts.providers ?? []) this.register(p);
@@ -134,8 +153,18 @@ export class SandboxRouter {
     return a;
   }
 
+  /** The provider's context as configured: its variables may still be references. For planning. */
   ctxFor(adapter: ProviderAdapter): ProviderContext {
     return { env: this.env, options: this.config.providers[adapter.info.id]?.options ?? {} };
+  }
+
+  /**
+   * The context a provider call gets: references in its variables resolved. Throws an auth (or
+   * rate-limit) error naming the provider when one of its required variables can't be read.
+   */
+  async contextFor(adapter: ProviderAdapter): Promise<ProviderContext> {
+    const ctx = this.ctxFor(adapter);
+    return hasSecretRefs(ctx.env) ? { ...ctx, env: await this.secrets.providerEnv(ctx.env, adapter) } : ctx;
   }
 
   /** Jobs: steps plus a workdir that move between boxes when one fails or runs out. */
@@ -212,6 +241,12 @@ export class SandboxRouter {
     const first = this.planWith(await this.ledger.read(), resolved);
     const attempts: RouteAttempt[] = first.skipped.map((s) => ({ provider: s.provider, outcome: "skipped", detail: s.reason, ...until(s.until) }));
     const keep = this.config.routing.healthSamples;
+    // The caller's references and envFrom, resolved once for every candidate. Only the adapter
+    // sees the values: the record keeps neither env.
+    if (first.ordered.length && (hasSecretRefs(resolved.env) || resolved.envFrom?.length)) {
+      resolved.env = await this.secrets.callerEnv(resolved.env, resolved.envFrom);
+    }
+    delete resolved.envFrom;
 
     for (const entry of first.ordered) {
       const adapter = this.adapter(entry.provider);
@@ -254,7 +289,7 @@ export class SandboxRouter {
       const started = this.now();
       let made: CreatedSandbox;
       try {
-        made = await adapter.create(forProvider, this.ctxFor(adapter));
+        made = await adapter.create(forProvider, await this.contextFor(adapter));
       } catch (raw) {
         const err = classify(raw, entry.provider);
         // One write for the failed record and its sample or mark: a refused probe of a half-open
@@ -328,7 +363,9 @@ export class SandboxRouter {
         }
       })
       .catch(() => undefined); // the ledger may be what is failing; the kill goes ahead anyway
-    await adapter.kill(providerSandboxId, this.ctxFor(adapter)).catch(() => undefined);
+    await this.contextFor(adapter)
+      .then((ctx) => adapter.kill(providerSandboxId, ctx))
+      .catch(() => undefined);
   }
 
   /** Reattach to a sandbox by router id, or adopt one by `provider:providerSandboxId`. */
@@ -424,7 +461,7 @@ export class SandboxRouter {
         const cached = this.usageCache.get(a.info.id);
         if (cached && now - cached.at < 300_000) return;
         try {
-          this.usageCache.set(a.info.id, { at: now, usage: await a.usage(this.ctxFor(a)) });
+          this.usageCache.set(a.info.id, { at: now, usage: await a.usage(await this.contextFor(a)) });
         } catch {
           // Usage APIs are advisory; the local ledger still meters.
         }
@@ -567,7 +604,7 @@ export class SandboxRouter {
       const listedAt = this.now();
       let alive: Set<string>;
       try {
-        alive = new Set(await adapter.listAlive(this.ctxFor(adapter)));
+        alive = new Set(await adapter.listAlive(await this.contextFor(adapter)));
       } catch {
         continue;
       }
@@ -598,10 +635,12 @@ export class SandboxRouter {
       }
       for (const psid of doomed) {
         if (held.has(psid)) continue;
-        await adapter.kill(psid, this.ctxFor(adapter)).then(
-          () => result.reaped++,
-          () => undefined,
-        );
+        await this.contextFor(adapter)
+          .then((ctx) => adapter.kill(psid, ctx))
+          .then(
+            () => result.reaped++,
+            () => undefined,
+          );
       }
     }
     return result;
@@ -638,10 +677,12 @@ export class SandboxRouter {
     // The provider won't stop these itself. Best effort here; `sweep({ remote })` retries.
     for (const { provider, psid } of toKill) {
       const adapter = this.adapter(provider);
-      await adapter.kill(psid, this.ctxFor(adapter)).then(
-        () => result.reaped++,
-        () => undefined,
-      );
+      await this.contextFor(adapter)
+        .then((ctx) => adapter.kill(psid, ctx))
+        .then(
+          () => result.reaped++,
+          () => undefined,
+        );
     }
     return result;
   }

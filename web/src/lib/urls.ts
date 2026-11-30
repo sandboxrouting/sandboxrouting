@@ -2,7 +2,7 @@
 // the nav is a client component.
 
 /** The public repository: the header's GitHub mark, the footer, "edit on GitHub" links. */
-export const REPO_URL = "https://github.com/Jccorzo/sandboxrouting";
+export const REPO_URL = "https://github.com/sandboxrouting/sandboxrouting";
 
 /**
  * The hosted dashboard. Its root sends a visitor with no session to its sign-in page and a

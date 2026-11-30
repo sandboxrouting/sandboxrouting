@@ -1,0 +1,163 @@
+# The GitHub Action end to end, against the hosted router and a real provider: the action as it is
+# in this commit (./action) and the published one (sandboxrouting/action@v1). Then a separate job
+# asks the router whether every sandbox those steps made was really killed, since a post step's
+# cleanup can't be checked from inside its own job.
+#
+# Needs the SBR_ROUTER_KEY secret: a Router key of an account with at least one provider key
+# saved on the dashboard (a free tier is enough; each run makes four small, short-lived boxes).
+# Without it every job says so and passes, so forks and fresh clones aren't red.
+name: Action end to end
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * *" # daily: providers change under us even when this code doesn't
+  push:
+    branches: [main]
+    paths:
+      - "action/**"
+      - "src/client/**"
+      - "src/server/**"
+      - "back/src/hosted-router/**"
+      - ".github/workflows/action-e2e.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: action-e2e
+  cancel-in-progress: false
+
+env:
+  SBR_ROUTER_KEY: ${{ secrets.SBR_ROUTER_KEY }}
+  ROUTER_URL: https://mcp.sandboxrouting.com
+
+jobs:
+  local:
+    name: ./action and ./action/setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      boxes: ${{ steps.boxes.outputs.ids }}
+    steps:
+      - id: key
+        name: SBR_ROUTER_KEY is set
+        run: |
+          if [ -n "$SBR_ROUTER_KEY" ]; then echo "ok=true" >> "$GITHUB_OUTPUT"; else echo "::warning::SBR_ROUTER_KEY isn't set: nothing to test"; fi
+      - if: steps.key.outputs.ok
+        uses: actions/checkout@v7
+
+      - if: steps.key.outputs.ok
+        name: A workspace larger than one upload part (24 MiB)
+        run: |
+          mkdir -p e2e
+          head -c 41943040 /dev/urandom > e2e/big.bin
+          sha256sum e2e/big.bin | cut -d' ' -f1 > e2e/big.sha256
+
+      - if: steps.key.outputs.ok
+        id: ok
+        name: Run a script on the uploaded workspace and bring an artifact back
+        uses: ./action
+        with:
+          router-key: ${{ secrets.SBR_ROUTER_KEY }}
+          router-url: ${{ env.ROUTER_URL }}
+          workspace-path: e2e
+          timeout: 900
+          run: |
+            sum=$( (sha256sum big.bin 2>/dev/null || shasum -a 256 big.bin) | cut -d' ' -f1)
+            test "$sum" = "$(cat big.sha256)"
+            echo "the workspace arrived whole on $(uname -sm)"
+            mkdir -p out
+            echo ok > out/result.txt
+          artifacts: out/*
+
+      - if: steps.key.outputs.ok
+        name: Outputs and artifact
+        env:
+          EXIT: ${{ steps.ok.outputs.exit-code }}
+          PROVIDER: ${{ steps.ok.outputs.provider }}
+          ROUTE: ${{ steps.ok.outputs.route }}
+        run: |
+          test "$EXIT" = 0
+          test -n "$PROVIDER"
+          echo "$ROUTE" | jq -e 'type == "array"' >/dev/null
+          test "$(cat sbr-artifacts/out/result.txt)" = ok
+          echo "ran on $PROVIDER"
+
+      - if: steps.key.outputs.ok
+        id: fails
+        name: A failing script fails the step with its exit code
+        uses: ./action
+        continue-on-error: true
+        with:
+          router-key: ${{ secrets.SBR_ROUTER_KEY }}
+          router-url: ${{ env.ROUTER_URL }}
+          workspace: none
+          run: exit 3
+      - if: steps.key.outputs.ok
+        env:
+          OUTCOME: ${{ steps.fails.outcome }}
+          EXIT: ${{ steps.fails.outputs.exit-code }}
+        run: test "$OUTCOME" = failure && test "$EXIT" = 3
+
+      - if: steps.key.outputs.ok
+        uses: ./action/setup
+        with:
+          router-key: ${{ secrets.SBR_ROUTER_KEY }}
+          router-url: ${{ env.ROUTER_URL }}
+      - if: steps.key.outputs.ok
+        id: sbr
+        name: sbr create, exec, push and pull; the setup post step kills the box
+        run: |
+          id=$(sbr create --timeout 900)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          sbr exec "$id" -- 'echo hi from the box' | grep -q 'hi from the box'
+          mkdir -p small && echo pushed > small/a.txt
+          sbr push "$id" small --to small
+          sbr exec "$id" -- 'cat ~/small/a.txt' | grep -q pushed
+          sbr pull "$id" a.txt --from small --out pulled
+          test "$(cat pulled/a.txt)" = pushed
+
+      - if: always() && steps.key.outputs.ok
+        id: boxes
+        env:
+          A: ${{ steps.ok.outputs.sandbox-id }}
+          B: ${{ steps.fails.outputs.sandbox-id }}
+          C: ${{ steps.sbr.outputs.id }}
+        run: echo "ids=$(echo $A $B $C)" >> "$GITHUB_OUTPUT"
+
+  published:
+    name: sandboxrouting/action@v1
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      boxes: ${{ steps.run.outputs.sandbox-id }}
+    steps:
+      - id: key
+        run: |
+          if [ -n "$SBR_ROUTER_KEY" ]; then echo "ok=true" >> "$GITHUB_OUTPUT"; else echo "::warning::SBR_ROUTER_KEY isn't set: nothing to test"; fi
+      - if: steps.key.outputs.ok
+        id: run
+        uses: sandboxrouting/action@v1
+        with:
+          router-key: ${{ secrets.SBR_ROUTER_KEY }}
+          router-url: ${{ env.ROUTER_URL }}
+          workspace: none
+          run: echo "hello from the published action"
+
+  cleaned-up:
+    name: every box was killed
+    needs: [local, published]
+    if: always() && (needs.local.outputs.boxes != '' || needs.published.outputs.boxes != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          BOXES: ${{ needs.local.outputs.boxes }} ${{ needs.published.outputs.boxes }}
+        run: |
+          set -euo pipefail
+          for id in $BOXES; do
+            state=$(curl -fsS -H "authorization: Bearer $SBR_ROUTER_KEY" "$ROUTER_URL/v1/sandboxes/$id" | jq -r .state)
+            echo "$id: $state"
+            test "$state" = stopped
+          done

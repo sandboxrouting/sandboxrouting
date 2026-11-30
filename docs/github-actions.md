@@ -16,7 +16,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: sandboxrouting/action@v1
         with:
           account: 3f0c…            # the account id the dashboard shows; not a secret
@@ -680,7 +680,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: sandboxrouting/action@v1
         with:
           account: ${{ vars.SBR_ACCOUNT }}
@@ -689,7 +689,7 @@ jobs:
           memory: 4096
           run: npm ci && npm test
           artifacts: coverage/**
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: coverage, path: sbr-artifacts }
 ```
 
@@ -714,7 +714,7 @@ const router = process.env.SBR_ROUTER_URL ? await connectRouter() : await create
       - id: box
         run: echo "id=$(sbr create --image node:22 --needs ports --timeout 1800)" >> "$GITHUB_OUTPUT"
       - run: sbr push ${{ steps.box.outputs.id }} . --to work
-      - run: sbr exec ${{ steps.box.outputs.id }} -- 'cd work && npm ci && (npm start &) && sleep 5'
+      - run: sbr exec ${{ steps.box.outputs.id }} -- 'cd ~/work && npm ci && (npm start &) && sleep 5'
       - run: echo "Preview: $(sbr url ${{ steps.box.outputs.id }} 3000)" >> "$GITHUB_STEP_SUMMARY"
       # setup's post step kills the box when the job ends
 ```

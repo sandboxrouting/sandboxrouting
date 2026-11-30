@@ -1,0 +1,21 @@
+name: sandboxrouting setup
+description: Put sbr on PATH and point it, and connectRouter() in your code, at the router for the rest of the job.
+author: sandboxrouting
+
+inputs:
+  router-key:
+    description: A router key (sbrk_…) from the dashboard's API keys page. Keep it in a secret. Exported to later steps as SBR_TOKEN (masked).
+    required: false
+  router-url:
+    description: The router to use. Default the hosted one; set your own if you self-host.
+    required: false
+    default: https://mcp.sandboxrouting.com
+  cleanup:
+    description: Kill the sandboxes this job left running when it ends.
+    required: false
+    default: "true"
+
+runs:
+  using: node24
+  main: dist/setup.mjs
+  post: dist/setup-post.mjs

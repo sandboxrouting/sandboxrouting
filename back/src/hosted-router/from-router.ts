@@ -1,6 +1,6 @@
 // What the hosted router takes from the router's own sources (../../../src). Like ../router.ts,
 // the one place these paths are written.
-export { SandboxRouter } from "../../../src/core/router.js";
+export { SandboxRouter, OWNER_KEY } from "../../../src/core/router.js";
 export { emptyLedger, type Ledger, type LedgerData } from "../../../src/core/ledger.js";
 export { validateRecord } from "../../../src/core/state.js";
 export { validateJob } from "../../../src/core/jobs/state.js";

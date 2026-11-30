@@ -5,19 +5,22 @@ version: 1
 repository: github.com/jccorzo/sandboxrouting
 repository_url: https://api.hushrun.com/l/jccorzot/sandboxrouting
 
-# Four projects share the repository. Each check names its scope (`hushrun run --scope …`), so a
+# Five projects share the repository. Each check names its scope (`hushrun run --scope …`), so a
 # change to the site doesn't re-run the router's checks. The site's scope includes the router's
 # sources and docs, because the site is generated from them.
 scopes:
   router:
     include: ["**"]
-    exclude: ["web/**", "back/**", "dashboard/**"]
+    exclude: ["web/**", "back/**", "dashboard/**", "action/**"]
   # back and the dashboard import the router's sources (back/src/router.ts), and the dashboard
   # imports back, so each scope includes what it is built from.
   back:
     include: ["back/**", "src/**", "package.json", "package-lock.json", "hushrun.yaml", ".github/**"]
   dashboard:
     include: ["dashboard/**", "back/**", "src/**", "package.json", "package-lock.json", "hushrun.yaml", ".github/**"]
+  # The GitHub Action bundles the router's sources and tests against its local-shell provider.
+  action:
+    include: ["action/**", "src/**", "test/localshell.ts", "package.json", "package-lock.json", "hushrun.yaml", ".github/**"]
   web:
     include: ["web/**", "src/**", "README.md", "docs/**", "sandboxrouting.example.json", "package.json", "package-lock.json", "hushrun.yaml", ".github/**"]
 
@@ -44,6 +47,14 @@ checks:
   dashboard-lint: {}
   dashboard-typecheck: {}
   dashboard-build: {}
+
+  # action/ (action/package.json, --scope action). Its build also fails when the committed dist/
+  # differs from what the sources build to.
+  action-test:
+    tests: reuse
+  action-lint: {}
+  action-typecheck: {}
+  action-build: {}
 
   # The site (web/package.json, --scope web): lint, typecheck, unit tests and the static build.
   web-test:

@@ -1,5 +1,8 @@
 node_modules/
 dist/
+# The GitHub Action runs from the repository, so its bundles are committed.
+!action/dist/
+!action/setup/dist/
 *.tsbuildinfo
 .env
 .claude/worktrees/

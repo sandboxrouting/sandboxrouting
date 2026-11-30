@@ -4,13 +4,16 @@
 import { packageVersion } from "./version.js";
 import { parseArgs } from "node:util";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
-import { createRouter, type SandboxRouter } from "./core/router.js";
+import { createRouter, SandboxRouter } from "./core/router.js";
+import type { RouterApi } from "./core/api.js";
+import { connectRouter, RemoteRouter } from "./client/remote.js";
+import { pullPaths, pushDir } from "./client/transfer.js";
+import { withRunMetadata } from "./client/github.js";
 import { strategyNameFor } from "./core/config.js";
 import { NoProviderAvailableError, SandboxRouterError, classify } from "./core/errors.js";
 import { checkJobSpec } from "./core/jobs/state.js";
 import type { JobManagerApi, JobRunOptions, JobSpec, JobView, RunnerEvent, StepSpec } from "./core/jobs/types.js";
 import type { FreeStatus } from "./core/metering.js";
-import type { Plan } from "./core/policy.js";
 import type { ProviderHealth } from "./core/routing/types.js";
 import type { Capability, Isolation, SandboxOS, SandboxSpec } from "./core/types.js";
 
@@ -27,6 +30,15 @@ Usage:
   sbr move <id> [--workdir <dir>]    copy its workdir (default $HOME/work) to a new box routed by
                                      the spec flags, then kill the old one; prints the new id
   sbr ls [--all]                     sandboxes the router created
+  sbr push <id> <dir> [--to <path>]  copy a directory into the box (a git checkout: its files, minus
+                                     what git ignores); --to defaults to work, under $HOME
+  sbr pull <id> <glob>... [--from <path>] [--out <dir>]
+                                     copy files matching the globs (relative to --from, default work)
+                                     out of the box into --out (default .)
+  sbr cleanup [--run <id>] [--attempt <n>]
+                                     kill every live sandbox of a GitHub Actions run (default: this
+                                     run, from GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT; after the setup
+                                     action, only this job's, not its matrix siblings')
   sbr read <id> <path> [--out file]  read a file
   sbr write <id> <path> [--in file]  write a file (stdin if --in is omitted)
   sbr files <id> [path]              list a directory
@@ -52,6 +64,10 @@ Usage:
   sbr serve [--port 8787]            REST API; every 5 minutes it also resumes orphaned jobs
   sbr mcp                            MCP server over stdio
   sbr --version                      the installed version
+
+Remote router: with SBR_ROUTER_URL set (e.g. https://mcp.sandboxrouting.com), every command but
+job, check, reset, serve and mcp goes to that router, authenticated with SBR_TOKEN. Its keys,
+config and ledger are on the server.
 
 Spec flags:
   --provider <id>   (repeatable) only these    --exclude <id>  (repeatable)
@@ -125,6 +141,10 @@ const { values, positionals } = parseOrExit(() => parseArgs({
     out: { type: "string" },
     in: { type: "string" },
     port: { type: "string" },
+    to: { type: "string" },
+    from: { type: "string" },
+    run: { type: "string" },
+    attempt: { type: "string" },
     help: { type: "boolean", short: "h" },
     version: { type: "boolean", short: "v" },
   },
@@ -161,6 +181,8 @@ function spec(): SandboxSpec {
     execTimeoutSec: values["exec-timeout"] ? Number(values["exec-timeout"]) : undefined,
     // The router refuses an OS it doesn't know.
     os: values.os as SandboxOS | undefined,
+    // Inside GitHub Actions, the run it belongs to (for the dashboard and `sbr cleanup`).
+    metadata: withRunMetadata(undefined),
   };
 }
 
@@ -197,13 +219,13 @@ const need = (v: string | undefined, what: string): string => {
   return v;
 };
 
-/** The plan for one request under every strategy the router knows, by strategy name. */
-async function comparePlans(router: SandboxRouter, s: SandboxSpec): Promise<Record<string, Plan>> {
-  const plans = await Promise.all(router.strategies().map((st) => router.plan({ ...s, strategy: st.name })));
-  return Object.fromEntries(plans.map((p) => [p.strategy, p]));
+/** The local router, for commands that need one; a clear refusal with a remote router. */
+function localOnly(router: RouterApi, cmd: string): SandboxRouter {
+  if (router instanceof SandboxRouter) return router;
+  throw new SandboxRouterError("invalid", `sbr ${cmd} works only with a local router; unset SBR_ROUTER_URL to use it`);
 }
 
-async function main(router: SandboxRouter): Promise<number> {
+async function main(router: RouterApi): Promise<number> {
   const [cmd, a1, a2] = positionals;
   switch (cmd) {
     case "providers": {
@@ -216,23 +238,24 @@ async function main(router: SandboxRouter): Promise<number> {
         rows.push([s.id, ready, freeText(s.free), healthText(s.health), `${s.live}${s.concurrency ? `/${s.concurrency}` : ""}`, note]);
       }
       out(table(rows));
-      out(`\npaid usage: ${router.config.allowPaid ? "allowed" : "off (free tiers only)"} · strategy: ${strategyNameFor(router.config)}`);
+      if (router instanceof SandboxRouter) out(`\npaid usage: ${router.config.allowPaid ? "allowed" : "off (free tiers only)"} · strategy: ${strategyNameFor(router.config)}`);
+      else out(`\nrouter: ${(router as RemoteRouter).url} · strategy: ${(await router.listStrategies()).find((st) => st.active)?.name ?? "?"}`);
       return 0;
     }
     case "strategies": {
-      const active = strategyNameFor(router.config);
-      const list = router.strategies().map((s) => ({ name: s.name, description: s.description, active: s.name === active }));
+      const list = await router.listStrategies();
       if (values.json) return out(list), 0;
       const width = Math.max(...list.map((s) => s.name.length));
       for (const s of list) out(`${s.active ? "*" : " "} ${s.name.padEnd(width)}  ${s.description}`);
-      if (!list.some((s) => s.active)) console.error(`sbr: the config names strategy "${active}", which isn't registered`);
+      if (!list.some((s) => s.active)) console.error("sbr: the config names a strategy that isn't registered");
       return 0;
     }
     case "route": {
       const s = spec();
       if (values.compare) {
-        const mine = router.strategyFor(s).name;
-        const plans = await comparePlans(router, s);
+        // Planning once under the request's own strategy also refuses one that doesn't exist.
+        const mine = (await router.plan(s)).strategy;
+        const plans = await router.planAll(s);
         if (values.json) return out(plans), 0;
         const width = Math.max(...Object.keys(plans).map((n) => n.length));
         for (const [name, p] of Object.entries(plans)) {
@@ -335,10 +358,49 @@ async function main(router: SandboxRouter): Promise<number> {
     case "kill":
       await router.kill(need(a1, "sandbox id"));
       return 0;
+    case "push": {
+      const sbx = await router.connect(need(a1, "sandbox id"));
+      const sent = await pushDir(sbx, need(a2, "directory"), { to: values.to });
+      console.error(`sent ${a2} to ${values.to ?? "work"} (${sent.bytes} bytes in ${sent.parts} part${sent.parts === 1 ? "" : "s"})`);
+      return 0;
+    }
+    case "pull": {
+      const sbx = await router.connect(need(a1, "sandbox id"));
+      const globs = positionals.slice(2);
+      const got = await pullPaths(sbx, globs, values.out ?? ".", { from: values.from });
+      console.error(got.bytes ? `pulled ${got.bytes} bytes into ${values.out ?? "."}` : `nothing matched ${globs.join(" ")}`);
+      return 0;
+    }
+    case "cleanup": {
+      const run = values.run ?? process.env["GITHUB_RUN_ID"];
+      if (!run) throw new SandboxRouterError("invalid", "name the run: --run <id> (or run inside GitHub Actions, which sets GITHUB_RUN_ID)");
+      const attempt = values.attempt ?? (values.run ? undefined : process.env["GITHUB_RUN_ATTEMPT"]);
+      // Inside a job set up by sandboxrouting/action/setup: only this job's, not its matrix siblings'.
+      const instance = values.run ? undefined : process.env["SBR_JOB_INSTANCE"];
+      const mine = (await router.list()).filter(
+        (s) =>
+          s.metadata["github.run_id"] === run &&
+          (attempt === undefined || s.metadata["github.run_attempt"] === attempt) &&
+          (instance === undefined || s.metadata["github.job_instance"] === instance),
+      );
+      let failed = 0;
+      for (const s of mine) {
+        await router.kill(s.id).then(
+          () => out(`killed ${s.id} (${s.provider})`),
+          (e: unknown) => {
+            failed++;
+            console.error(`sbr: couldn't kill ${s.id}: ${(e as Error).message}`);
+          },
+        );
+      }
+      if (!mine.length) out(`no live sandboxes for run ${run}${attempt ? ` attempt ${attempt}` : ""}`);
+      return failed ? 1 : 0;
+    }
     case "job":
-      return job(router, a1, a2);
+      return job(localOnly(router, "job"), a1, a2);
     case "check": {
-      const status = await router.status();
+      const local = localOnly(router, "check");
+      const status = await local.status();
       const named = values.provider ?? [];
       const targets = status.filter((s) =>
         named.length ? named.includes(s.id) : s.configured && s.enabled && (s.free.state === "available" || s.free.state === "unlimited"),
@@ -350,11 +412,11 @@ async function main(router: SandboxRouter): Promise<number> {
       let failures = 0;
       for (const t of targets) {
         const started = Date.now();
-        let sbx: Awaited<ReturnType<typeof router.create>> | undefined;
+        let sbx: Awaited<ReturnType<typeof local.create>> | undefined;
         try {
           // Naming a provider is consent to use it, paid or not, for this one small check.
-          if (named.includes(t.id)) router.config.providers[t.id] = { ...router.config.providers[t.id], allowPaid: true };
-          sbx = await router.create({ providers: [t.id], timeoutSec: 300 });
+          if (named.includes(t.id)) local.config.providers[t.id] = { ...local.config.providers[t.id], allowPaid: true };
+          sbx = await local.create({ providers: [t.id], timeoutSec: 300 });
           const r = await sbx.commands.run("echo sbr-check && uname -s");
           if (r.exitCode !== 0 || !r.stdout.includes("sbr-check")) throw new Error(`exec gave exit ${r.exitCode}: ${r.stdout}${r.stderr}`);
           const payload = `sbr ${Date.now()}`;
@@ -375,13 +437,15 @@ async function main(router: SandboxRouter): Promise<number> {
       return failures ? 1 : 0;
     }
     case "sweep": {
-      const sandboxes = await router.sweep({ remote: true });
+      if (router instanceof RemoteRouter) return out(await router.sweep()), 0;
+      const local = localOnly(router, "sweep");
+      const sandboxes = await local.sweep({ remote: true });
       // Not resumeOrphans: this process exits right away, so it can't drive them.
-      out({ sandboxes, jobs: await router.jobs.sweep() });
+      out({ sandboxes, jobs: await local.jobs.sweep() });
       return 0;
     }
     case "secrets": {
-      const listing = await router.secrets.list({ ...(a1 ? { vault: a1 } : {}), ...(a2 ? { item: a2 } : {}) });
+      const listing = await localOnly(router, "secrets").secrets.list({ ...(a1 ? { vault: a1 } : {}), ...(a2 ? { item: a2 } : {}) });
       if (values.json) return out(listing), 0;
       const rows: string[][] = [];
       if (listing.vaults) rows.push(["VAULT", "ID"], ...listing.vaults.map((v) => [v.title, v.id]));
@@ -391,18 +455,19 @@ async function main(router: SandboxRouter): Promise<number> {
       return 0;
     }
     case "reset":
-      await router.clearMarks(need(a1, "provider id"));
+      await localOnly(router, "reset").clearMarks(need(a1, "provider id"));
       return 0;
     case "serve": {
+      const local = localOnly(router, "serve");
       const { createServer } = await import("./server/http.js");
       const port = Number(values.port ?? process.env["PORT"] ?? 8787);
-      const server = createServer(router);
+      const server = createServer(local);
       server.listen(port, "127.0.0.1", () => console.error(`sbr REST API on http://127.0.0.1:${port}/v1`));
       // Every 5 minutes: reconcile with providers so crashed clients' sandboxes converge, and
       // take over jobs whose runner died (this process lives on, so it can drive them).
       const sweep = async () => {
-        await router.sweep({ remote: true }).catch((e) => console.error(`[sbr] sweep: ${(e as Error).message}`));
-        await router.jobs.sweep({ resumeOrphans: true }).catch((e) => console.error(`[sbr] job sweep: ${(e as Error).message}`));
+        await local.sweep({ remote: true }).catch((e) => console.error(`[sbr] sweep: ${(e as Error).message}`));
+        await local.jobs.sweep({ resumeOrphans: true }).catch((e) => console.error(`[sbr] job sweep: ${(e as Error).message}`));
       };
       const timer = setInterval(() => void sweep(), 5 * 60_000);
       timer.unref();
@@ -410,8 +475,9 @@ async function main(router: SandboxRouter): Promise<number> {
       return 0;
     }
     case "mcp": {
+      const local = localOnly(router, "mcp");
       const { serveMcpStdio } = await import("./mcp/server.js");
-      await serveMcpStdio(router);
+      await serveMcpStdio(local);
       await new Promise(() => undefined);
       return 0;
     }
@@ -620,7 +686,7 @@ if (values.help) {
 } else if (values.version) {
   out(packageVersion());
 } else {
-  createRouter()
+  (process.env["SBR_ROUTER_URL"] ? connectRouter() : createRouter())
     .then(main)
     .then((code) => {
       process.exitCode = code;

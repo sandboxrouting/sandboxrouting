@@ -1,0 +1,19 @@
+{
+  // The action imports the router's sources from ../src; esbuild bundles them (build.mjs), so this
+  // program typechecks those files too and emits nothing.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmit": true
+  },
+  "include": ["src", "test", "build.mjs", "vitest.config.ts"]
+}

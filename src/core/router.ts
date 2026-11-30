@@ -20,6 +20,7 @@ import { Sandbox } from "./sandbox.js";
 import type { CheckpointStore } from "./jobs/types.js";
 import { FileCheckpointStore, MemoryCheckpointStore } from "./jobs/checkpoint.js";
 import { moveSandbox } from "./jobs/move.js";
+import type { RouterApi } from "./api.js";
 import { JobManager } from "./jobs/manager.js";
 import { hasSecretRefs, onePasswordResolver, Secrets } from "./secrets/index.js";
 import { packageVersion } from "../version.js";
@@ -42,10 +43,77 @@ export interface RouterOptions {
    */
   maxLive?: number;
   /**
+   * Who this router acts for, when one router serves several callers (the hosted router builds
+   * one per request). Every sandbox it creates records `tag` as `sandboxrouting.owner`. With
+   * `sees`, sandboxes whose owner it rejects don't exist for this router: get, list, connect,
+   * kill and move answer as for an unknown id, and adopting a box by provider id is refused.
+   * The sweep ignores it. Default: no owner; everything is visible.
+   */
+  owner?: { tag: string; sees?: (owner: string | undefined) => boolean };
+  /**
+   * Metadata the caller can't choose, set on every sandbox this router creates over whatever
+   * the request asked for (the hosted router: what a verified credential says about the caller).
+   */
+  stamp?: Record<string, string>;
+  /** Finished records older than this many days are folded into monthly totals. Default 62. */
+  compactAfterDays?: number;
+  /**
    * How secret references (`op://…`) are resolved. Default: from config `secrets` and the
    * environment (the 1Password CLI, or its SDK with OP_SERVICE_ACCOUNT_TOKEN).
    */
   secrets?: Secrets;
+}
+
+/** The router's own metadata namespace: keys it sets. A caller's request may not use it (`checkCallerSpec`). */
+export const ROUTER_METADATA_PREFIX = "sandboxrouting.";
+export const OWNER_KEY = "sandboxrouting.owner";
+export const IDEMPOTENCY_KEY = "sandboxrouting.idempotency";
+/** How long an idempotency key keeps answering with the sandbox it made. */
+export const IDEMPOTENCY_WINDOW_MS = 24 * 3600_000;
+const IDEMPOTENCY_KEY_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
+
+export interface CreateOptions {
+  /**
+   * Makes a retried create safe: while a sandbox made with this key in the last 24 hours is
+   * running or paused, a create with the same key returns it instead of making another. One
+   * still being made is a conflict (retry shortly). One that ended, or a create that made
+   * nothing, doesn't count: the next create with the key makes a new sandbox.
+   */
+  idempotencyKey?: string;
+}
+
+/**
+ * Checks a spec that came from outside the process (REST, MCP): its metadata may not use the
+ * router's own namespace, which records who made a sandbox and with which idempotency key.
+ */
+export function checkCallerSpec(spec: unknown): void {
+  if (!spec || typeof spec !== "object") return;
+  const metadata = (spec as { metadata?: unknown }).metadata;
+  if (metadata === undefined) return;
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) throw new SandboxRouterError("invalid", "metadata must be an object of strings");
+  for (const [k, v] of Object.entries(metadata)) {
+    if (k.startsWith(ROUTER_METADATA_PREFIX)) throw new SandboxRouterError("invalid", `metadata key ${JSON.stringify(k)} is in the router's own namespace (${ROUTER_METADATA_PREFIX}*)`);
+    if (typeof v !== "string") throw new SandboxRouterError("invalid", `metadata.${k} must be a string`);
+  }
+}
+
+/**
+ * The sandbox an idempotency key already stands for, if any: the newest record the same owner
+ * made with it inside the window. Keys are per owner, so two callers' keys never collide.
+ */
+function idempotentHit(data: LedgerData, key: string, owner: string | undefined, now: number): SandboxRecord | undefined {
+  let hit: SandboxRecord | undefined;
+  for (const rec of Object.values(data.sandboxes)) {
+    if (rec.metadata[IDEMPOTENCY_KEY] !== key || rec.metadata[OWNER_KEY] !== owner || now - Date.parse(rec.createdAt) > IDEMPOTENCY_WINDOW_MS) continue;
+    if (!hit || rec.createdAt > hit.createdAt) hit = rec;
+  }
+  return hit;
+}
+
+export interface StrategyInfo {
+  name: string;
+  description: string;
+  active: boolean;
 }
 
 export interface ProviderStatus {
@@ -84,7 +152,7 @@ export interface SandboxView {
 const DAY = 86_400_000;
 const until = (t: number | undefined) => (t === undefined ? {} : { until: t });
 
-export class SandboxRouter {
+export class SandboxRouter implements RouterApi {
   readonly config: RouterConfig;
   readonly ledger: Ledger;
   readonly checkpoints: CheckpointStore;
@@ -95,6 +163,9 @@ export class SandboxRouter {
   private usageCache = new Map<string, { at: number; usage: ProviderUsage }>();
   private jobManager?: JobManager;
   private readonly maxLive?: number;
+  private readonly owner?: RouterOptions["owner"];
+  private readonly stamp: Record<string, string>;
+  private readonly compactAfterMs: number;
   /** Secret references: resolved at the last moment, masked in command output. */
   readonly secrets: Secrets;
 
@@ -105,6 +176,12 @@ export class SandboxRouter {
     this.now = opts.now ?? Date.now;
     this.checkpoints = opts.checkpoints ?? new MemoryCheckpointStore(this.now);
     if (opts.maxLive !== undefined) this.maxLive = opts.maxLive;
+    if (opts.owner) this.owner = opts.owner;
+    this.stamp = { ...opts.stamp };
+    for (const k of Object.keys(this.stamp)) {
+      if (k.startsWith(ROUTER_METADATA_PREFIX)) throw new Error(`stamp key ${k} is in the router's own namespace`);
+    }
+    this.compactAfterMs = (opts.compactAfterDays ?? 62) * DAY;
     const sc = this.config.secrets;
     this.secrets =
       opts.secrets ??
@@ -136,6 +213,18 @@ export class SandboxRouter {
   /** Every strategy this router knows, built-in and registered. */
   strategies(): RoutingStrategy[] {
     return this.registry.list();
+  }
+
+  /** Every strategy with its description, and whether it is the configured one. */
+  async listStrategies(): Promise<StrategyInfo[]> {
+    const active = strategyNameFor(this.config);
+    return this.strategies().map((s) => ({ name: s.name, description: s.description, active: s.name === active }));
+  }
+
+  /** The plan for one request under every strategy, by strategy name (the request's own `strategy` doesn't matter). */
+  async planAll(spec: SandboxSpec = {}): Promise<Record<string, Plan>> {
+    const plans = await Promise.all(this.strategies().map((s) => this.plan({ ...spec, strategy: s.name })));
+    return Object.fromEntries(plans.map((p) => [p.strategy, p]));
   }
 
   /** The strategy a request would use (its own `strategy`, else config). Throws if unknown. */
@@ -206,8 +295,14 @@ export class SandboxRouter {
       cpu: spec.cpu || pricing.defaultCpu,
       memoryMiB: spec.memoryMiB || pricing.defaultMemoryMiB,
       nativeTemplate: spec.template?.[adapter.info.id],
-      metadata: { ...spec.metadata, "sandboxrouting.id": id },
+      // The router's own keys and the stamp go last: a request can't set them.
+      metadata: { ...spec.metadata, ...this.stamp, ...(this.owner ? { [OWNER_KEY]: this.owner.tag } : {}), "sandboxrouting.id": id },
     };
+  }
+
+  /** Whether this router may see a sandbox (its `owner` option). */
+  private visible(rec: SandboxRecord): boolean {
+    return !this.owner?.sees || this.owner.sees(rec.metadata[OWNER_KEY]);
   }
 
   /** The ranked plan for a request, without creating anything. */
@@ -235,10 +330,20 @@ export class SandboxRouter {
     return plan({ ...this.policyInput(data, spec), strategy: this.strategyFor(spec) });
   }
 
-  async create(spec: SandboxSpec = {}): Promise<Sandbox> {
+  async create(spec: SandboxSpec = {}, opts: CreateOptions = {}): Promise<Sandbox> {
+    const key = opts.idempotencyKey;
+    if (key !== undefined && !IDEMPOTENCY_KEY_SHAPE.test(key)) {
+      throw new SandboxRouterError("invalid", "an idempotency key is 1 to 200 letters, digits, '.', '_', ':' or '-'");
+    }
     await this.sweepLocal();
-    const resolved = this.resolve(spec);
-    const first = this.planWith(await this.ledger.read(), resolved);
+    const resolved = this.resolve(key === undefined ? spec : { ...spec, metadata: { ...spec.metadata, [IDEMPOTENCY_KEY]: key } });
+    const snapshot = await this.ledger.read();
+    // Before planning: the sandbox this key made may be what now fills a free tier or `maxLive`.
+    if (key !== undefined) {
+      const reused = this.reuse(snapshot, key);
+      if (reused) return reused;
+    }
+    const first = this.planWith(snapshot, resolved);
     const attempts: RouteAttempt[] = first.skipped.map((s) => ({ provider: s.provider, outcome: "skipped", detail: s.reason, ...until(s.until) }));
     const keep = this.config.routing.healthSamples;
     // The caller's references and envFrom, resolved once for every candidate. Only the adapter
@@ -256,7 +361,12 @@ export class SandboxRouter {
       // Reserve under the lock: re-check this provider on fresh data so two callers can't both
       // take the last free slot or the last of a budget. A request planned as free never
       // quietly becomes paid: it moves on to the next candidate, which may still be free.
-      const reserved = await this.ledger.update((data): true | { reason: string; until?: number } => {
+      const reserved = await this.ledger.update((data): true | Sandbox | { reason: string; until?: number } => {
+        // Again under the lock, so two creates with one key can't both get past the read above.
+        if (key !== undefined) {
+          const reused = this.reuse(data, key);
+          if (reused) return reused;
+        }
         if (this.maxLive !== undefined) {
           const now = this.now();
           const live = Object.values(data.sandboxes).filter((r) => isLive(r, now)).length;
@@ -281,6 +391,7 @@ export class SandboxRouter {
         };
         return true;
       });
+      if (reserved instanceof Sandbox) return reserved;
       if (reserved !== true) {
         attempts.push({ provider: entry.provider, outcome: "skipped", detail: reserved.reason, ...until(reserved.until) });
         continue;
@@ -346,6 +457,19 @@ export class SandboxRouter {
   }
 
   /**
+   * What a create with this idempotency key gets instead of a new sandbox: the live one the key
+   * made (`reused`), a conflict while that one is still being made, or nothing (none, or it ended).
+   */
+  private reuse(data: LedgerData, key: string): Sandbox | undefined {
+    const hit = idempotentHit(data, key, this.owner?.tag, this.now());
+    if (!hit) return undefined;
+    if (hit.state === "creating") throw new SandboxRouterError("conflict", `a create with idempotency key ${key} is still in progress; retry in a few seconds`);
+    if (hit.state !== "running" && hit.state !== "paused") return undefined;
+    if (effectiveState(hit, this.now()) === "expired") return undefined;
+    return new Sandbox(this, hit.id, hit.provider, hit.providerSandboxId, [], true);
+  }
+
+  /**
    * A box the provider made that nobody will use: its record couldn't be written, or the sweep
    * gave up on its create. Its id goes on the record before the kill, so a kill that fails, or a
    * crash in between, leaves the remote sweep something to reap.
@@ -370,7 +494,9 @@ export class SandboxRouter {
 
   /** Reattach to a sandbox by router id, or adopt one by `provider:providerSandboxId`. */
   async connect(id: string): Promise<Sandbox> {
-    const rec = (await this.ledger.read()).sandboxes[id];
+    const found = (await this.ledger.read()).sandboxes[id];
+    const rec = found && this.visible(found) ? found : undefined;
+    if (found && !rec) throw new SandboxRouterError("not_found", `no sandbox ${id}`);
     if (rec) {
       if (rec.state === "creating") throw new SandboxRouterError("invalid", `${id} is still being created`);
       if (!rec.providerSandboxId) throw new SandboxRouterError("not_found", `${id} never started (${rec.state})`);
@@ -378,6 +504,8 @@ export class SandboxRouter {
     }
     const sep = id.indexOf(":");
     if (sep > 0) {
+      // Adopting by provider id would let a caller who sees only its own sandboxes take any box.
+      if (this.owner?.sees) throw new SandboxRouterError("invalid", "adopting a sandbox by provider id isn't allowed with this credential");
       const provider = id.slice(0, sep);
       const psid = id.slice(sep + 1);
       const adapter = this.adapter(provider);
@@ -393,7 +521,7 @@ export class SandboxRouter {
             cpu: adapter.info.pricing.defaultCpu,
             memoryMiB: adapter.info.pricing.defaultMemoryMiB,
             createdAt: new Date(now).toISOString(),
-            metadata: { adopted: "true" },
+            metadata: { adopted: "true", ...this.stamp, ...(this.owner ? { [OWNER_KEY]: this.owner.tag } : {}) },
           },
           { type: "created", providerSandboxId: psid, timeoutSec: this.config.defaults.timeoutSec },
           now,
@@ -407,14 +535,14 @@ export class SandboxRouter {
   async get(id: string): Promise<SandboxView | undefined> {
     const data = await this.ledger.read();
     const rec = data.sandboxes[id];
-    return rec ? this.view(rec, this.now()) : undefined;
+    return rec && this.visible(rec) ? this.view(rec, this.now()) : undefined;
   }
 
   async list(opts: { all?: boolean } = {}): Promise<SandboxView[]> {
     const data = await this.ledger.read();
     const now = this.now();
     return Object.values(data.sandboxes)
-      .filter((r) => opts.all || isLive(r, now) || r.state === "paused")
+      .filter((r) => this.visible(r) && (opts.all || isLive(r, now) || r.state === "paused"))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .map((r) => this.view(r, now));
   }
@@ -687,10 +815,10 @@ export class SandboxRouter {
     return result;
   }
 
-  /** Folds finished records older than 62 days into per-month totals so the ledger stays small. */
+  /** Folds finished records older than `compactAfterDays` (default 62) into per-month totals so the ledger stays small. */
   private async compactIfDue(snapshot: LedgerData): Promise<void> {
     const now = this.now();
-    const cutoff = now - 62 * DAY;
+    const cutoff = now - this.compactAfterMs;
     const old = (r: SandboxRecord) => (r.state === "stopped" || r.state === "failed") && Date.parse(r.endedAt) < cutoff;
     if (!Object.values(snapshot.sandboxes).some(old)) return;
     await this.ledger.update((data) => {

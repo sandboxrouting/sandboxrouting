@@ -10,7 +10,7 @@ import { applyBatch } from "../ingest.js";
 import type { AccountCredentials } from "./credentials.js";
 import type { AccountSecrets } from "./onepassword.js";
 import { PostgresLedger } from "./ledger.js";
-import { hostedAdapters, observeInto, providerSnapshots, SandboxRouter, toRouterConfig, type ProviderAdapter } from "./from-router.js";
+import { hostedAdapters, observeInto, OWNER_KEY, providerSnapshots, SandboxRouter, toRouterConfig, type ProviderAdapter } from "./from-router.js";
 
 export interface AccountRouterDeps {
   db: Db;
@@ -27,6 +27,29 @@ export interface AccountRouterDeps {
   now?: () => number;
   log: (msg: string, err?: unknown) => void;
 }
+
+/**
+ * Sandbox metadata the hosted router reports to the dashboard's tables: who made each sandbox,
+ * and the GitHub Actions run it belongs to. Nothing else a caller puts in metadata leaves the ledger.
+ */
+export const HOSTED_METADATA_KEYS = [
+  OWNER_KEY,
+  "github.repository",
+  "github.workflow_ref",
+  "github.run_id",
+  "github.run_attempt",
+  "github.job",
+  "github.job_instance",
+  "github.ref",
+  "github.sha",
+] as const;
+
+/**
+ * Finished records stay in the ledger this long, then fold into monthly totals (which free
+ * tiers and budgets still read). Their history lives on in the dashboard's tables, so the
+ * ledger row a busy account rewrites on every write stays small.
+ */
+export const HOSTED_COMPACT_AFTER_DAYS = 3;
 
 /**
  * Who the router acts for: a caller (its key is re-checked under the lock on every write), with
@@ -51,7 +74,7 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
     authorized:
       "principal" in acting ? async (q, account) => account.status === "active" && (await plugins.auth.stillAuthorized(acting.principal, q)) : undefined,
     afterWrite: async (q, data, report) => {
-      observeInto(report, data, now(), [], snapshots);
+      observeInto(report, data, now(), HOSTED_METADATA_KEYS, snapshots);
       const events = report.pending;
       report.pending = [];
       if (!events.length) return;
@@ -60,5 +83,18 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
     },
   });
 
-  return new SandboxRouter({ config, providers: adapters, ledger, env, maxLive: deps.maxLive, now, secrets });
+  const owner = "principal" in acting ? { owner: ownerFor(acting.principal) } : {};
+  return new SandboxRouter({ config, providers: adapters, ledger, env, maxLive: deps.maxLive, now, compactAfterDays: HOSTED_COMPACT_AFTER_DAYS, secrets, ...owner });
+}
+
+/**
+ * Each sandbox records the credential that made it. A router key reaches only the sandboxes it
+ * made: a key leaked from a CI job or an agent can't read, run in or kill the account's other
+ * boxes, and can't adopt one by its provider id. The account's admin keys and the dashboard's
+ * sign-ins reach every sandbox in the account. Nothing reaches another account's: its router is
+ * built from that account's ledger and keys alone. The sweep has no owner and sees everything.
+ */
+export function ownerFor(p: Principal): { tag: string; sees?: (owner: string | undefined) => boolean } {
+  const tag = `${p.via}:${p.credentialId}`;
+  return p.scope === "admin" ? { tag } : { tag, sees: (o) => o === tag };
 }

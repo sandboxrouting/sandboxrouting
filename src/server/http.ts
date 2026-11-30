@@ -7,11 +7,13 @@
 //                                            compare=1: {[strategy]: plan} under every strategy
 //   GET    /v1/secrets[?vault=&item=]        1Password vaults, a vault's items, or an item's fields: names and
 //                                            op:// references, never values (needs secrets.onepassword.allow)
-//   POST   /v1/sandboxes                     SandboxSpec → sandbox (+ route); env values may be op:// references
+//   POST   /v1/sandboxes                     SandboxSpec → 201, sandbox (+ route); env values may be op:// references.
+//                                            With an Idempotency-Key header, a retry returns the sandbox that key made: 200, route []
 //   GET    /v1/sandboxes[?all=1]             list
 //   GET    /v1/sandboxes/{id}                one
 //   DELETE /v1/sandboxes/{id}                kill
-//   POST   /v1/sandboxes/{id}/exec           {command, cwd?, env?, timeoutSec?} → {stdout, stderr, exitCode}
+//   POST   /v1/sandboxes/{id}/exec           {command, cwd?, env?, timeoutSec?} → {stdout, stderr, exitCode};
+//                                            with accept: application/x-ndjson, streamed (see EXEC STREAM below)
 //   GET    /v1/sandboxes/{id}/files?path=    file bytes
 //   PUT    /v1/sandboxes/{id}/files?path=    write bytes
 //   GET    /v1/sandboxes/{id}/files/list?path=
@@ -31,9 +33,8 @@
 
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
-import type { SandboxRouter } from "../core/router.js";
-import { strategyNameFor } from "../core/config.js";
-import { classify, NoProviderAvailableError, type ErrorKind } from "../core/errors.js";
+import { checkCallerSpec, type SandboxRouter } from "../core/router.js";
+import { classify, NoProviderAvailableError, SandboxRouterError, type ErrorKind } from "../core/errors.js";
 import type { JobManagerApi, JobRunOptions, JobSpec, JobView } from "../core/jobs/types.js";
 import type { SandboxSpec } from "../core/types.js";
 
@@ -83,6 +84,64 @@ function authorized(req: IncomingMessage, token: string | undefined): boolean {
   return given.length === want.length && timingSafeEqual(given, want);
 }
 
+/**
+ * EXEC STREAM. With `accept: application/x-ndjson`, exec answers 200 at once and writes one JSON
+ * object per line while the command runs:
+ *
+ *   {"t":"out","d":"…"}   stdout       {"t":"err","d":"…"}   stderr       {"t":"hb"}   every 15 s
+ *
+ * and ends with exactly one of {"t":"exit","code":n} or {"t":"error","kind":"…","message":"…"}.
+ * A stream that ends without one of those two lines was cut off: the command's outcome is unknown.
+ * When the client goes away the command runs on; only the writing stops.
+ */
+export type ExecStreamLine =
+  | { t: "out" | "err"; d: string }
+  | { t: "hb" }
+  | { t: "exit"; code: number }
+  | { t: "error"; kind: ErrorKind | "internal"; message: string; provider?: string };
+
+export const EXEC_STREAM_TYPE = "application/x-ndjson";
+const HEARTBEAT_MS = 15_000;
+
+async function execStream(
+  res: ServerResponse,
+  run: (onOut: (d: string) => void, onErr: (d: string) => void) => Promise<{ exitCode: number }>,
+  heartbeatMs = HEARTBEAT_MS,
+): Promise<void> {
+  res.writeHead(200, { "content-type": EXEC_STREAM_TYPE, "cache-control": "no-store", "x-accel-buffering": "no" });
+  const write = (line: ExecStreamLine) => {
+    if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(line)}\n`);
+  };
+  const beat = setInterval(() => write({ t: "hb" }), heartbeatMs);
+  try {
+    const r = await run(
+      (d) => d && write({ t: "out", d }),
+      (d) => d && write({ t: "err", d }),
+    );
+    write({ t: "exit", code: r.exitCode });
+  } catch (raw) {
+    const err = classify(raw);
+    write({ t: "error", kind: err.kind, message: err.message, ...(err.provider ? { provider: err.provider } : {}) });
+  } finally {
+    clearInterval(beat);
+    res.end();
+  }
+}
+
+/** The Idempotency-Key header, if the request sent one. */
+function idempotencyKey(req: IncomingMessage): string | undefined {
+  const raw = req.headers["idempotency-key"];
+  const v = Array.isArray(raw) ? raw[0] : raw;
+  return v === undefined || v === "" ? undefined : v;
+}
+
+/** A spec from the request body: an object whose metadata stays out of the router's namespace. */
+function callerSpec<T>(spec: T): T {
+  if (spec !== undefined && (spec === null || typeof spec !== "object" || Array.isArray(spec))) throw new SandboxRouterError("invalid", "the spec must be an object");
+  checkCallerSpec(spec);
+  return spec;
+}
+
 type Started = { claimed: JobView } | { ended: JobView };
 
 /**
@@ -118,12 +177,14 @@ export interface HandleOptions {
    * which builds a router per request). Default true.
    */
   jobs?: boolean;
+  /** How often a streamed exec writes a heartbeat line. Default 15 s; tests shorten it. */
+  heartbeatMs?: number;
 }
 
-export function createServer(router: SandboxRouter): Server {
+export function createServer(router: SandboxRouter, opts: HandleOptions = {}): Server {
   return createHttpServer(async (req, res) => {
     if (!authorized(req, router.config.serverToken)) return send(res, 401, { error: "unauthorized" });
-    await handleRequest(router, req, res);
+    await handleRequest(router, req, res, opts);
   });
 }
 
@@ -133,6 +194,7 @@ export function createServer(router: SandboxRouter): Server {
  */
 export async function handleRequest(router: SandboxRouter, req: IncomingMessage, res: ServerResponse, opts: HandleOptions = {}): Promise<void> {
   const withJobs = opts.jobs !== false;
+  const streamOpts = { heartbeatMs: opts.heartbeatMs ?? HEARTBEAT_MS };
   const jobs = (): JobManagerApi => router.jobs;
   try {
     const url = new URL(req.url ?? "/", "http://localhost");
@@ -145,10 +207,7 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
     if (resource === "providers" && method === "GET") {
       return send(res, 200, await router.status({ refreshUsage: url.searchParams.get("refresh") === "1" }));
     }
-    if (resource === "strategies" && method === "GET") {
-      const active = strategyNameFor(router.config);
-      return send(res, 200, router.strategies().map((s) => ({ name: s.name, description: s.description, active: s.name === active })));
-    }
+    if (resource === "strategies" && method === "GET") return send(res, 200, await router.listStrategies());
     if (resource === "secrets" && method === "GET" && !id) {
       if (!router.secrets.configured) return send(res, 404, { error: "secret references aren't turned on here" });
       const vault = url.searchParams.get("vault") ?? undefined;
@@ -158,10 +217,7 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
     }
     if (resource === "route" && method === "POST") {
       const spec = await json<SandboxSpec>(req);
-      if (url.searchParams.get("compare") !== "1") return send(res, 200, await router.plan(spec));
-      // The same request under every strategy, so the request's own `strategy` doesn't matter.
-      const plans = await Promise.all(router.strategies().map((s) => router.plan({ ...spec, strategy: s.name })));
-      return send(res, 200, Object.fromEntries(plans.map((p) => [p.strategy, p])));
+      return send(res, 200, url.searchParams.get("compare") === "1" ? await router.planAll(spec) : await router.plan(spec));
     }
     if (resource === "sweep" && method === "POST") {
       const sandboxes = await router.sweep({ remote: true });
@@ -173,8 +229,9 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
     if (resource === "sandboxes") {
       if (!id) {
         if (method === "POST") {
-          const sbx = await router.create(await json<SandboxSpec>(req));
-          return send(res, 201, { ...(await sbx.info()), route: sbx.route });
+          const key = idempotencyKey(req);
+          const sbx = await router.create(callerSpec(await json<SandboxSpec>(req)), key === undefined ? {} : { idempotencyKey: key });
+          return send(res, sbx.reused ? 200 : 201, { ...(await sbx.info()), route: sbx.route });
         }
         if (method === "GET") return send(res, 200, await router.list({ all: url.searchParams.get("all") === "1" }));
       } else {
@@ -190,7 +247,7 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
         if (sub === "move" && method === "POST") {
           const b = await json<{ workdir?: string; spec?: SandboxSpec }>(req);
           if (b.workdir !== undefined && typeof b.workdir !== "string") return send(res, 400, { error: "workdir must be a path" });
-          const sbx = await router.move(id, { workdir: b.workdir, spec: b.spec });
+          const sbx = await router.move(id, { workdir: b.workdir, spec: b.spec === undefined ? undefined : callerSpec(b.spec) });
           return send(res, 201, { ...(await sbx.info()), route: sbx.route });
         }
         const sbx = await router.connect(id);
@@ -198,7 +255,11 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
         if (sub === "exec" && method === "POST") {
           const b = await json<{ command: string; cwd?: string; env?: Record<string, string>; timeoutSec?: number }>(req);
           if (typeof b.command !== "string") return send(res, 400, { error: "command is required" });
-          return send(res, 200, await sbx.commands.run(b.command, b));
+          const opts = { cwd: b.cwd, env: b.env, timeoutSec: b.timeoutSec };
+          if ((req.headers.accept ?? "").includes(EXEC_STREAM_TYPE)) {
+            return await execStream(res, (onStdout, onStderr) => sbx.commands.run(b.command, { ...opts, onStdout, onStderr }), streamOpts.heartbeatMs);
+          }
+          return send(res, 200, await sbx.commands.run(b.command, opts));
         }
         if (sub === "files" && subsub === "list" && method === "GET") return send(res, 200, await sbx.files.list(path));
         if (sub === "files" && !subsub && method === "GET") {
@@ -233,6 +294,7 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
       if (!id) {
         if (method === "POST") {
           const spec = await json<JobSpec>(req);
+          if (spec && typeof spec === "object" && spec.sandbox !== undefined) callerSpec(spec.sandbox);
           // run() checks the request (checkJobSpec): an invalid one rejects before the claim, as a 400.
           const { first, done } = start((opts) => jobsApi.run(spec, opts));
           const started = await first;

@@ -30,12 +30,12 @@ jobs:
     env:
       MCP_PUBLISHER_VERSION: v1.8.11
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      # No dependency cache: a release builds from a clean install (setup-node's advice against cache poisoning).
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-          cache: npm
       # Trusted publishing needs npm 11.5.1 or later.
       - run: npm install -g npm@^11.5.1
 

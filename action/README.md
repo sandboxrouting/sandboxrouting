@@ -14,7 +14,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: sandboxrouting/action@v1
         with:
           router-key: ${{ secrets.SBR_ROUTER_KEY }}
@@ -23,7 +23,7 @@ jobs:
           memory: 4096
           run: npm ci && npm test
           artifacts: coverage/**
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with: { name: coverage, path: sbr-artifacts }
 ```
@@ -79,7 +79,7 @@ What happens:
       - id: box
         run: echo "id=$(sbr create --image node:22 --needs ports --timeout 1800)" >> "$GITHUB_OUTPUT"
       - run: sbr push ${{ steps.box.outputs.id }} . --to work
-      - run: sbr exec ${{ steps.box.outputs.id }} -- 'cd work && npm ci && npm run build'
+      - run: sbr exec ${{ steps.box.outputs.id }} -- 'cd ~/work && npm ci && npm run build'
       - run: echo "Preview at $(sbr url ${{ steps.box.outputs.id }} 3000)" >> "$GITHUB_STEP_SUMMARY"
       # The setup action's post step kills this job's sandboxes when the job ends.
 ```

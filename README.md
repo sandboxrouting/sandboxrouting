@@ -615,6 +615,63 @@ snippet for each client (Cursor, Codex, VS Code, T3 Code, Gemini CLI, Zed and mo
 clone, `node /path/to/sandboxrouting/dist/cli.js mcp` runs the local build instead. The server
 is listed in the MCP Registry as `com.sandboxrouting/sandboxrouting`.
 
+## GitHub Actions
+
+[`sandboxrouting/action`](https://github.com/sandboxrouting/action) runs a step of a workflow in a
+sandbox the hosted router picks, on the provider keys you saved on the
+[dashboard](https://app.sandboxrouting.com), so they never go into GitHub. The step's output streams
+into the job log, the script's exit code is the step's, and the box is killed when the step ends,
+even if the job fails or is cancelled.
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: sandboxrouting/action@v1
+        with:
+          router-key: ${{ secrets.SBR_ROUTER_KEY }}
+          image: node:22
+          run: npm ci && npm test
+          artifacts: coverage/**
+```
+
+Make a **Router** key on the dashboard's API keys page and store it as the `SBR_ROUTER_KEY`
+repository secret. A router key reaches only the sandboxes it made and can't change your provider
+keys or routing, so give CI its own. The checkout is uploaded to the box (minus what git ignores),
+`artifacts` come back into `sbr-artifacts/` even when the script fails, and the job summary shows
+which provider ran it, which were skipped and why, and the cost. Every input and output is in the
+[action's README](https://github.com/sandboxrouting/action#readme).
+
+For the rest of a job, `sandboxrouting/action/setup@v1` puts `sbr` on the PATH, pointed at the
+hosted router, and kills the job's sandboxes when it ends:
+
+```yaml
+      - uses: sandboxrouting/action/setup@v1
+        with:
+          router-key: ${{ secrets.SBR_ROUTER_KEY }}
+      - run: |
+          id=$(sbr create --needs ports --timeout 1800)
+          sbr push "$id" . --to work
+          sbr exec "$id" -- 'cd ~/work && npm ci && npm run build'
+          echo "Preview: $(sbr url "$id" 3000)" >> "$GITHUB_STEP_SUMMARY"
+```
+
+Code can do the same with `connectRouter()`, which has the SDK's shape (`create`, `connect`,
+`list`, `kill`, `plan`, …) and talks to a router over REST: the hosted one, or your own
+`sbr serve`. It reads `SBR_ROUTER_URL` and `SBR_TOKEN` (the setup action sets both), retries a
+create safely with an idempotency key, never retries a command, and streams command output.
+
+```ts
+import { connectRouter, createRouter } from "sandboxrouting";
+const router = process.env.SBR_ROUTER_URL ? await connectRouter() : await createRouter();
+```
+
+`sbr` itself talks to a remote router when `SBR_ROUTER_URL` is set: `sbr push <id> <dir>` and
+`sbr pull <id> <paths…>` move files in checked parts, and `sbr cleanup` kills a run's leftovers.
+Sandboxes made inside a workflow record its repository, run and job, which the dashboard shows.
+
 ## AgentRun
 
 `sandboxrouting/agentrun` is a computer provider for [AgentRun](https://agentrun.ai/): one provider that gives an

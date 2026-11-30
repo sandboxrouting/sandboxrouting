@@ -2,7 +2,7 @@
 # exact code already passed. `npx hushrun init` adds the repository's URL on hushrun and the log
 # key once the repository is on GitHub.
 version: 1
-repository: github.com/jccorzo/sandboxrouting
+repository: github.com/sandboxrouting/sandboxrouting
 repository_url: https://api.hushrun.com/l/jccorzot/sandboxrouting
 
 # Five projects share the repository. Each check names its scope (`hushrun run --scope …`), so a

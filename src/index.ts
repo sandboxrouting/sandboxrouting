@@ -21,6 +21,20 @@ export { loadConfig, parseConfig, configSchema, strategyNameFor, type RouterConf
 export { FileLedger, MemoryLedger, type Ledger, type LedgerData, type ProviderMark, type HealthSample } from "./core/ledger.js";
 export { SandboxRouterError, NoProviderAvailableError, ConflictError, classify, type ErrorKind, type RouteAttempt } from "./core/errors.js";
 export { freeStatus, monthWindow, type FreeStatus } from "./core/metering.js";
+export {
+  Secrets,
+  SecretError,
+  OpCliResolver,
+  OpSdkResolver,
+  isSecretRef,
+  hasSecretRefs,
+  onePasswordResolver,
+  type SecretsOptions,
+  type SecretResolver,
+  type SecretListing,
+  type SecretErrorKind,
+  type Resolved,
+} from "./core/secrets/index.js";
 export { availability, quotaState, type Availability, type QuotaState } from "./core/marks.js";
 export { plan, eligibility, type Plan, type PlanEntry, type Lane } from "./core/policy.js";
 export type { Billing, Candidate, ProviderHealth, RoutingContext, RoutingStrategy, StrategyResult } from "./core/routing/types.js";

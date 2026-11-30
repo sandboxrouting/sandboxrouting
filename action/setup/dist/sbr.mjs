@@ -4935,6 +4935,30 @@ var init_config = __esm({
       /** Bearer token required by `sbr serve`. */
       serverToken: external_exports.string().optional(),
       /**
+       * Secret references (`op://vault/item/field`) wherever a secret value goes: provider variables
+       * and a sandbox's or a command's env. See docs/1password.md.
+       */
+      secrets: external_exports.object({
+        onepassword: external_exports.object({
+          /** `cli`: the `op` CLI. `sdk`: @1password/sdk. `auto`: the SDK with OP_SERVICE_ACCOUNT_TOKEN, else the CLI. */
+          via: external_exports.enum(["auto", "cli", "sdk"]).default("auto"),
+          /** The account to use (CLI `--account`; the desktop app for the SDK). */
+          account: external_exports.string().min(1).optional(),
+          /** The `op` binary. Default `op` on PATH. */
+          cliPath: external_exports.string().min(1).optional(),
+          /** How long a resolved value is kept in memory. */
+          cacheTtlSec: external_exports.number().int().nonnegative().default(600),
+          /**
+           * References a caller (an agent, a REST client) may put in a sandbox, e.g.
+           * `op://Sandbox/*`; `env:<id>` for a 1Password Environment. Unset: any. Provider
+           * variables from the environment aren't limited by it.
+           */
+          allow: external_exports.array(external_exports.string().min(1)).max(100).optional()
+        }).strict().default({}),
+        /** Replace resolved values with *** in command output. */
+        mask: external_exports.boolean().default(true)
+      }).strict().default({}),
+      /**
        * Send ledger events (sandbox lifecycles, marks, health, job moves) to a sandboxrouting back
        * end for its dashboard. Off unless `url` and `token` are set (also SBR_REPORT_URL and
        * SBR_REPORT_TOKEN). Only ids, providers, sizes, times, states and prices leave the machine,
@@ -5716,12 +5740,562 @@ var init_policy = __esm({
   }
 });
 
+// ../src/core/secrets/types.ts
+var SecretError, isSecretRef, hasSecretRefs;
+var init_types5 = __esm({
+  "../src/core/secrets/types.ts"() {
+    "use strict";
+    SecretError = class extends Error {
+      constructor(kind, message, options) {
+        super(message, options);
+        this.kind = kind;
+        this.name = "SecretError";
+      }
+      kind;
+    };
+    isSecretRef = (v) => typeof v === "string" && /^op:\/\/[^/\r\n]+\/[^/\r\n]+\/[^\r\n]*[^/\r\n]$/.test(v);
+    hasSecretRefs = (env) => !!env && Object.values(env).some((v) => isSecretRef(v));
+  }
+});
+
+// ../src/core/secrets/onepassword-cli.ts
+import { spawn } from "node:child_process";
+import { randomBytes as randomBytes2 } from "node:crypto";
+function classifyOpError(text5) {
+  if (/rate.?limit|too many requests|\b429\b/i.test(text5)) return "rate_limit";
+  if (/invalid secret reference|isn't a valid|invalid character|could not parse|malformed/i.test(text5)) return "invalid";
+  if (/not (currently )?signed in|sign ?in|session (has )?expired|unauthori[sz]ed|authoriz|forbidden|access denied|token (is )?(invalid|revoked|expired)|\b40[13]\b|locked/i.test(text5))
+    return "denied";
+  if (/isn't (an item|a vault|a field)|not found|could not find|no item|no vault|no field|doesn't (exist|have)|does not (exist|have)/i.test(text5)) return "not_found";
+  return "unavailable";
+}
+var firstLine, OpCliResolver;
+var init_onepassword_cli = __esm({
+  "../src/core/secrets/onepassword-cli.ts"() {
+    "use strict";
+    init_types5();
+    firstLine = (s2) => s2.split("\n").map((l) => l.replace(/^\[ERROR\]\s*[\d/: ]*\s*/, "").trim()).find(Boolean) ?? "";
+    OpCliResolver = class {
+      constructor(opts = {}) {
+        this.opts = opts;
+        this.bin = opts.path ?? "op";
+        this.timeoutMs = opts.timeoutMs ?? 6e4;
+      }
+      opts;
+      name = "1Password CLI";
+      bin;
+      timeoutMs;
+      run(args, input) {
+        const env = {};
+        for (const [k, v] of Object.entries({ ...process.env, ...this.opts.env ?? {} })) if (typeof v === "string") env[k] = v;
+        const all2 = this.opts.account ? [...args, "--account", this.opts.account] : args;
+        return new Promise((resolve2, reject) => {
+          const child = spawn(this.bin, all2, { env, stdio: ["pipe", "pipe", "pipe"] });
+          let stdout = "";
+          let stderr = "";
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            reject(new SecretError("unavailable", `${this.bin} ${args[0]} took longer than ${Math.round(this.timeoutMs / 1e3)} s`));
+          }, this.timeoutMs);
+          child.stdout.setEncoding("utf8").on("data", (c) => stdout += c);
+          child.stderr.setEncoding("utf8").on("data", (c) => stderr += c);
+          child.on("error", (err) => {
+            clearTimeout(timer);
+            reject(
+              err.code === "ENOENT" ? new SecretError(
+                "unavailable",
+                `the 1Password CLI (${this.bin}) isn't installed or isn't on PATH: install it (https://developer.1password.com/docs/cli/get-started), or npm install @1password/sdk and set OP_SERVICE_ACCOUNT_TOKEN`,
+                { cause: err }
+              ) : new SecretError("unavailable", `running ${this.bin}: ${err.message}`, { cause: err })
+            );
+          });
+          child.on("close", (code) => {
+            clearTimeout(timer);
+            resolve2({ code: code ?? 1, stdout, stderr });
+          });
+          child.stdin.on("error", () => void 0);
+          child.stdin.end(input ?? "");
+        });
+      }
+      failure(r, what) {
+        const line = firstLine(r.stderr) || `exit ${r.code}`;
+        return new SecretError(classifyOpError(r.stderr), `${what}: ${line}`);
+      }
+      async resolveAll(refs) {
+        const out2 = /* @__PURE__ */ new Map();
+        const unique = [...new Set(refs)];
+        if (!unique.length) return out2;
+        if (unique.length > 1) {
+          const batch = await this.inject(unique);
+          if (batch) return batch;
+        }
+        let next = 0;
+        const worker = async () => {
+          while (next < unique.length) {
+            const ref2 = unique[next++];
+            try {
+              const r = await this.run(["read", "--no-newline", ref2]);
+              out2.set(ref2, r.code === 0 ? { value: r.stdout } : { error: this.failure(r, ref2) });
+            } catch (err) {
+              out2.set(ref2, { error: err instanceof SecretError ? err : new SecretError("unavailable", String(err)) });
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, unique.length) }, worker));
+        return out2;
+      }
+      /** All of them in one `op inject`; undefined when it failed (then each is read on its own). */
+      async inject(refs) {
+        const nonce = randomBytes2(12).toString("hex");
+        const mark = (i) => `<<sbr-${nonce}-${i}>>`;
+        const template = refs.map((ref2, i) => `${mark(i)}{{ ${ref2} }}`).join("") + mark(refs.length);
+        let r;
+        try {
+          r = await this.run(["inject"], template);
+        } catch (err) {
+          if (err instanceof SecretError && err.kind === "unavailable") return new Map(refs.map((ref2) => [ref2, { error: err }]));
+          return void 0;
+        }
+        if (r.code !== 0) {
+          const kind = classifyOpError(r.stderr);
+          if (kind === "denied" || kind === "rate_limit") {
+            const err = this.failure(r, "1Password");
+            return new Map(refs.map((ref2) => [ref2, { error: err }]));
+          }
+          return void 0;
+        }
+        const out2 = /* @__PURE__ */ new Map();
+        for (let i = 0; i < refs.length; i++) {
+          const start2 = r.stdout.indexOf(mark(i));
+          const end = r.stdout.indexOf(mark(i + 1));
+          if (start2 < 0 || end < start2) return void 0;
+          out2.set(refs[i], { value: r.stdout.slice(start2 + mark(i).length, end) });
+        }
+        return out2;
+      }
+      async json(args, what) {
+        const r = await this.run([...args, "--format", "json"]);
+        if (r.code !== 0) throw this.failure(r, what);
+        try {
+          return JSON.parse(r.stdout);
+        } catch {
+          throw new SecretError("unavailable", `${what}: ${this.bin} didn't answer JSON`);
+        }
+      }
+      async list(where) {
+        if (!where.vault) {
+          const vaults = await this.json(["vault", "list"], "listing vaults");
+          return { vaults: vaults.map((v) => ({ id: v.id, title: v.name })) };
+        }
+        if (!where.item) {
+          const items = await this.json(
+            ["item", "list", "--vault", where.vault],
+            `listing ${where.vault}`
+          );
+          return {
+            items: items.map((i) => {
+              const vault2 = i.vault?.name ?? where.vault;
+              return { id: i.id, title: i.title, vault: vault2, ...i.category ? { category: i.category } : {}, ref: `op://${vault2}/${i.title}` };
+            })
+          };
+        }
+        const item = await this.json(["item", "get", where.item, "--vault", where.vault], `reading ${where.vault}/${where.item}`);
+        const vault = item.vault?.name ?? where.vault;
+        return {
+          fields: (item.fields ?? []).filter((f) => f.label || f.id).map((f) => {
+            const title = f.label || f.id;
+            const section = f.section?.label;
+            return {
+              title,
+              ...f.type ? { type: f.type } : {},
+              ...section ? { section } : {},
+              ref: f.reference ?? `op://${vault}/${item.title}/${section ? `${section}/` : ""}${title}`
+            };
+          })
+        };
+      }
+    };
+  }
+});
+
+// ../src/core/secrets/onepassword-sdk.ts
+async function loadOnePasswordSdk() {
+  try {
+    const pkg = "@1password/sdk";
+    return await import(pkg);
+  } catch (err) {
+    if (err.code === "ERR_MODULE_NOT_FOUND" || /Cannot find (module|package)/.test(String(err))) {
+      throw new SecretError("unavailable", "reading 1Password with a service-account token needs its SDK: npm install @1password/sdk (or use the 1Password CLI, op)", {
+        cause: err
+      });
+    }
+    throw err;
+  }
+}
+async function onePasswordSdkAvailable() {
+  try {
+    await loadOnePasswordSdk();
+    return true;
+  } catch {
+    return false;
+  }
+}
+function classifySdkError(err) {
+  if (err instanceof SecretError) return err;
+  const name = err instanceof Error ? err.constructor.name || err.name : "";
+  const message = err instanceof Error ? err.message : String(err);
+  let kind = "unavailable";
+  if (name === "RateLimitExceededError" || /rate.?limit|too many requests/i.test(message)) kind = "rate_limit";
+  else if (name === "AuthExpiredError" || name === "DesktopSessionExpiredError" || /unauthori[sz]ed|invalid (service account )?token|authenticat|forbidden|revoked|expired/i.test(message))
+    kind = "denied";
+  else if (/not found|no (vault|item)/i.test(message)) kind = "not_found";
+  return new SecretError(kind, `1Password: ${message.slice(0, 300)}`, { cause: err });
+}
+var REF_ERRORS, OpSdkResolver;
+var init_onepassword_sdk = __esm({
+  "../src/core/secrets/onepassword-sdk.ts"() {
+    "use strict";
+    init_types5();
+    REF_ERRORS = {
+      parsing: "invalid",
+      fieldNotFound: "not_found",
+      vaultNotFound: "not_found",
+      itemNotFound: "not_found",
+      noMatchingSections: "not_found",
+      tooManyVaults: "invalid",
+      tooManyItems: "invalid",
+      tooManyMatchingFields: "invalid"
+    };
+    OpSdkResolver = class {
+      constructor(opts) {
+        this.opts = opts;
+      }
+      opts;
+      name = "1Password SDK";
+      client;
+      async sdk() {
+        this.client ??= (async () => {
+          const mod = await (this.opts.load ?? loadOnePasswordSdk)();
+          const auth73 = "token" in this.opts.auth ? this.opts.auth.token : new mod.DesktopAuth(this.opts.auth.desktopAccount);
+          return mod.createClient({ auth: auth73, integrationName: "sandboxrouting", integrationVersion: this.opts.integrationVersion });
+        })();
+        try {
+          return await this.client;
+        } catch (err) {
+          this.client = void 0;
+          throw classifySdkError(err);
+        }
+      }
+      /** Runs an SDK call; an expired session makes the next call sign in again. */
+      async call(fn) {
+        const client2 = await this.sdk();
+        try {
+          return await fn(client2);
+        } catch (raw) {
+          const err = classifySdkError(raw);
+          if (err.kind === "denied") this.client = void 0;
+          throw err;
+        }
+      }
+      async resolveAll(refs) {
+        const unique = [...new Set(refs)];
+        const out2 = /* @__PURE__ */ new Map();
+        if (!unique.length) return out2;
+        let res;
+        try {
+          res = await this.call((c) => c.secrets.resolveAll(unique));
+        } catch (err) {
+          const e = classifySdkError(err);
+          for (const ref2 of unique) out2.set(ref2, { error: e });
+          return out2;
+        }
+        for (const ref2 of unique) {
+          const r = res.individualResponses[ref2];
+          if (r?.content && typeof r.content.secret === "string") out2.set(ref2, { value: r.content.secret });
+          else {
+            const type = r?.error?.type ?? "other";
+            const detail = r?.error?.message ? `: ${String(r.error.message).slice(0, 200)}` : "";
+            out2.set(ref2, { error: new SecretError(REF_ERRORS[type] ?? "unavailable", `${ref2}: ${type}${detail}`) });
+          }
+        }
+        return out2;
+      }
+      async environment(id2) {
+        const res = await this.call((c) => c.environments.getVariables(id2));
+        return Object.fromEntries(res.variables.map((v) => [v.name, v.value]));
+      }
+      async list(where) {
+        const vaults = await this.call((c) => c.vaults.list());
+        if (!where.vault) return { vaults: vaults.map((v) => ({ id: v.id, title: v.title })) };
+        const lc = where.vault.toLowerCase();
+        const vault = vaults.find((v) => v.id === where.vault || v.title.toLowerCase() === lc);
+        if (!vault) throw new SecretError("not_found", `no vault ${where.vault} that this token can see`);
+        const items = await this.call((c) => c.items.list(vault.id));
+        if (!where.item) {
+          return { items: items.map((i) => ({ id: i.id, title: i.title, vault: vault.title, ...i.category ? { category: String(i.category) } : {}, ref: `op://${vault.title}/${i.title}` })) };
+        }
+        const lci = where.item.toLowerCase();
+        const found = items.find((i) => i.id === where.item || i.title.toLowerCase() === lci);
+        if (!found) throw new SecretError("not_found", `no item ${where.item} in ${vault.title}`);
+        const item = await this.call((c) => c.items.get(vault.id, found.id));
+        const sections = new Map(item.sections.map((s2) => [s2.id, s2.title]));
+        return {
+          fields: item.fields.map((f) => {
+            const section = f.sectionId ? sections.get(f.sectionId) : void 0;
+            return {
+              title: f.title || f.id,
+              ...f.fieldType ? { type: String(f.fieldType) } : {},
+              ...section ? { section } : {},
+              ref: `op://${vault.title}/${item.title}/${section ? `${section}/` : ""}${f.title || f.id}`
+            };
+          })
+        };
+      }
+    };
+  }
+});
+
+// ../src/core/secrets/index.ts
+function prefixCompatible(pattern, prefix) {
+  const literal2 = pattern.split("*")[0].toLowerCase();
+  const p = prefix.toLowerCase();
+  return p.startsWith(literal2) || literal2.startsWith(p);
+}
+function asSecretError(err) {
+  return err instanceof SecretError ? err : new SecretError("unavailable", err instanceof Error ? err.message : String(err), { cause: err });
+}
+function onePasswordResolver(cfg, env, integrationVersion) {
+  return async () => {
+    const token5 = env["OP_SERVICE_ACCOUNT_TOKEN"];
+    if (cfg.via === "sdk" || cfg.via === "auto" && token5 && await onePasswordSdkAvailable()) {
+      if (token5) return new OpSdkResolver({ auth: { token: token5 }, integrationVersion: integrationVersion() });
+      if (cfg.account) return new OpSdkResolver({ auth: { desktopAccount: cfg.account }, integrationVersion: integrationVersion() });
+      throw new SecretError("denied", "the 1Password SDK needs OP_SERVICE_ACCOUNT_TOKEN, or secrets.onepassword.account to use the desktop app");
+    }
+    return new OpCliResolver({ ...cfg.cliPath ? { path: cfg.cliPath } : {}, ...cfg.account ? { account: cfg.account } : {}, env });
+  };
+}
+var MIN_MASK, MAX_CACHE, MAX_SEEN, globRe, providerKind, callerKind, Secrets;
+var init_secrets = __esm({
+  "../src/core/secrets/index.ts"() {
+    "use strict";
+    init_errors2();
+    init_onepassword_cli();
+    init_onepassword_sdk();
+    init_types5();
+    init_types5();
+    init_onepassword_cli();
+    init_onepassword_sdk();
+    MIN_MASK = 8;
+    MAX_CACHE = 1e3;
+    MAX_SEEN = 2e3;
+    globRe = (pattern) => new RegExp(`^${pattern.split("*").map((s2) => s2.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "i");
+    providerKind = (k) => k === "rate_limit" ? "rate_limit" : "auth";
+    callerKind = (k) => k === "rate_limit" ? "rate_limit" : "invalid";
+    Secrets = class {
+      constructor(opts = {}) {
+        this.opts = opts;
+        if (opts.allow) this.allow = opts.allow.map(globRe);
+        this.masking = opts.mask ?? true;
+        this.ttl = opts.cacheTtlMs ?? 6e5;
+        this.errorTtl = opts.errorTtlMs ?? 3e4;
+        this.now = opts.now ?? Date.now;
+      }
+      opts;
+      cache = /* @__PURE__ */ new Map();
+      inflight = /* @__PURE__ */ new Map();
+      envCache = /* @__PURE__ */ new Map();
+      seen = /* @__PURE__ */ new Set();
+      resolverP;
+      allow;
+      masking;
+      ttl;
+      errorTtl;
+      now;
+      /** Whether references can be resolved at all (a resolver was given or can be made). */
+      get configured() {
+        return this.opts.resolver !== void 0;
+      }
+      resolver() {
+        const r = this.opts.resolver;
+        if (!r) return Promise.reject(new SecretError("unavailable", this.opts.unavailableReason ?? "secret references aren't turned on here"));
+        if (typeof r !== "function") return Promise.resolve(r);
+        this.resolverP ??= r().catch((err) => {
+          this.resolverP = void 0;
+          throw err;
+        });
+        return this.resolverP;
+      }
+      remember(value) {
+        if (value.length < MIN_MASK || this.seen.has(value)) return;
+        this.seen.add(value);
+        if (this.seen.size > MAX_SEEN) this.seen.delete(this.seen.values().next().value);
+      }
+      /** Whether a caller may ask for this reference (or `env:<id>`). */
+      allowed(subject) {
+        return !this.allow || this.allow.some((re) => re.test(subject));
+      }
+      /** Resolves references through the cache; never throws (each reference has its own outcome). */
+      async resolve(refs) {
+        const now = this.now();
+        const out2 = /* @__PURE__ */ new Map();
+        const missing2 = [];
+        const waits = [];
+        for (const ref2 of new Set(refs)) {
+          const hit = this.cache.get(ref2);
+          if (hit && now - hit.at < ("value" in hit.r ? this.ttl : this.errorTtl)) out2.set(ref2, hit.r);
+          else if (this.inflight.has(ref2)) waits.push([ref2, this.inflight.get(ref2)]);
+          else missing2.push(ref2);
+        }
+        if (missing2.length) {
+          const batch = this.resolver().then((r) => r.resolveAll(missing2)).catch((err) => {
+            const e = asSecretError(err);
+            return new Map(missing2.map((m4) => [m4, { error: e }]));
+          });
+          for (const ref2 of missing2) {
+            const p = batch.then((m4) => m4.get(ref2) ?? { error: new SecretError("unavailable", `${ref2}: no answer`) });
+            this.inflight.set(ref2, p);
+            waits.push([ref2, p]);
+          }
+          void batch.then((m4) => {
+            const at3 = this.now();
+            for (const ref2 of missing2) {
+              this.inflight.delete(ref2);
+              const r = m4.get(ref2);
+              if (!r) continue;
+              this.cache.delete(ref2);
+              this.cache.set(ref2, { at: at3, r });
+              if ("value" in r) this.remember(r.value);
+            }
+            while (this.cache.size > MAX_CACHE) this.cache.delete(this.cache.keys().next().value);
+          });
+        }
+        for (const [ref2, p] of waits) {
+          const r = await p;
+          if ("value" in r) this.remember(r.value);
+          out2.set(ref2, r);
+        }
+        return out2;
+      }
+      /**
+       * A provider's context env with its references resolved. A reference that fails for one of the
+       * provider's required variables throws (an auth or rate-limit error naming the provider, so it
+       * is marked and routing fails over); one that fails for any other variable is left unset.
+       */
+      async providerEnv(env, adapter) {
+        const refs = Object.entries(env).filter((e) => isSecretRef(e[1]));
+        if (!refs.length) return env;
+        const got = await this.resolve(refs.map(([, ref2]) => ref2));
+        const out2 = { ...env };
+        for (const [name, ref2] of refs) {
+          const r = got.get(ref2);
+          if ("value" in r) {
+            out2[name] = r.value;
+            continue;
+          }
+          delete out2[name];
+          if (adapter.info.env.includes(name)) {
+            throw new SandboxRouterError(providerKind(r.error.kind), `${name} from 1Password (${ref2}): ${r.error.message}`, adapter.info.id, { cause: r.error });
+          }
+        }
+        return out2;
+      }
+      /**
+       * A caller's env with its references resolved, after `envFrom` (whose variables `env` overrides).
+       * Throws an invalid-request error (or a rate limit) naming the variable on the first failure.
+       */
+      async callerEnv(env, envFrom) {
+        const out2 = {};
+        for (const src of envFrom ?? []) Object.assign(out2, await this.environment(src));
+        const given = env ?? {};
+        const refs = Object.entries(given).filter(([, v]) => isSecretRef(v));
+        for (const [name, ref2] of refs) {
+          if (!this.allowed(ref2)) throw new SandboxRouterError("invalid", `${name}: ${ref2} isn't allowed here (secrets.onepassword.allow)`);
+        }
+        const got = refs.length ? await this.resolve(refs.map(([, ref2]) => ref2)) : /* @__PURE__ */ new Map();
+        for (const [name, value] of Object.entries(given)) {
+          if (!isSecretRef(value)) {
+            out2[name] = value;
+            continue;
+          }
+          const r = got.get(value);
+          if ("error" in r) throw new SandboxRouterError(callerKind(r.error.kind), `${name} from 1Password (${value}): ${r.error.message}`, void 0, { cause: r.error });
+          out2[name] = r.value;
+        }
+        return out2;
+      }
+      async environment(src) {
+        const id2 = src?.onepassword?.environment;
+        if (typeof id2 !== "string" || !id2) throw new SandboxRouterError("invalid", 'envFrom takes { onepassword: { environment: "<id>" } }');
+        if (!this.allowed(`env:${id2}`)) throw new SandboxRouterError("invalid", `1Password Environment ${id2} isn't allowed here (add env:${id2} to secrets.onepassword.allow)`);
+        const hit = this.envCache.get(id2);
+        if (hit && this.now() - hit.at < this.ttl) return hit.vars;
+        let vars;
+        try {
+          const r = await this.resolver();
+          if (!r.environment) throw new SecretError("unavailable", `${r.name} can't read 1Password Environments: npm install @1password/sdk and set OP_SERVICE_ACCOUNT_TOKEN`);
+          vars = await r.environment(id2);
+        } catch (raw) {
+          const err = asSecretError(raw);
+          throw new SandboxRouterError(callerKind(err.kind), `1Password Environment ${id2}: ${err.message}`, void 0, { cause: err });
+        }
+        for (const v of Object.values(vars)) this.remember(v);
+        this.envCache.set(id2, { at: this.now(), vars });
+        return vars;
+      }
+      /** Text with every value resolved so far replaced by ***. A seatbelt: encoded or split values get through. */
+      mask(text5) {
+        if (!this.masking || !this.seen.size || !text5) return text5;
+        let out2 = text5;
+        for (const v of [...this.seen].sort((a, b) => b.length - a.length)) if (out2.includes(v)) out2 = out2.split(v).join("***");
+        return out2;
+      }
+      maskResult(r) {
+        if (!this.masking || !this.seen.size) return r;
+        return { ...r, stdout: this.mask(r.stdout), stderr: this.mask(r.stderr) };
+      }
+      /** A stream callback that masks each chunk (a value split across chunks gets through). */
+      maskStream(fn) {
+        return fn && this.masking ? (chunk) => fn(this.mask(chunk)) : fn;
+      }
+      /**
+       * Vaults, items or fields a caller may ask for: names and references only. Filtered by `allow`;
+       * without it, only where `listWithoutAllow` says the resolver's own scope is the limit.
+       */
+      async list(where = {}) {
+        if (!this.opts.allow && !this.opts.listWithoutAllow) {
+          throw new SandboxRouterError("invalid", 'listing secrets needs secrets.onepassword.allow (e.g. ["op://Sandbox/*"]): it decides what callers may see and use');
+        }
+        let r;
+        let listing;
+        try {
+          r = await this.resolver();
+          if (!r.list) throw new SecretError("unavailable", `${r.name} can't list secrets`);
+          listing = await r.list(where);
+        } catch (raw) {
+          const err = asSecretError(raw);
+          throw new SandboxRouterError(callerKind(err.kind), err.message, void 0, { cause: err });
+        }
+        const patterns = this.opts.allow;
+        if (!patterns) return listing;
+        const ok = (prefix) => patterns.some((p) => p.startsWith("op://") && prefixCompatible(p, prefix));
+        return {
+          ...listing.vaults ? { vaults: listing.vaults.filter((v) => ok(`op://${v.title}/`)) } : {},
+          ...listing.items ? { items: listing.items.filter((i) => ok(`${i.ref}/`)) } : {},
+          ...listing.fields ? { fields: listing.fields.filter((f) => this.allowed(f.ref)) } : {}
+        };
+      }
+    };
+  }
+});
+
 // ../src/core/sandbox.ts
 var shellQuote, UNSUPPORTED, WRITE_CHUNK, Sandbox;
 var init_sandbox = __esm({
   "../src/core/sandbox.ts"() {
     "use strict";
     init_errors2();
+    init_secrets();
     shellQuote = (s2) => `'${s2.replace(/'/g, `'\\''`)}'`;
     UNSUPPORTED = /* @__PURE__ */ Symbol("unsupported");
     WRITE_CHUNK = 48 * 1024;
@@ -5752,8 +6326,9 @@ var init_sandbox = __esm({
       get adapter() {
         return this.router.adapter(this.provider);
       }
-      get ctx() {
-        return this.router.ctxFor(this.adapter);
+      /** The provider's context, with references in its variables resolved. */
+      ctx() {
+        return this.router.contextFor(this.adapter);
       }
       /**
        * Runs a provider call. A "not found" from a call on the box means the sandbox is gone, which
@@ -5765,7 +6340,7 @@ var init_sandbox = __esm({
         } catch (raw) {
           const err = classify(raw, this.provider);
           if (err.kind === "not_found" && on === "file") {
-            await this.run("true").catch(() => void 0);
+            await this.raw("true").catch(() => void 0);
           } else if (err.kind === "not_found") {
             await this.router.markGone(this.id).catch(() => void 0);
           } else if (err.kind === "quota" || err.kind === "rate_limit" || err.kind === "auth") {
@@ -5786,46 +6361,57 @@ var init_sandbox = __esm({
       async info() {
         return this.router.get(this.id);
       }
-      run(command, opts = {}) {
-        return this.call(() => this.adapter.exec(this.providerSandboxId, command, opts, this.ctx));
+      /**
+       * Runs a command. References in `opts.env` are resolved first (and checked against
+       * `secrets.onepassword.allow`); values resolved anywhere in this router are masked in its output.
+       */
+      async run(command, opts = {}) {
+        const s2 = this.router.secrets;
+        const env = hasSecretRefs(opts.env) ? await s2.callerEnv(opts.env) : opts.env;
+        const masked = { ...opts, env, onStdout: s2.maskStream(opts.onStdout), onStderr: s2.maskStream(opts.onStderr) };
+        return s2.maskResult(await this.raw(command, masked));
+      }
+      /** Runs a command as given, output unmasked: the router's own file fallbacks. */
+      raw(command, opts = {}) {
+        return this.call(async () => this.adapter.exec(this.providerSandboxId, command, opts, await this.ctx()));
       }
       async readBytes(path) {
         const a = this.adapter;
         if (a.readFile) {
-          const native = await this.native(() => a.readFile(this.providerSandboxId, path, this.ctx));
+          const native = await this.native(async () => a.readFile(this.providerSandboxId, path, await this.ctx()));
           if (native !== UNSUPPORTED) return native;
         }
         const q = shellQuote(path);
-        const r = await this.run(`[ -f ${q} ] && [ -r ${q} ] || { echo "no such file: ${path.replace(/[`"$\\]/g, "")}" >&2; exit 1; }; base64 < ${q} | tr -d '\\n'`);
+        const r = await this.raw(`[ -f ${q} ] && [ -r ${q} ] || { echo "no such file: ${path.replace(/[`"$\\]/g, "")}" >&2; exit 1; }; base64 < ${q} | tr -d '\\n'`);
         if (r.exitCode !== 0) throw new SandboxRouterError("not_found", `read ${path}: ${r.stderr.trim()}`, this.provider);
         return Buffer.from(r.stdout.trim(), "base64");
       }
       async write(path, data3) {
         const a = this.adapter;
         if (a.writeFile) {
-          const native = await this.native(() => a.writeFile(this.providerSandboxId, path, data3, this.ctx));
+          const native = await this.native(async () => a.writeFile(this.providerSandboxId, path, data3, await this.ctx()));
           if (native !== UNSUPPORTED) return;
         }
         const b643 = Buffer.from(data3).toString("base64");
         const q = shellQuote(path);
         const tmp = shellQuote(`${path}.sbr-upload`);
-        let r = await this.run(`mkdir -p "$(dirname ${q})" && : > ${tmp}`);
+        let r = await this.raw(`mkdir -p "$(dirname ${q})" && : > ${tmp}`);
         for (let i = 0; i < b643.length && r.exitCode === 0; i += WRITE_CHUNK) {
-          r = await this.run(`printf '%s' ${shellQuote(b643.slice(i, i + WRITE_CHUNK))} >> ${tmp}`);
+          r = await this.raw(`printf '%s' ${shellQuote(b643.slice(i, i + WRITE_CHUNK))} >> ${tmp}`);
         }
-        if (r.exitCode === 0) r = await this.run(`base64 -d < ${tmp} > ${q} && rm -f ${tmp}`);
+        if (r.exitCode === 0) r = await this.raw(`base64 -d < ${tmp} > ${q} && rm -f ${tmp}`);
         if (r.exitCode !== 0) {
-          await this.run(`rm -f ${tmp}`).catch(() => void 0);
+          await this.raw(`rm -f ${tmp}`).catch(() => void 0);
           throw new SandboxRouterError("transient", `write ${path}: ${r.stderr.trim()}`, this.provider);
         }
       }
       async list(path) {
         const a = this.adapter;
         if (a.listFiles) {
-          const native = await this.native(() => a.listFiles(this.providerSandboxId, path, this.ctx));
+          const native = await this.native(async () => a.listFiles(this.providerSandboxId, path, await this.ctx()));
           if (native !== UNSUPPORTED) return native;
         }
-        const r = await this.run(`cd ${shellQuote(path)} && ls -1Ap`);
+        const r = await this.raw(`cd ${shellQuote(path)} && ls -1Ap`);
         if (r.exitCode !== 0) throw new SandboxRouterError("not_found", `list ${path}: ${r.stderr.trim()}`, this.provider);
         const base74 = path.endsWith("/") ? path : `${path}/`;
         return r.stdout.split("\n").filter(Boolean).map((line) => {
@@ -5838,7 +6424,7 @@ var init_sandbox = __esm({
       async getUrl(port) {
         const a = this.adapter;
         if (!a.getUrl) throw new SandboxRouterError("unsupported", `${this.provider} does not expose ports`, this.provider);
-        return this.call(() => a.getUrl(this.providerSandboxId, port, this.ctx));
+        return this.call(async () => a.getUrl(this.providerSandboxId, port, await this.ctx()));
       }
       /** Moves the deadline to `timeoutSec` from now. */
       async setTimeout(timeoutSec) {
@@ -5846,7 +6432,7 @@ var init_sandbox = __esm({
         if (!a.setTimeout) throw new SandboxRouterError("unsupported", `${this.provider} cannot change a live sandbox's timeout`, this.provider);
         const before2 = await this.router.reserveDeadline(this.id, timeoutSec);
         try {
-          await this.call(() => a.setTimeout(this.providerSandboxId, timeoutSec, this.ctx));
+          await this.call(async () => a.setTimeout(this.providerSandboxId, timeoutSec, await this.ctx()));
         } catch (err) {
           await this.router.restoreDeadline(this.id, before2).catch(() => void 0);
           throw err;
@@ -5855,7 +6441,7 @@ var init_sandbox = __esm({
       async pause() {
         const a = this.adapter;
         if (!a.pause) throw new SandboxRouterError("unsupported", `${this.provider} cannot pause`, this.provider);
-        await this.call(() => a.pause(this.providerSandboxId, this.ctx));
+        await this.call(async () => a.pause(this.providerSandboxId, await this.ctx()));
         await this.router.apply(this.id, { type: "paused" });
       }
       async resume(timeoutSec = this.router.config.defaults.timeoutSec) {
@@ -5863,7 +6449,7 @@ var init_sandbox = __esm({
         if (!a.resume) throw new SandboxRouterError("unsupported", `${this.provider} cannot resume`, this.provider);
         await this.router.reserveResume(this.id, timeoutSec);
         try {
-          await this.call(() => a.resume(this.providerSandboxId, this.ctx));
+          await this.call(async () => a.resume(this.providerSandboxId, await this.ctx()));
         } catch (err) {
           await this.router.pauseAgain(this.id).catch(() => void 0);
           throw err;
@@ -5873,7 +6459,7 @@ var init_sandbox = __esm({
       async kill() {
         await this.router.recordKill(this.id);
         try {
-          await this.adapter.kill(this.providerSandboxId, this.ctx);
+          await this.adapter.kill(this.providerSandboxId, await this.ctx());
         } catch (raw) {
           const err = classify(raw, this.provider);
           if (err.kind !== "not_found") throw err;
@@ -5884,7 +6470,7 @@ var init_sandbox = __esm({
 });
 
 // ../src/core/jobs/checkpoint.ts
-import { createHash, randomBytes as randomBytes2 } from "node:crypto";
+import { createHash, randomBytes as randomBytes3 } from "node:crypto";
 import { mkdir as mkdir2, open as open2, readdir, readFile as readFile3, rename as rename2, rm as rm2, rmdir } from "node:fs/promises";
 import { dirname as dirname2, join as join3, posix } from "node:path";
 function safe(what, name) {
@@ -5907,7 +6493,7 @@ function verified(jobId, ref2, data3) {
   return data3;
 }
 async function writeWhole(path, data3) {
-  const tmp = `${path}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
+  const tmp = `${path}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
   const fh = await open2(tmp, "wx", 384);
   try {
     try {
@@ -6099,7 +6685,7 @@ var init_checkpoint = __esm({
       }
     };
     within = (path, dir) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
-    scratchFile = (tmp, kind) => posix.join(tmp, `${kind}-${randomBytes2(6).toString("hex")}.tgz`);
+    scratchFile = (tmp, kind) => posix.join(tmp, `${kind}-${randomBytes3(6).toString("hex")}.tgz`);
   }
 });
 
@@ -6795,7 +7381,7 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
 });
 
 // ../src/core/jobs/manager.ts
-import { randomBytes as randomBytes3 } from "node:crypto";
+import { randomBytes as randomBytes4 } from "node:crypto";
 import { hostname } from "node:os";
 var JobManager;
 var init_manager = __esm({
@@ -6810,7 +7396,7 @@ var init_manager = __esm({
       constructor(router2, opts) {
         this.router = router2;
         this.opts = opts;
-        this.ownerId = opts.ownerId ?? `${hostname()}:${process.pid}:${randomBytes3(4).toString("hex")}`;
+        this.ownerId = opts.ownerId ?? `${hostname()}:${process.pid}:${randomBytes4(4).toString("hex")}`;
         this.sleep = opts.sleep ?? ((ms4) => new Promise((resolve2) => setTimeout(resolve2, ms4)));
       }
       router;
@@ -9123,7 +9709,7 @@ var init_google_auth = __esm({
 });
 
 // ../src/providers/cloudrun.ts
-import { randomBytes as randomBytes4 } from "node:crypto";
+import { randomBytes as randomBytes5 } from "node:crypto";
 function cloudRunSize(cpu, memoryMiB) {
   const c = [1, 2, 4, 8].find((n) => n >= cpu) ?? 8;
   const floor = c >= 8 ? 4096 : c >= 4 ? 2048 : 512;
@@ -9252,7 +9838,7 @@ var init_cloudrun = __esm({
       },
       async create(spec2, ctx) {
         const id2 = sbrName(spec2);
-        const { body: body2, size } = cloudRunInstanceBody(spec2, ctx, randomBytes4(24).toString("hex"));
+        const { body: body2, size } = cloudRunInstanceBody(spec2, ctx, randomBytes5(24).toString("hex"));
         let op;
         try {
           op = await httpJson(`${instances2(ctx)}?instanceId=${encodeURIComponent(id2)}`, { headers: await auth8(ctx), body: body2 });
@@ -10231,10 +10817,10 @@ var init_docker_cloud = __esm({
 });
 
 // ../src/providers/docker.ts
-import { spawn } from "node:child_process";
+import { spawn as spawn2 } from "node:child_process";
 function docker(args, opts = {}) {
   return new Promise((resolve2, reject) => {
-    const child = spawn(process.env["SBR_DOCKER_BIN"] ?? "docker", args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn2(process.env["SBR_DOCKER_BIN"] ?? "docker", args, { stdio: ["pipe", "pipe", "pipe"] });
     const out2 = [];
     let stderr = "";
     let timer;
@@ -12069,7 +12655,7 @@ var init_isorun = __esm({
 });
 
 // ../src/providers/koyeb.ts
-import { randomBytes as randomBytes5 } from "node:crypto";
+import { randomBytes as randomBytes6 } from "node:crypto";
 function token2(ctx) {
   const t = ctx.env["KOYEB_API_TOKEN"];
   if (!t) throw new SandboxRouterError("auth", "koyeb: API token is required. Set KOYEB_API_TOKEN", "koyeb");
@@ -12091,7 +12677,7 @@ async function executorFor(ctx, appId, secret, deployment) {
 }
 function sandboxSecret() {
   const alphabet = "-_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-  return Array.from(randomBytes5(32), (b) => alphabet[b % 64]).join("");
+  return Array.from(randomBytes6(32), (b) => alphabet[b % 64]).join("");
 }
 async function connect(id2, ctx) {
   const service = await getService(ctx, id2);
@@ -14402,7 +14988,7 @@ var init_nodus = __esm({
 });
 
 // ../src/providers/websocket.ts
-import { createHash as createHash9, randomBytes as randomBytes6 } from "node:crypto";
+import { createHash as createHash9, randomBytes as randomBytes7 } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 function clientFrame(opcode, payload) {
@@ -14418,7 +15004,7 @@ function clientFrame(opcode, payload) {
     out2[1] = 128 | 127;
     out2.writeBigUInt64BE(BigInt(len), 2);
   }
-  const mask = randomBytes6(4);
+  const mask = randomBytes7(4);
   mask.copy(out2, head);
   for (let i = 0; i < len; i++) out2[head + 4 + i] = payload[i] ^ mask[i & 3];
   return out2;
@@ -14488,7 +15074,7 @@ var init_websocket = __esm({
       static connect(url6, opts = {}) {
         const u = new URL(url6);
         if (u.protocol !== "ws:" && u.protocol !== "wss:") throw new Error(`websocket: not a ws:// or wss:// URL: ${url6}`);
-        const key4 = randomBytes6(16).toString("base64");
+        const key4 = randomBytes7(16).toString("base64");
         const headers9 = {
           ...opts.headers,
           Connection: "Upgrade",
@@ -16184,7 +16770,7 @@ var init_render = __esm({
 });
 
 // ../src/providers/runloop.ts
-import { randomBytes as randomBytes7, randomUUID as randomUUID21 } from "node:crypto";
+import { randomBytes as randomBytes8, randomUUID as randomUUID21 } from "node:crypto";
 function customHeaders(ctx) {
   const out2 = {};
   for (const line of (ctx.env["RUNLOOP_CUSTOM_HEADERS"] ?? "").split("\n")) {
@@ -16250,7 +16836,7 @@ async function json(ctx, method, path, c = {}) {
   return text5 ? JSON.parse(text5) : void 0;
 }
 function uuidv7() {
-  const b = randomBytes7(16);
+  const b = randomBytes8(16);
   b.writeUIntBE(Date.now(), 0, 6);
   b[6] = b[6] & 15 | 112;
   b[8] = b[8] & 63 | 128;
@@ -17600,7 +18186,7 @@ var init_tensorlake = __esm({
 });
 
 // ../src/providers/thunder.ts
-import { spawn as spawn2 } from "node:child_process";
+import { spawn as spawn3 } from "node:child_process";
 import { mkdtemp as mkdtemp2, readFile as readFile7, writeFile as writeFile3 } from "node:fs/promises";
 import { tmpdir as tmpdir2 } from "node:os";
 import { join as join7 } from "node:path";
@@ -17626,7 +18212,7 @@ function thunderSshArgs(o) {
 }
 function run4(bin, args, timeoutMs, onStdout, onStderr) {
   return new Promise((resolve2, reject) => {
-    const child = spawn2(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn3(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     const timer = timeoutMs ? setTimeout(() => child.kill("SIGKILL"), timeoutMs) : void 0;
@@ -23673,7 +24259,7 @@ var init_providers = __esm({
 // ../src/report/outbox.ts
 import { mkdir as mkdir3, open as open3, readFile as readFile8, rename as rename3, rm as rm4, stat as stat2, writeFile as writeFile4 } from "node:fs/promises";
 import { dirname as dirname4 } from "node:path";
-import { randomBytes as randomBytes8 } from "node:crypto";
+import { randomBytes as randomBytes9 } from "node:crypto";
 function parse(raw) {
   try {
     const d = JSON.parse(raw);
@@ -23695,7 +24281,7 @@ var init_outbox = __esm({
     "use strict";
     newOutbox = () => ({
       version: 1,
-      installId: `ins_${randomBytes8(12).toString("base64url")}`,
+      installId: `ins_${randomBytes9(12).toString("base64url")}`,
       seq: 0,
       observedAt: 0,
       seen: {},
@@ -23742,7 +24328,7 @@ var init_outbox = __esm({
         }
       }
       async writeWhole(content) {
-        const tmp = `${this.path}.${process.pid}.${randomBytes8(4).toString("hex")}.tmp`;
+        const tmp = `${this.path}.${process.pid}.${randomBytes9(4).toString("hex")}.tmp`;
         try {
           const fh = await open3(tmp, "w", 384);
           try {
@@ -23769,7 +24355,7 @@ var init_outbox = __esm({
           try {
             const st = await stat2(this.lockPath);
             if (Date.now() - st.mtimeMs > LOCK_STALE_MS2) {
-              const stolen = `${this.lockPath}.stale.${randomBytes8(4).toString("hex")}`;
+              const stolen = `${this.lockPath}.stale.${randomBytes9(4).toString("hex")}`;
               await rename3(this.lockPath, stolen).then(() => rm4(stolen, { force: true }), () => void 0);
               continue;
             }
@@ -24057,7 +24643,7 @@ __export(reporter_exports, {
   settle: () => settle7
 });
 import { join as join8 } from "node:path";
-import { randomBytes as randomBytes9 } from "node:crypto";
+import { randomBytes as randomBytes10 } from "node:crypto";
 function reportSettings(config2) {
   const r = config2.report;
   if (!r || r.enabled === false || !r.url || !r.token) return void 0;
@@ -24226,7 +24812,7 @@ var init_reporter = __esm({
       opts;
       now;
       fetch;
-      owner = `${process.pid}:${randomBytes9(4).toString("hex")}`;
+      owner = `${process.pid}:${randomBytes10(4).toString("hex")}`;
       running;
       again = false;
       retryTimer;
@@ -24412,6 +24998,8 @@ var init_router = __esm({
     init_checkpoint();
     init_move();
     init_manager();
+    init_secrets();
+    init_version();
     ROUTER_METADATA_PREFIX = "sandboxrouting.";
     OWNER_KEY = "sandboxrouting.owner";
     IDEMPOTENCY_KEY = "sandboxrouting.idempotency";
@@ -24433,6 +25021,8 @@ var init_router = __esm({
       owner;
       stamp;
       compactAfterMs;
+      /** Secret references: resolved at the last moment, masked in command output. */
+      secrets;
       constructor(opts = {}) {
         this.config = parseConfig(opts.config ?? {});
         this.ledger = opts.ledger ?? new MemoryLedger();
@@ -24446,6 +25036,14 @@ var init_router = __esm({
           if (k.startsWith(ROUTER_METADATA_PREFIX)) throw new Error(`stamp key ${k} is in the router's own namespace`);
         }
         this.compactAfterMs = (opts.compactAfterDays ?? 62) * DAY3;
+        const sc = this.config.secrets;
+        this.secrets = opts.secrets ?? new Secrets({
+          resolver: onePasswordResolver(sc.onepassword, this.env, packageVersion),
+          ...sc.onepassword.allow ? { allow: sc.onepassword.allow } : {},
+          mask: sc.mask,
+          cacheTtlMs: sc.onepassword.cacheTtlSec * 1e3,
+          now: this.now
+        });
         this.registry = new StrategyRegistry();
         for (const s2 of opts.strategies ?? []) this.registry.register(s2);
         for (const p of opts.providers ?? []) this.register(p);
@@ -24487,8 +25085,17 @@ var init_router = __esm({
         if (!a) throw new SandboxRouterError("invalid", `unknown provider "${id2}"`);
         return a;
       }
+      /** The provider's context as configured: its variables may still be references. For planning. */
       ctxFor(adapter) {
         return { env: this.env, options: this.config.providers[adapter.info.id]?.options ?? {} };
+      }
+      /**
+       * The context a provider call gets: references in its variables resolved. Throws an auth (or
+       * rate-limit) error naming the provider when one of its required variables can't be read.
+       */
+      async contextFor(adapter) {
+        const ctx = this.ctxFor(adapter);
+        return hasSecretRefs(ctx.env) ? { ...ctx, env: await this.secrets.providerEnv(ctx.env, adapter) } : ctx;
       }
       /** Jobs: steps plus a workdir that move between boxes when one fails or runs out. */
       get jobs() {
@@ -24568,6 +25175,10 @@ var init_router = __esm({
         const first = this.planWith(snapshot, resolved);
         const attempts = first.skipped.map((s2) => ({ provider: s2.provider, outcome: "skipped", detail: s2.reason, ...until(s2.until) }));
         const keep = this.config.routing.healthSamples;
+        if (first.ordered.length && (hasSecretRefs(resolved.env) || resolved.envFrom?.length)) {
+          resolved.env = await this.secrets.callerEnv(resolved.env, resolved.envFrom);
+        }
+        delete resolved.envFrom;
         for (const entry of first.ordered) {
           const adapter = this.adapter(entry.provider);
           const id2 = newSandboxId();
@@ -24607,7 +25218,7 @@ var init_router = __esm({
           const started = this.now();
           let made;
           try {
-            made = await adapter.create(forProvider, this.ctxFor(adapter));
+            made = await adapter.create(forProvider, await this.contextFor(adapter));
           } catch (raw) {
             const err = classify(raw, entry.provider);
             const marked = await this.ledger.update((data3) => {
@@ -24676,7 +25287,7 @@ var init_router = __esm({
             data3.sandboxes[id2] = transition(rec, { type: "createFailed", error: error2, providerSandboxId }, now);
           }
         }).catch(() => void 0);
-        await adapter.kill(providerSandboxId, this.ctxFor(adapter)).catch(() => void 0);
+        await this.contextFor(adapter).then((ctx) => adapter.kill(providerSandboxId, ctx)).catch(() => void 0);
       }
       /** Reattach to a sandbox by router id, or adopt one by `provider:providerSandboxId`. */
       async connect(id2) {
@@ -24764,7 +25375,7 @@ var init_router = __esm({
             const cached4 = this.usageCache.get(a.info.id);
             if (cached4 && now - cached4.at < 3e5) return;
             try {
-              this.usageCache.set(a.info.id, { at: now, usage: await a.usage(this.ctxFor(a)) });
+              this.usageCache.set(a.info.id, { at: now, usage: await a.usage(await this.contextFor(a)) });
             } catch {
             }
           })
@@ -24892,7 +25503,7 @@ var init_router = __esm({
           const listedAt = this.now();
           let alive;
           try {
-            alive = new Set(await adapter.listAlive(this.ctxFor(adapter)));
+            alive = new Set(await adapter.listAlive(await this.contextFor(adapter)));
           } catch {
             continue;
           }
@@ -24918,7 +25529,7 @@ var init_router = __esm({
           }
           for (const psid of doomed) {
             if (held3.has(psid)) continue;
-            await adapter.kill(psid, this.ctxFor(adapter)).then(
+            await this.contextFor(adapter).then((ctx) => adapter.kill(psid, ctx)).then(
               () => result.reaped++,
               () => void 0
             );
@@ -24956,7 +25567,7 @@ var init_router = __esm({
         });
         for (const { provider, psid } of toKill) {
           const adapter = this.adapter(provider);
-          await adapter.kill(psid, this.ctxFor(adapter)).then(
+          await this.contextFor(adapter).then((ctx) => adapter.kill(psid, ctx)).then(
             () => result.reaped++,
             () => void 0
           );
@@ -25115,6 +25726,13 @@ async function handleRequest(router2, req, res, opts = {}) {
       return send2(res, 200, await router2.status({ refreshUsage: url6.searchParams.get("refresh") === "1" }));
     }
     if (resource === "strategies" && method === "GET") return send2(res, 200, await router2.listStrategies());
+    if (resource === "secrets" && method === "GET" && !id2) {
+      if (!router2.secrets.configured) return send2(res, 404, { error: "secret references aren't turned on here" });
+      const vault = url6.searchParams.get("vault") ?? void 0;
+      const item = url6.searchParams.get("item") ?? void 0;
+      if (item && !vault) return send2(res, 400, { error: "item needs vault" });
+      return send2(res, 200, await router2.secrets.list({ ...vault ? { vault } : {}, ...item ? { item } : {} }));
+    }
     if (resource === "route" && method === "POST") {
       const spec2 = await json2(req);
       return send2(res, 200, url6.searchParams.get("compare") === "1" ? await router2.planAll(spec2) : await router2.plan(spec2));
@@ -30259,7 +30877,7 @@ function assertCompleteRequestResourceTemplate(request) {
   void request;
 }
 var LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, RELATED_TASK_META_KEY, JSONRPC_VERSION, AssertObjectSchema, ProgressTokenSchema, CursorSchema, TaskCreationParamsSchema, TaskMetadataSchema, RelatedTaskMetadataSchema, RequestMetaSchema, BaseRequestParamsSchema, TaskAugmentedRequestParamsSchema, isTaskAugmentedRequestParams, RequestSchema, NotificationsParamsSchema, NotificationSchema, ResultSchema, RequestIdSchema, JSONRPCRequestSchema, isJSONRPCRequest, JSONRPCNotificationSchema, isJSONRPCNotification, JSONRPCResultResponseSchema, isJSONRPCResultResponse, ErrorCode, JSONRPCErrorResponseSchema, isJSONRPCErrorResponse, JSONRPCMessageSchema, JSONRPCResponseSchema, EmptyResultSchema, CancelledNotificationParamsSchema, CancelledNotificationSchema, IconSchema, IconsSchema, BaseMetadataSchema, ImplementationSchema, FormElicitationCapabilitySchema, ElicitationCapabilitySchema, ClientTasksCapabilitySchema, ServerTasksCapabilitySchema, ClientCapabilitiesSchema, InitializeRequestParamsSchema, InitializeRequestSchema, ServerCapabilitiesSchema, InitializeResultSchema, InitializedNotificationSchema, PingRequestSchema, ProgressSchema, ProgressNotificationParamsSchema, ProgressNotificationSchema, PaginatedRequestParamsSchema, PaginatedRequestSchema, PaginatedResultSchema, TaskStatusSchema, TaskSchema, CreateTaskResultSchema, TaskStatusNotificationParamsSchema, TaskStatusNotificationSchema, GetTaskRequestSchema, GetTaskResultSchema, GetTaskPayloadRequestSchema, GetTaskPayloadResultSchema, ListTasksRequestSchema, ListTasksResultSchema, CancelTaskRequestSchema, CancelTaskResultSchema, ResourceContentsSchema, TextResourceContentsSchema, Base64Schema, BlobResourceContentsSchema, RoleSchema, AnnotationsSchema, ResourceSchema, ResourceTemplateSchema, ListResourcesRequestSchema, ListResourcesResultSchema, ListResourceTemplatesRequestSchema, ListResourceTemplatesResultSchema, ResourceRequestParamsSchema, ReadResourceRequestParamsSchema, ReadResourceRequestSchema, ReadResourceResultSchema, ResourceListChangedNotificationSchema, SubscribeRequestParamsSchema, SubscribeRequestSchema, UnsubscribeRequestParamsSchema, UnsubscribeRequestSchema, ResourceUpdatedNotificationParamsSchema, ResourceUpdatedNotificationSchema, PromptArgumentSchema, PromptSchema, ListPromptsRequestSchema, ListPromptsResultSchema, GetPromptRequestParamsSchema, GetPromptRequestSchema, TextContentSchema, ImageContentSchema, AudioContentSchema, ToolUseContentSchema, EmbeddedResourceSchema, ResourceLinkSchema, ContentBlockSchema, PromptMessageSchema, GetPromptResultSchema, PromptListChangedNotificationSchema, ToolAnnotationsSchema, ToolExecutionSchema, ToolSchema, ListToolsRequestSchema, ListToolsResultSchema, CallToolResultSchema, CompatibilityCallToolResultSchema, CallToolRequestParamsSchema, CallToolRequestSchema, ToolListChangedNotificationSchema, ListChangedOptionsBaseSchema, LoggingLevelSchema, SetLevelRequestParamsSchema, SetLevelRequestSchema, LoggingMessageNotificationParamsSchema, LoggingMessageNotificationSchema, ModelHintSchema, ModelPreferencesSchema, ToolChoiceSchema, ToolResultContentSchema, SamplingContentSchema, SamplingMessageContentBlockSchema, SamplingMessageSchema, CreateMessageRequestParamsSchema, CreateMessageRequestSchema, CreateMessageResultSchema, CreateMessageResultWithToolsSchema, BooleanSchemaSchema, StringSchemaSchema, NumberSchemaSchema, UntitledSingleSelectEnumSchemaSchema, TitledSingleSelectEnumSchemaSchema, LegacyTitledEnumSchemaSchema, SingleSelectEnumSchemaSchema, UntitledMultiSelectEnumSchemaSchema, TitledMultiSelectEnumSchemaSchema, MultiSelectEnumSchemaSchema, EnumSchemaSchema, PrimitiveSchemaDefinitionSchema, ElicitRequestFormParamsSchema, ElicitRequestURLParamsSchema, ElicitRequestParamsSchema, ElicitRequestSchema, ElicitationCompleteNotificationParamsSchema, ElicitationCompleteNotificationSchema, ElicitResultSchema, ResourceTemplateReferenceSchema, PromptReferenceSchema, CompleteRequestParamsSchema, CompleteRequestSchema, CompleteResultSchema, RootSchema, ListRootsRequestSchema, ListRootsResultSchema, RootsListChangedNotificationSchema, ClientRequestSchema, ClientNotificationSchema, ClientResultSchema, ServerRequestSchema, ServerNotificationSchema, ServerResultSchema, McpError, UrlElicitationRequiredError;
-var init_types5 = __esm({
+var init_types6 = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/types.js"() {
     init_v4();
     LATEST_PROTOCOL_VERSION = "2025-11-25";
@@ -33436,7 +34054,7 @@ var DEFAULT_REQUEST_TIMEOUT_MSEC, Protocol;
 var init_protocol = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/shared/protocol.js"() {
     init_zod_compat();
-    init_types5();
+    init_types6();
     init_interfaces();
     init_zod_json_schema_compat();
     DEFAULT_REQUEST_TIMEOUT_MSEC = 6e4;
@@ -41697,7 +42315,7 @@ var init_ajv_provider = __esm({
 var ExperimentalServerTasks;
 var init_server = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/server.js"() {
-    init_types5();
+    init_types6();
     ExperimentalServerTasks = class {
       constructor(_server) {
         this._server = _server;
@@ -41956,7 +42574,7 @@ var Server;
 var init_server2 = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/server/index.js"() {
     init_protocol();
-    init_types5();
+    init_types6();
     init_ajv_provider();
     init_zod_compat();
     init_server();
@@ -42548,7 +43166,7 @@ var init_mcp = __esm({
     init_server2();
     init_zod_compat();
     init_zod_json_schema_compat();
-    init_types5();
+    init_types6();
     init_completable();
     init_uriTemplate();
     init_toolNameValidation();
@@ -43305,7 +43923,7 @@ function serializeMessage(message) {
 var STDIO_DEFAULT_MAX_BUFFER_SIZE, ReadBuffer;
 var init_stdio = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/shared/stdio.js"() {
-    init_types5();
+    init_types6();
     STDIO_DEFAULT_MAX_BUFFER_SIZE = 10 * 1024 * 1024;
     ReadBuffer = class {
       constructor(options) {
@@ -43526,7 +44144,7 @@ function createMcpServer(router2, opts = {}) {
         id: external_exports.string().describe("Sandbox id from create_sandbox"),
         command: external_exports.string(),
         cwd: external_exports.string().optional(),
-        env: external_exports.record(external_exports.string()).optional(),
+        env: envSchema,
         timeoutSec: external_exports.number().int().positive().optional()
       }
     },
@@ -43535,7 +44153,8 @@ function createMcpServer(router2, opts = {}) {
   server2.registerTool(
     "read_file",
     { description: "Read a text file from a sandbox.", inputSchema: { id: external_exports.string(), path: external_exports.string() }, annotations: { readOnlyHint: true } },
-    ({ id: id2, path }) => guarded2(async () => (await router2.connect(id2)).files.read(path))
+    // Masked like command output: a file is another way to print a secret.
+    ({ id: id2, path }) => guarded2(async () => router2.secrets.mask(await (await router2.connect(id2)).files.read(path)))
   );
   server2.registerTool(
     "write_file",
@@ -43596,6 +44215,20 @@ function createMcpServer(router2, opts = {}) {
       return { id: sbx2.id, provider: sbx2.provider, route: sbx2.route, sandbox: await sbx2.info() };
     })
   );
+  if (router2.secrets.configured) {
+    server2.registerTool(
+      "list_secret_refs",
+      {
+        description: "Find 1Password references to pass in env (never secret values). No arguments: the vaults you may use. With vault: its items. With vault and item: the item's fields, each with its op:// reference. Names and references only; values are never shown.",
+        inputSchema: { vault: external_exports.string().optional().describe("Vault title or id"), item: external_exports.string().optional().describe("Item title or id (needs vault)") },
+        annotations: { readOnlyHint: true }
+      },
+      ({ vault, item }) => guarded2(async () => {
+        if (item && !vault) throw new SandboxRouterError("invalid", "item needs vault");
+        return router2.secrets.list({ ...vault ? { vault } : {}, ...item ? { item } : {} });
+      })
+    );
+  }
   if (o.jobs !== false) registerJobTools(server2, router2.jobs);
   return server2;
 }
@@ -43611,6 +44244,7 @@ function registerJobTools(server2, jobs) {
         files: external_exports.record(external_exports.string()).optional().describe("Initial workspace: path under the workdir \u2192 UTF-8 content"),
         setup: external_exports.array(step).optional().describe("Run on every new box before the workspace is restored (installs); must be safe to repeat"),
         steps: external_exports.array(step).describe("Run in order; a step is the unit of retry"),
+        env: envSchema,
         waitSec
       }
     },
@@ -43672,7 +44306,7 @@ async function serveMcpStdio(router2) {
   const { StdioServerTransport: StdioServerTransport2 } = await Promise.resolve().then(() => (init_stdio2(), stdio_exports));
   await createMcpServer(router2).connect(new StdioServerTransport2());
 }
-var text4, failure, sandboxSpec, step, DEFAULT_WAIT_SEC, waitSec;
+var text4, failure, envSchema, sandboxSpec, step, DEFAULT_WAIT_SEC, waitSec;
 var init_server3 = __esm({
   "../src/mcp/server.ts"() {
     "use strict";
@@ -43688,12 +44322,16 @@ var init_server3 = __esm({
       const err = classify(raw);
       return { ...text4(`${err.kind}: ${err.message}`), isError: true };
     };
+    envSchema = external_exports.record(external_exports.string()).optional().describe(
+      "Environment variables. For a secret, pass a 1Password reference (op://vault/item/field, see list_secret_refs) instead of its value: the router resolves it just before the sandbox gets it, and masks it in output"
+    );
     sandboxSpec = {
       image: external_exports.string().optional().describe("OCI image, e.g. python:3.12-slim (only providers that run custom images)"),
       timeoutSec: external_exports.number().int().positive().optional().describe("Lifetime in seconds (default 300)"),
       cpu: external_exports.number().positive().optional(),
       memoryMiB: external_exports.number().int().positive().optional(),
-      env: external_exports.record(external_exports.string()).optional(),
+      env: envSchema,
+      envFrom: external_exports.array(external_exports.object({ onepassword: external_exports.object({ environment: external_exports.string().min(1).describe("1Password Environment id") }) })).optional().describe("Start from every variable of these 1Password Environments; env overrides them"),
       needs: external_exports.array(external_exports.enum(["ports", "pause", "customImage", "gpu", "snapshot", "fileList", "extendTimeout"])).optional(),
       providers: external_exports.array(external_exports.string()).optional().describe("Only these provider ids"),
       strategy: external_exports.string().optional().describe("Routing strategy from list_strategies (default: the configured one)"),
@@ -43705,6 +44343,7 @@ var init_server3 = __esm({
     };
     step = external_exports.object({
       run: external_exports.string().describe("Shell command, run in the workdir"),
+      env: envSchema,
       timeoutSec: external_exports.number().optional().describe("Seconds (default: the config's jobs.defaultStepTimeoutSec, 600)"),
       idempotent: external_exports.boolean().optional().describe("false when running it twice would repeat an outside effect (deploy, payment, message)"),
       retries: external_exports.number().optional().describe("Extra attempts when it exits non-zero (default 0)"),
@@ -44022,13 +44661,13 @@ async function connectRouter(opts = {}) {
 // ../src/client/transfer.ts
 init_errors2();
 init_sandbox();
-import { spawn as spawn3 } from "node:child_process";
-import { createHash as createHash17, randomBytes as randomBytes10 } from "node:crypto";
+import { spawn as spawn4 } from "node:child_process";
+import { createHash as createHash17, randomBytes as randomBytes11 } from "node:crypto";
 import { mkdir as mkdir4 } from "node:fs/promises";
 var sha2563 = (b) => createHash17("sha256").update(b).digest("hex");
 function local(cmd, args, opts = {}) {
   return new Promise((resolve2, reject) => {
-    const child = spawn3(cmd, args, { cwd: opts.cwd, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn4(cmd, args, { cwd: opts.cwd, stdio: ["pipe", "pipe", "pipe"] });
     const out2 = [];
     let err = "";
     child.stdout.on("data", (b) => out2.push(b));
@@ -44058,7 +44697,7 @@ async function pushDir(sbx2, dir, opts = {}) {
   const max = opts.maxBytes ?? 512 * 1024 * 1024;
   if (archive.byteLength > max) throw new SandboxRouterError("invalid", `${dir} packs to ${archive.byteLength} bytes, over the ${max}-byte limit`);
   const size = opts.partBytes ?? MAX_BODY_BYTES;
-  const scratch = `/tmp/sbr-xfer/${randomBytes10(6).toString("hex")}`;
+  const scratch = `/tmp/sbr-xfer/${randomBytes11(6).toString("hex")}`;
   const parts = Math.max(1, Math.ceil(archive.byteLength / size));
   try {
     for (let i = 0; i < parts; i++) {
@@ -44080,7 +44719,7 @@ async function pullPaths(sbx2, paths, outDir, opts = {}) {
   if (!paths.length) throw new SandboxRouterError("invalid", "name at least one path to pull");
   const size = opts.partBytes ?? MAX_BODY_BYTES;
   const max = opts.maxBytes ?? 512 * 1024 * 1024;
-  const scratch = `/tmp/sbr-xfer/${randomBytes10(6).toString("hex")}`;
+  const scratch = `/tmp/sbr-xfer/${randomBytes11(6).toString("hex")}`;
   const patterns = paths.map((p) => p.replace(/[^A-Za-z0-9_.\-/*?[\]]/g, (c) => `\\${c}`)).join(" ");
   try {
     const listing = await must3(
@@ -44118,7 +44757,7 @@ Usage:
   sbr route --compare [spec flags]   the plan under every strategy
   sbr create [spec flags]            create a sandbox; prints its id
   sbr run [spec flags] -- <command>  create, run one command, kill (exit code passes through)
-  sbr exec <id> -- <command>         run a command in a sandbox
+  sbr exec <id> [--env K=V] -- <cmd> run a command in a sandbox
   sbr move <id> [--workdir <dir>]    copy its workdir (default $HOME/work) to a new box routed by
                                      the spec flags, then kill the old one; prints the new id
   sbr ls [--all]                     sandboxes the router created
@@ -44150,6 +44789,9 @@ Usage:
   sbr sweep                          reconcile with providers (close what's gone) and reap boxes
                                      left behind by jobs
   sbr reset <provider>               clear quota/rate-limit/auth marks on a provider
+  sbr secrets [vault] [item]         1Password vaults, a vault's items, or an item's fields, with
+                                     their op:// references (never values); needs
+                                     secrets.onepassword.allow in config
   sbr serve [--port 8787]            REST API; every 5 minutes it also resumes orphaned jobs
   sbr mcp                            MCP server over stdio
   sbr --version                      the installed version
@@ -44164,6 +44806,8 @@ Spec flags:
   --avoid <id>      (repeatable) last in its lane
   --image <ref>     OCI image                  --template <provider>=<name>
   --cpu <n>  --memory <MiB>  --timeout <sec>   --env KEY=VALUE (repeatable)
+  --env-from <id>   (repeatable) every variable of a 1Password Environment (--env overrides)
+                    A value may be a 1Password reference: --env OPENAI_API_KEY=op://Dev/OpenAI/credential
   --needs <cap>     ports|pause|customImage|gpu|snapshot|fileList|extendTimeout
   --strategy <name> how to rank providers (see sbr strategies)
   --min-isolation <level>  container|gvisor|microvm|vm; weaker or unknown is skipped
@@ -44206,6 +44850,7 @@ var { values, positionals } = parseOrExit(() => parseArgs({
     memory: { type: "string" },
     timeout: { type: "string" },
     env: { type: "string", multiple: true },
+    "env-from": { type: "string", multiple: true },
     needs: { type: "string", multiple: true },
     strategy: { type: "string" },
     "min-isolation": { type: "string" },
@@ -44232,14 +44877,14 @@ var { values, positionals } = parseOrExit(() => parseArgs({
   }
 }));
 var out = (v) => console.log(typeof v === "string" ? v : JSON.stringify(v, null, 2));
+var kv = (list) => Object.fromEntries(
+  (list ?? []).map((s2) => {
+    const i = s2.indexOf("=");
+    if (i < 1) throw new Error(`expected KEY=VALUE, got "${s2}"`);
+    return [s2.slice(0, i), s2.slice(i + 1)];
+  })
+);
 function spec() {
-  const kv = (list) => Object.fromEntries(
-    (list ?? []).map((s2) => {
-      const i = s2.indexOf("=");
-      if (i < 1) throw new Error(`expected KEY=VALUE, got "${s2}"`);
-      return [s2.slice(0, i), s2.slice(i + 1)];
-    })
-  );
   return {
     providers: values.provider,
     exclude: values.exclude,
@@ -44249,6 +44894,7 @@ function spec() {
     memoryMiB: values.memory ? Number(values.memory) : void 0,
     timeoutSec: values.timeout ? Number(values.timeout) : void 0,
     env: values.env ? kv(values.env) : void 0,
+    envFrom: values["env-from"]?.map((environment) => ({ onepassword: { environment } })),
     needs: values.needs,
     strategy: values.strategy,
     avoid: values.avoid,
@@ -44380,6 +45026,7 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
       if (!after.length) throw new Error("usage: sbr exec <id> -- <command>");
       const sbx2 = await router2.connect(need(a1, "sandbox id"));
       const r = await sbx2.commands.run(after.join(" "), {
+        env: values.env ? kv(values.env) : void 0,
         onStdout: (s2) => process.stdout.write(s2),
         onStderr: (s2) => process.stderr.write(s2)
       });
@@ -44503,6 +45150,16 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
       const local2 = localOnly(router2, "sweep");
       const sandboxes = await local2.sweep({ remote: true });
       out({ sandboxes, jobs: await local2.jobs.sweep() });
+      return 0;
+    }
+    case "secrets": {
+      const listing = await localOnly(router2, "secrets").secrets.list({ ...a1 ? { vault: a1 } : {}, ...a2 ? { item: a2 } : {} });
+      if (values.json) return out(listing), 0;
+      const rows = [];
+      if (listing.vaults) rows.push(["VAULT", "ID"], ...listing.vaults.map((v) => [v.title, v.id]));
+      if (listing.items) rows.push(["ITEM", "CATEGORY", "REFERENCE"], ...listing.items.map((i) => [i.title, i.category ?? "", i.ref]));
+      if (listing.fields) rows.push(["FIELD", "TYPE", "REFERENCE"], ...listing.fields.map((f) => [f.section ? `${f.section}/${f.title}` : f.title, f.type ?? "", f.ref]));
+      out(rows.length > 1 ? table(rows) : "nothing you may use here");
       return 0;
     }
     case "reset":

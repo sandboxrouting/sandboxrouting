@@ -1,7 +1,9 @@
 // An account's routing config on the hosted router: the router's own config (strategy, paid
 // usage, budgets, per-provider switches and prices), minus what only makes sense on someone's
 // own machine or would reach past their account: a server token, a reporter, self-hosted
-// providers, and adapter options (some name a URL to call).
+// providers, adapter options (some name a URL to call), and how 1Password is reached (a CLI
+// path, an account): the hosted router reads 1Password only with the account's own connection,
+// so of `secrets` only `onepassword.allow` and `mask` apply.
 //
 // The config is stored as the person wrote it, so defaults can improve later; toRouterConfig is
 // the one place that turns it into what the router runs with.
@@ -20,6 +22,15 @@ export function checkHostedConfig(input: unknown): HostedConfigCheck {
     if (k in config) return { ok: false, message: `${k} isn't used on the hosted router` };
   }
   if ("selfHosted" in config && config["selfHosted"] !== "never") return { ok: false, message: "the hosted router has no self-hosted providers: leave selfHosted out" };
+  const secrets = config["secrets"];
+  if (secrets !== undefined) {
+    if (!secrets || typeof secrets !== "object" || Array.isArray(secrets)) return { ok: false, message: "secrets must be an object" };
+    const op = (secrets as Record<string, unknown>)["onepassword"];
+    if (op && typeof op === "object" && !Array.isArray(op)) {
+      const extra = Object.keys(op).find((k) => k !== "allow");
+      if (extra) return { ok: false, message: `secrets.onepassword.${extra} isn't used on the hosted router: it reads 1Password with the connection saved on the Provider keys page` };
+    }
+  }
   const providers = config["providers"];
   if (providers !== undefined) {
     if (!providers || typeof providers !== "object" || Array.isArray(providers)) return { ok: false, message: "providers must be an object" };
@@ -40,6 +51,12 @@ export function checkHostedConfig(input: unknown): HostedConfigCheck {
 
 /** What the hosted router runs with for a stored config. */
 export function toRouterConfig(stored: Record<string, unknown>): RouterConfig {
-  const { serverToken: _t, report: _r, ...rest } = stored;
-  return parseConfig({ ...rest, selfHosted: "never" });
+  const { serverToken: _t, report: _r, secrets, ...rest } = stored;
+  const s = (secrets && typeof secrets === "object" ? secrets : {}) as { onepassword?: { allow?: unknown }; mask?: unknown };
+  const allow = s.onepassword && typeof s.onepassword === "object" ? s.onepassword.allow : undefined;
+  return parseConfig({
+    ...rest,
+    selfHosted: "never",
+    secrets: { onepassword: allow === undefined ? {} : { allow }, ...(s.mask === undefined ? {} : { mask: s.mask }) },
+  });
 }

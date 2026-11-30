@@ -18,7 +18,9 @@ long-term support branches.
 In scope: the router, the REST server (`sbr serve`), the MCP server, the CLI and the
 provider adapters in this repository. For example: keys leaking into logs, ledger files or
 error messages; `sbr serve` answering without its token; a sandbox reached through another
-caller's id.
+caller's id; a value resolved from a 1Password reference (`op://…`) reaching the ledger, a
+report, a log or an error message; a caller reading a reference outside
+`secrets.onepassword.allow`.
 
 Out of scope: weaknesses of a provider's own sandbox isolation (report them to that
 provider), and setups that expose `sbr serve` without `serverToken` on purpose.

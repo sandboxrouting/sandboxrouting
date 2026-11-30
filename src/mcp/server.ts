@@ -28,13 +28,24 @@ async function guarded<T>(fn: () => Promise<T>) {
   }
 }
 
+const envSchema = z
+  .record(z.string())
+  .optional()
+  .describe(
+    "Environment variables. For a secret, pass a 1Password reference (op://vault/item/field, see list_secret_refs) instead of its value: the router resolves it just before the sandbox gets it, and masks it in output",
+  );
+
 /** Where a sandbox goes. create_sandbox takes these, and so does run_job's `sandbox`. */
 const sandboxSpec = {
   image: z.string().optional().describe("OCI image, e.g. python:3.12-slim (only providers that run custom images)"),
   timeoutSec: z.number().int().positive().optional().describe("Lifetime in seconds (default 300)"),
   cpu: z.number().positive().optional(),
   memoryMiB: z.number().int().positive().optional(),
-  env: z.record(z.string()).optional(),
+  env: envSchema,
+  envFrom: z
+    .array(z.object({ onepassword: z.object({ environment: z.string().min(1).describe("1Password Environment id") }) }))
+    .optional()
+    .describe("Start from every variable of these 1Password Environments; env overrides them"),
   needs: z.array(z.enum(["ports", "pause", "customImage", "gpu", "snapshot", "fileList", "extendTimeout"])).optional(),
   providers: z.array(z.string()).optional().describe("Only these provider ids"),
   strategy: z.string().optional().describe("Routing strategy from list_strategies (default: the configured one)"),
@@ -51,6 +62,7 @@ const sandboxSpec = {
 // Only the shape here: the rules (non-empty commands, positive timeouts…) are checkJobSpec's, run by the job manager.
 const step = z.object({
   run: z.string().describe("Shell command, run in the workdir"),
+  env: envSchema,
   timeoutSec: z.number().optional().describe("Seconds (default: the config's jobs.defaultStepTimeoutSec, 600)"),
   idempotent: z.boolean().optional().describe("false when running it twice would repeat an outside effect (deploy, payment, message)"),
   retries: z.number().optional().describe("Extra attempts when it exits non-zero (default 0)"),
@@ -192,7 +204,7 @@ export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | 
         id: z.string().describe("Sandbox id from create_sandbox"),
         command: z.string(),
         cwd: z.string().optional(),
-        env: z.record(z.string()).optional(),
+        env: envSchema,
         timeoutSec: z.number().int().positive().optional(),
       },
     },
@@ -202,7 +214,8 @@ export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | 
   server.registerTool(
     "read_file",
     { description: "Read a text file from a sandbox.", inputSchema: { id: z.string(), path: z.string() }, annotations: { readOnlyHint: true } },
-    ({ id, path }) => guarded(async () => (await router.connect(id)).files.read(path)),
+    // Masked like command output: a file is another way to print a secret.
+    ({ id, path }) => guarded(async () => router.secrets.mask(await (await router.connect(id)).files.read(path))),
   );
 
   server.registerTool(
@@ -276,6 +289,23 @@ export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | 
       }),
   );
 
+  if (router.secrets.configured) {
+    server.registerTool(
+      "list_secret_refs",
+      {
+        description:
+          "Find 1Password references to pass in env (never secret values). No arguments: the vaults you may use. With vault: its items. With vault and item: the item's fields, each with its op:// reference. Names and references only; values are never shown.",
+        inputSchema: { vault: z.string().optional().describe("Vault title or id"), item: z.string().optional().describe("Item title or id (needs vault)") },
+        annotations: { readOnlyHint: true },
+      },
+      ({ vault, item }) =>
+        guarded(async () => {
+          if (item && !vault) throw new SandboxRouterError("invalid", "item needs vault");
+          return router.secrets.list({ ...(vault ? { vault } : {}), ...(item ? { item } : {}) });
+        }),
+    );
+  }
+
   if (o.jobs !== false) registerJobTools(server, router.jobs);
 
   return server;
@@ -295,6 +325,7 @@ function registerJobTools(server: McpServer, jobs: JobManagerApi): void {
         files: z.record(z.string()).optional().describe("Initial workspace: path under the workdir → UTF-8 content"),
         setup: z.array(step).optional().describe("Run on every new box before the workspace is restored (installs); must be safe to repeat"),
         steps: z.array(step).describe("Run in order; a step is the unit of retry"),
+        env: envSchema,
         waitSec,
       },
     },

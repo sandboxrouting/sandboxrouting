@@ -8,6 +8,7 @@ import type { Db } from "../db.js";
 import type { Principal, ResolvedPlugins } from "../plugins.js";
 import { applyBatch } from "../ingest.js";
 import type { AccountCredentials } from "./credentials.js";
+import type { AccountSecrets } from "./onepassword.js";
 import { PostgresLedger } from "./ledger.js";
 import { hostedAdapters, observeInto, OWNER_KEY, providerSnapshots, SandboxRouter, toRouterConfig, type ProviderAdapter } from "./from-router.js";
 
@@ -15,6 +16,8 @@ export interface AccountRouterDeps {
   db: Db;
   plugins: ResolvedPlugins;
   credentials: AccountCredentials;
+  /** The account's 1Password connection, for references in its keys and in sandbox env. */
+  accountSecrets: AccountSecrets;
   /** The providers it runs. Default: the hosted catalog's. Tests pass fakes. */
   adapters?: () => ProviderAdapter[];
   /** Live sandboxes an account may have at once. */
@@ -48,8 +51,11 @@ export const HOSTED_METADATA_KEYS = [
  */
 export const HOSTED_COMPACT_AFTER_DAYS = 3;
 
-/** Who the router acts for: a caller (its key is re-checked under the lock on every write), or the sweep. */
-export type Acting = { principal: Principal } | { sweep: true; accountId: string };
+/**
+ * Who the router acts for: a caller (its key is re-checked under the lock on every write), with
+ * the 1Password token it sent for this request if any, or the sweep.
+ */
+export type Acting = { principal: Principal; onepasswordToken?: string } | { sweep: true; accountId: string };
 
 export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Promise<SandboxRouter> {
   const { db, plugins } = deps;
@@ -58,6 +64,7 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
   const raw = rows[0]?.config;
   const config = toRouterConfig(typeof raw === "string" ? JSON.parse(raw) : (raw ?? {}));
   const env = await deps.credentials.env(db, accountId);
+  const secrets = await deps.accountSecrets.for(db, accountId, config, "principal" in acting ? acting.onepasswordToken : undefined);
   const adapters = deps.adapters?.() ?? hostedAdapters();
   const now = deps.now ?? Date.now;
   const snapshots = providerSnapshots(adapters, config, env);
@@ -77,7 +84,7 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
   });
 
   const owner = "principal" in acting ? { owner: ownerFor(acting.principal) } : {};
-  return new SandboxRouter({ config, providers: adapters, ledger, env, maxLive: deps.maxLive, now, compactAfterDays: HOSTED_COMPACT_AFTER_DAYS, ...owner });
+  return new SandboxRouter({ config, providers: adapters, ledger, env, maxLive: deps.maxLive, now, compactAfterDays: HOSTED_COMPACT_AFTER_DAYS, secrets, ...owner });
 }
 
 /**

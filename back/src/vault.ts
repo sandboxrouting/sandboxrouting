@@ -6,8 +6,8 @@
 import type { Queryable } from "./db.js";
 import { iso } from "./db.js";
 import type { Principal } from "./plugins.js";
-import { HOSTED_CATALOG, builtinStrategies, credentialHints } from "./hosted.js";
-import { credentialAad, seal, type SecretBox } from "./secrets.js";
+import { HOSTED_CATALOG, ONEPASSWORD_ENTRY, builtinStrategies, credentialHints, onePasswordHints } from "./hosted.js";
+import { credentialAad, seal, sourceAad, type SecretBox } from "./secrets.js";
 import type { ConnectionView, CredentialsView, RouterConfigView } from "./api.js";
 
 interface CredRow {
@@ -32,7 +32,12 @@ function connection(row: CredRow | undefined): ConnectionView {
 export async function listCredentials(q: Queryable, accountId: string, now: string, enabled: boolean): Promise<CredentialsView> {
   const { rows } = await q.query<CredRow>(`SELECT ${CRED_COLUMNS} FROM provider_credentials WHERE account_id = $1`, [accountId]);
   const byId = new Map(rows.map((r) => [r.provider, r]));
-  return { now, enabled, providers: HOSTED_CATALOG.map((e) => ({ ...e, connection: connection(byId.get(e.id)) })) };
+  return {
+    now,
+    enabled,
+    providers: HOSTED_CATALOG.map((e) => ({ ...e, connection: connection(byId.get(e.id)) })),
+    onepassword: { ...ONEPASSWORD_ENTRY, connection: await sourceConnection(q, accountId) },
+  };
 }
 
 async function current(q: Queryable, accountId: string, provider: string): Promise<ConnectionView> {
@@ -83,6 +88,49 @@ export async function removeCredentials(q: Queryable, p: Principal, provider: st
     [p.accountId, provider, expected, by(p)],
   );
   return rows[0] ? { outcome: "saved", connection: connection(rows[0]) } : { outcome: "stale", connection: await current(q, p.accountId, provider) };
+}
+
+// ------------------------------------------------------------------ the 1Password connection
+
+const SOURCE_COLUMNS = "kind AS provider, state, version, hints, updated_at";
+const KIND = "onepassword";
+
+/** The account's 1Password connection as a list may show it: the token's last 4 characters. */
+export async function sourceConnection(q: Queryable, accountId: string): Promise<ConnectionView> {
+  const { rows } = await q.query<CredRow>(`SELECT ${SOURCE_COLUMNS} FROM secret_sources WHERE account_id = $1 AND kind = $2`, [accountId, KIND]);
+  return connection(rows[0]);
+}
+
+/** Saves the account's 1Password token, replacing any, if the row is still at `expected` (0: none yet). */
+export async function saveSource(q: Queryable, box: SecretBox, p: Principal, token: string, expected: number): Promise<SaveOutcome> {
+  const version = expected + 1;
+  const sealed = await seal(box, token, sourceAad(p.accountId, KIND, version));
+  const params = [p.accountId, KIND, version, sealed.ciphertext, sealed.wrapped, sealed.kekId, JSON.stringify(onePasswordHints(token)), by(p)];
+  const { rows } =
+    expected === 0
+      ? await q.query<CredRow>(
+          `INSERT INTO secret_sources (account_id, kind, state, version, ciphertext, wrapped_key, kek_id, hints, updated_by)
+           VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8) ON CONFLICT (account_id, kind) DO NOTHING RETURNING ${SOURCE_COLUMNS}`,
+          params,
+        )
+      : await q.query<CredRow>(
+          `UPDATE secret_sources SET state = 'active', version = $3, ciphertext = $4, wrapped_key = $5, kek_id = $6, hints = $7,
+             updated_by = $8, updated_at = now()
+           WHERE account_id = $1 AND kind = $2 AND version = $3 - 1 RETURNING ${SOURCE_COLUMNS}`,
+          params,
+        );
+  return rows[0] ? { outcome: "saved", connection: connection(rows[0]) } : { outcome: "stale", connection: await sourceConnection(q, p.accountId) };
+}
+
+/** Forgets the account's 1Password token (the row keeps its version), if it is still active at `expected`. */
+export async function removeSource(q: Queryable, p: Principal, expected: number): Promise<SaveOutcome> {
+  const { rows } = await q.query<CredRow>(
+    `UPDATE secret_sources SET state = 'removed', version = version + 1, ciphertext = NULL, wrapped_key = NULL, kek_id = NULL,
+       hints = '{}'::jsonb, updated_by = $4, updated_at = now()
+     WHERE account_id = $1 AND kind = $2 AND version = $3 AND state = 'active' RETURNING ${SOURCE_COLUMNS}`,
+    [p.accountId, KIND, expected, by(p)],
+  );
+  return rows[0] ? { outcome: "saved", connection: connection(rows[0]) } : { outcome: "stale", connection: await sourceConnection(q, p.accountId) };
 }
 
 interface ConfigRow {

@@ -5,8 +5,10 @@
 //   GET    /v1/strategies                    [{name, description, active}]
 //   POST   /v1/route[?compare=1]             dry run: the ranked plan for a spec (+ `strategy`);
 //                                            compare=1: {[strategy]: plan} under every strategy
-//   POST   /v1/sandboxes                     SandboxSpec → 201, sandbox (+ route). With an Idempotency-Key
-//                                            header, a retry returns the sandbox that key made: 200, route []
+//   GET    /v1/secrets[?vault=&item=]        1Password vaults, a vault's items, or an item's fields: names and
+//                                            op:// references, never values (needs secrets.onepassword.allow)
+//   POST   /v1/sandboxes                     SandboxSpec → 201, sandbox (+ route); env values may be op:// references.
+//                                            With an Idempotency-Key header, a retry returns the sandbox that key made: 200, route []
 //   GET    /v1/sandboxes[?all=1]             list
 //   GET    /v1/sandboxes/{id}                one
 //   DELETE /v1/sandboxes/{id}                kill
@@ -206,6 +208,13 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
       return send(res, 200, await router.status({ refreshUsage: url.searchParams.get("refresh") === "1" }));
     }
     if (resource === "strategies" && method === "GET") return send(res, 200, await router.listStrategies());
+    if (resource === "secrets" && method === "GET" && !id) {
+      if (!router.secrets.configured) return send(res, 404, { error: "secret references aren't turned on here" });
+      const vault = url.searchParams.get("vault") ?? undefined;
+      const item = url.searchParams.get("item") ?? undefined;
+      if (item && !vault) return send(res, 400, { error: "item needs vault" });
+      return send(res, 200, await router.secrets.list({ ...(vault ? { vault } : {}), ...(item ? { item } : {}) }));
+    }
     if (resource === "route" && method === "POST") {
       const spec = await json<SandboxSpec>(req);
       return send(res, 200, url.searchParams.get("compare") === "1" ? await router.planAll(spec) : await router.plan(spec));

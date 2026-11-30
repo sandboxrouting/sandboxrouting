@@ -130,6 +130,36 @@ export const configSchema = z
     /** Bearer token required by `sbr serve`. */
     serverToken: z.string().optional(),
     /**
+     * Secret references (`op://vault/item/field`) wherever a secret value goes: provider variables
+     * and a sandbox's or a command's env. See docs/1password.md.
+     */
+    secrets: z
+      .object({
+        onepassword: z
+          .object({
+            /** `cli`: the `op` CLI. `sdk`: @1password/sdk. `auto`: the SDK with OP_SERVICE_ACCOUNT_TOKEN, else the CLI. */
+            via: z.enum(["auto", "cli", "sdk"]).default("auto"),
+            /** The account to use (CLI `--account`; the desktop app for the SDK). */
+            account: z.string().min(1).optional(),
+            /** The `op` binary. Default `op` on PATH. */
+            cliPath: z.string().min(1).optional(),
+            /** How long a resolved value is kept in memory. */
+            cacheTtlSec: z.number().int().nonnegative().default(600),
+            /**
+             * References a caller (an agent, a REST client) may put in a sandbox, e.g.
+             * `op://Sandbox/*`; `env:<id>` for a 1Password Environment. Unset: any. Provider
+             * variables from the environment aren't limited by it.
+             */
+            allow: z.array(z.string().min(1)).max(100).optional(),
+          })
+          .strict()
+          .default({}),
+        /** Replace resolved values with *** in command output. */
+        mask: z.boolean().default(true),
+      })
+      .strict()
+      .default({}),
+    /**
      * Send ledger events (sandbox lifecycles, marks, health, job moves) to a sandboxrouting back
      * end for its dashboard. Off unless `url` and `token` are set (also SBR_REPORT_URL and
      * SBR_REPORT_TOKEN). Only ids, providers, sizes, times, states and prices leave the machine,

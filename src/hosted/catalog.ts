@@ -22,6 +22,7 @@ import { tensorlakeProvider } from "../providers/tensorlake.js";
 import { upstashProvider } from "../providers/upstash.js";
 
 import type { CatalogEntry, CatalogField } from "./catalog-types.js";
+import { isSecretRef } from "../core/secrets/types.js";
 
 export type { CatalogEntry, CatalogField };
 
@@ -94,14 +95,15 @@ export function checkCredentials(id: string, input: unknown): CredentialCheck {
   return { ok: true, values };
 }
 
-/** What a list shows of saved values: a secret's last 4 characters, a setting in full. */
+/** What a list shows of saved values: a secret's last 4 characters, a setting or a reference in full. */
 export function credentialHints(id: string, values: Record<string, string>): Record<string, string> {
   const entry = catalogEntry(id);
   const out: Record<string, string> = {};
   for (const f of entry?.fields ?? []) {
     const v = values[f.name];
     if (v === undefined) continue;
-    out[f.name] = f.kind === "secret" ? (v.length > 8 ? `…${v.slice(-4)}` : "…") : v;
+    // A reference names where the secret is, not the secret: shown in full.
+    out[f.name] = f.kind === "secret" && !isSecretRef(v) ? (v.length > 8 ? `…${v.slice(-4)}` : "…") : v;
   }
   return out;
 }

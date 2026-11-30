@@ -16,6 +16,9 @@
 //   GET  /v1/credentials            admin        the hosted router's providers and what this account saved (hints only)
 //   PUT  /v1/credentials/:provider  admin        {values, expectedVersion} → saved, or 409 with the row as it is
 //   DELETE /v1/credentials/:provider?expectedVersion=n   admin   forgets the values, or 409
+//   PUT  /v1/onepassword            admin        {values: {OP_SERVICE_ACCOUNT_TOKEN}, expectedVersion} → the 1Password
+//                                                connection the hosted router reads op:// references with, or 409
+//   DELETE /v1/onepassword?expectedVersion=n     admin   forgets the token, or 409
 //   GET  /v1/config, PUT /v1/config {config, expectedVersion}   admin   routing config for the hosted router
 //   POST /v1/sweep                  sweep token (all accounts) or admin key (its own account)
 //   GET  /v1/operator/stats?days=30 operator token: every account's people, usage and reliability (404 without SBR_OPERATOR_TOKEN)
@@ -30,8 +33,8 @@ import { createKey, listKeys, lockAccount, revokeKey, sameSecret, underAccountLo
 import { exchangeCode, GitHubError, type GitHubConfig } from "./github.js";
 import { revokeSession, signIn } from "./sessions.js";
 import type { SecretBox } from "./secrets.js";
-import { getConfig, listCredentials, removeCredentials, saveConfig, saveCredentials } from "./vault.js";
-import { catalogEntry, checkCredentials, checkHostedConfig } from "./hosted.js";
+import { getConfig, listCredentials, removeCredentials, removeSource, saveConfig, saveCredentials, saveSource } from "./vault.js";
+import { ONEPASSWORD_ID, ONEPASSWORD_TOKEN, catalogEntry, checkCredentials, checkHostedConfig, checkOnePasswordToken } from "./hosted.js";
 import { resolvePlugins, type Action, type BackPlugins, type Principal, type Scope } from "./plugins.js";
 import * as reads from "./reads.js";
 import { sweep } from "./sweep.js";
@@ -254,6 +257,34 @@ export function createApp(opts: AppOptions): Hono<Env> {
     if ("unauthorized" in out) return revokedMeanwhile(c);
     if (out.value.outcome === "stale") return fail(c, 409, "stale", "These keys changed (or were removed) since you loaded them. Here is how they stand now.", { connection: out.value.connection });
     return c.json({ provider, connection: out.value.connection } satisfies ConnectionResult);
+  });
+
+  // The 1Password connection: one token per account, sealed like a provider key. back only seals;
+  // the hosted router opens it to read references.
+  app.put("/v1/onepassword", bodyLimit({ maxSize: 16 * 1024, onError: (c) => fail(c, 413, "too_large", "at most 16 KiB") }), guard(["admin"], "credentials.manage"), async (c) => {
+    const box = opts.secrets;
+    if (!box) return fail(c, 404, "secrets_off", "Saving keys isn't set up on this server (SBR_KMS_KEY or SBR_SECRETS_KEY).");
+    const parsed = saveBody.safeParse(await c.req.json().catch(() => undefined));
+    if (!parsed.success) return fail(c, 400, "invalid", `send { values: { ${ONEPASSWORD_TOKEN}: "ops_…" }, expectedVersion }`);
+    const extra = Object.keys(parsed.data.values).find((k) => k !== ONEPASSWORD_TOKEN);
+    if (extra) return fail(c, 400, "invalid", `1Password doesn't take ${extra}`);
+    const checked = checkOnePasswordToken(parsed.data.values[ONEPASSWORD_TOKEN]);
+    if (!checked.ok) return fail(c, 400, "invalid", checked.message);
+    const p = c.get("principal");
+    const out = await locked(p, (q) => saveSource(q, box, p, checked.token, parsed.data.expectedVersion));
+    if ("unauthorized" in out) return revokedMeanwhile(c);
+    if (out.value.outcome === "stale") return fail(c, 409, "stale", "Someone changed the 1Password connection since you loaded it. Here is how it stands now.", { connection: out.value.connection });
+    return c.json({ provider: ONEPASSWORD_ID, connection: out.value.connection } satisfies ConnectionResult);
+  });
+
+  app.delete("/v1/onepassword", guard(["admin"], "credentials.manage"), async (c) => {
+    const expected = version.safeParse(Number(c.req.query("expectedVersion") ?? "NaN"));
+    if (!expected.success) return fail(c, 400, "invalid", "send ?expectedVersion=<the version you saw>");
+    const p = c.get("principal");
+    const out = await locked(p, (q) => removeSource(q, p, expected.data));
+    if ("unauthorized" in out) return revokedMeanwhile(c);
+    if (out.value.outcome === "stale") return fail(c, 409, "stale", "The 1Password connection changed (or was removed) since you loaded it. Here is how it stands now.", { connection: out.value.connection });
+    return c.json({ provider: ONEPASSWORD_ID, connection: out.value.connection } satisfies ConnectionResult);
   });
 
   app.get("/v1/config", guard(["admin"], "read"), async (c) => {

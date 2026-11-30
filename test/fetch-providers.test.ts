@@ -46,9 +46,10 @@ describe("no provider SDK to install", () => {
     // Cloudflare's SDK runs in the Worker its template deploys, not next to the router.
     const loaded = builtinProviders().flatMap((p) => (p.info.sdkPackage && p.info.id !== "cloudflare" ? [p.info.sdkPackage] : []));
     for (const sdk of loaded) expect(sdkInstall(sdk), sdk).toMatch(/^(bundled|optional)$/);
-    // Every optional peer is one an adapter (or the agentrun connector) loads, and is marked optional.
+    // Every optional peer is one an adapter (or the agentrun connector, or 1Password's secret
+    // references) loads, and is marked optional.
     const peers = Object.keys(pkg.peerDependencies);
-    expect(peers.filter((p) => !loaded.includes(p) && p !== "@parcha/agentrun-computer")).toEqual([]);
+    expect(peers.filter((p) => !loaded.includes(p) && p !== "@parcha/agentrun-computer" && p !== "@1password/sdk")).toEqual([]);
     for (const p of peers) expect(pkg.peerDependenciesMeta[p]?.optional, p).toBe(true);
     // Bundled ones are regular dependencies, not peers too.
     for (const sdk of loaded.filter((s) => sdkInstall(s) === "bundled")) expect(pkg.peerDependencies[sdk], sdk).toBeUndefined();

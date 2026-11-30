@@ -213,7 +213,7 @@ describe("the hosted router with 1Password", () => {
 
   it("connect_1password checks the token with 1Password before saving it", async () => {
     const s = await setup();
-    const client = await mcpClient(s, s.routerKey);
+    const client = await mcpClient(s, s.f.admin);
     const wrong = await client.callTool({ name: "connect_1password", arguments: { token: `ops_${"z".repeat(40)}`, expectedVersion: 0 } });
     expect(wrong.isError).toBe(true);
     expect(toolText(wrong)).toContain("1Password didn't accept this token");

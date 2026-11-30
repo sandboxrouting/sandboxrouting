@@ -719,9 +719,11 @@ The hosted router serves `POST /mcp` (MCP over streamable HTTP, stateless) and t
 API under `/v1` (no jobs: they need a process that stays up), to router keys made on the API keys
 page. Each request runs a router for that account alone: the providers it saved keys for (the
 audited list on the Provider keys page), its Routing config, and a ledger in Postgres whose every
-write updates the dashboard in the same transaction. Its MCP server adds `list_connections`,
-`connect_provider`, `remove_provider`, `get_config` and `set_config`, and `onepassword_status`,
-`connect_1password` and `remove_1password`. With a 1Password service-account token saved on the
+write updates the dashboard in the same transaction. A router key reaches only the sandboxes it
+made; the account's admin keys and the dashboard see them all. Its MCP server adds
+`list_connections`, `get_config` and `onepassword_status`, which any key may read, and
+`connect_provider`, `remove_provider`, `set_config`, `connect_1password` and `remove_1password`,
+which need an admin key: a router key only runs sandboxes. With a 1Password service-account token saved on the
 Provider keys page (or sent per request in an `X-1Password-Token` header, never stored), provider
 keys can be saved as `op://` references and sandboxes' env can hold them: the hosted router keeps
 the token instead of your keys ([docs/1password.md](docs/1password.md#the-hosted-router)). Every

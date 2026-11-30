@@ -124,9 +124,9 @@ describe("MCP over streamable HTTP", () => {
     await client.close();
   });
 
-  it("saves and removes keys with compare-and-set, never showing a whole key", async () => {
+  it("saves and removes keys with compare-and-set (with an admin key), never showing a whole key", async () => {
     const s = await setup();
-    const client = await mcpClient(s, s.routerKey);
+    const client = await mcpClient(s, s.f.admin);
     const list = toolJson<{ id: string; connection: { state: string; version: number; hints?: Record<string, string> } }[]>(await client.callTool({ name: "list_connections", arguments: {} }));
     const e2b = list.find((p) => p.id === "e2b")!;
     expect(e2b.connection).toMatchObject({ state: "active", version: 1, hints: { E2B_API_KEY: "…nt_a" } });
@@ -144,6 +144,30 @@ describe("MCP over streamable HTTP", () => {
 
     const bad = await client.callTool({ name: "connect_provider", arguments: { provider: "e2b", values: { E2B_API_URL: "http://169.254.169.254" }, expectedVersion: 2 } });
     expect(bad.isError).toBe(true);
+    await client.close();
+  });
+
+  it("a router key only runs sandboxes: saving or removing provider keys, the 1Password connection or the config needs an admin key", async () => {
+    const s = await setup();
+    const client = await mcpClient(s, s.routerKey);
+    const writes = [
+      { name: "connect_provider", arguments: { provider: "e2b", values: { E2B_API_KEY: "e2b_attackers_key" }, expectedVersion: 1 } },
+      { name: "remove_provider", arguments: { provider: "e2b", expectedVersion: 1 } },
+      { name: "set_config", arguments: { config: { routing: { strategy: "cheapest" } }, expectedVersion: 0 } },
+      { name: "connect_1password", arguments: { token: `ops_${"a".repeat(40)}`, expectedVersion: 0 } },
+      { name: "remove_1password", arguments: { expectedVersion: 1 } },
+    ];
+    for (const call of writes) {
+      const r = await client.callTool(call);
+      expect(r.isError, call.name).toBe(true);
+      expect(toolText(r), call.name).toContain("needs an admin key");
+    }
+    // Nothing changed, and the reads still answer.
+    const e2b = toolJson<{ id: string; connection: { state: string; version: number } }[]>(await client.callTool({ name: "list_connections", arguments: {} })).find((p) => p.id === "e2b")!;
+    expect(e2b.connection).toMatchObject({ state: "active", version: 1 });
+    expect(toolJson<{ version: number }>(await client.callTool({ name: "get_config", arguments: {} })).version).toBe(0);
+    await client.callTool({ name: "create_sandbox", arguments: {} });
+    expect(s.fake.calls.at(-1)).toMatchObject({ op: "create", key: "e2b_key_of_account_a" });
     await client.close();
   });
 

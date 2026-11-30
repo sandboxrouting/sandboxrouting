@@ -51,7 +51,7 @@ export function KeysClient({ publicUrl, routerUrl, welcome = false }: { publicUr
 
   return (
     <>
-      <PageHeader title="API keys" description={`Ingest keys let a router send its events here. Admin keys manage this account from scripts (and sign in to a self-hosted dashboard).${routerUrl ? " Router keys call the hosted router, over MCP or REST, with the provider keys you saved; each reaches only the sandboxes it made." : ""} back stores only a hash: a key is shown once, when you make it.`}>
+      <PageHeader title="API keys" description={`Ingest keys let a router send its events here. Admin keys manage this account from scripts (and sign in to a self-hosted dashboard).${routerUrl ? " Router keys call the hosted router, over MCP or REST, with the provider keys you saved; each reaches only the sandboxes it made, and can't change your provider keys or routing." : ""} back stores only a hash: a key is shown once, when you make it.`}>
         <Freshness view={keys} onRetry={keys.refresh} />
       </PageHeader>
 

@@ -1,6 +1,10 @@
 // MCP tools for an account's saved provider keys, 1Password connection and routing config, on the
 // hosted router: the same reads and compare-and-set writes as the dashboard (vault.ts), under the
 // account's lock with the caller's key checked again there.
+//
+// Any key the hosted router takes may read them (no secret is ever shown). Only an admin key may
+// change them, as on the dashboard's REST routes: a router key runs sandboxes, so one leaked from
+// a CI job or an agent can't swap the account's provider keys for its own or take them away.
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -29,11 +33,15 @@ const failure = (message: string, extra?: unknown) => ({ ...text(extra === undef
 
 const version = z.number().int().min(0).max(2 ** 31 - 2);
 const REVOKED = "this key was revoked, or its account disabled, meanwhile";
+const ADMIN_ONLY =
+  "changing provider keys, the 1Password connection or the routing config needs an admin key: a router key only runs sandboxes. Use the dashboard (app.sandboxrouting.com), or connect this MCP server with an admin key";
+const NEEDS_ADMIN = " Needs an admin key (a router key only runs sandboxes).";
 
 export function registerVaultTools(server: McpServer, deps: VaultToolsDeps): void {
   const { db, plugins, secrets, principal: p } = deps;
   const now = async () => new Date(await dbNow(db)).toISOString();
   const allowed = async (action: "credentials.manage" | "config.manage") => {
+    if (p.scope !== "admin") return failure(ADMIN_ONLY);
     const d = await plugins.entitlements.check(p, action, { db });
     return d.ok ? undefined : failure(d.reason);
   };
@@ -74,7 +82,7 @@ export function registerVaultTools(server: McpServer, deps: VaultToolsDeps): voi
   server.registerTool(
     "connect_1password",
     {
-      description: `Save a 1Password service-account token (ops_…) for this account, replacing any. It is checked with 1Password first. Afterwards a provider key saved with connect_provider, or a sandbox's env, can be a reference like op://Vault/Item/credential, resolved just before use. Note: a token typed into a chat passes through the AI client and its logs; the dashboard's Provider keys page is the safer place, or send it per request in the ${ONEPASSWORD_HEADER} header (never stored). expectedVersion is the version onepassword_status showed (0 if never saved).`,
+      description: `Save a 1Password service-account token (ops_…) for this account, replacing any. It is checked with 1Password first. Afterwards a provider key saved with connect_provider, or a sandbox's env, can be a reference like op://Vault/Item/credential, resolved just before use. Note: a token typed into a chat passes through the AI client and its logs; the dashboard's Provider keys page is the safer place, or send it per request in the ${ONEPASSWORD_HEADER} header (never stored). expectedVersion is the version onepassword_status showed (0 if never saved).${NEEDS_ADMIN}`,
       inputSchema: { token: z.string(), expectedVersion: version },
       annotations: { destructiveHint: true },
     },
@@ -99,7 +107,7 @@ export function registerVaultTools(server: McpServer, deps: VaultToolsDeps): voi
   server.registerTool(
     "remove_1password",
     {
-      description: "Forget this account's 1Password token. Provider keys saved as op:// references stop working until another is saved. expectedVersion is the version onepassword_status showed.",
+      description: "Forget this account's 1Password token. Provider keys saved as op:// references stop working until another is saved. expectedVersion is the version onepassword_status showed." + NEEDS_ADMIN,
       inputSchema: { expectedVersion: version },
       annotations: { destructiveHint: true },
     },
@@ -117,7 +125,7 @@ export function registerVaultTools(server: McpServer, deps: VaultToolsDeps): voi
     "connect_provider",
     {
       description:
-        "Save this account's API key (and settings) for a provider, replacing what was saved. The hosted router then routes to that provider with this key. Note: a key typed into a chat passes through the AI client and its logs; the dashboard's Provider keys page is the safer place to paste one. expectedVersion is the version list_connections showed (0 if nothing was ever saved); if the keys changed since, nothing is saved and you get how they stand now.",
+        "Save this account's API key (and settings) for a provider, replacing what was saved. The hosted router then routes to that provider with this key. Note: a key typed into a chat passes through the AI client and its logs; the dashboard's Provider keys page is the safer place to paste one. expectedVersion is the version list_connections showed (0 if nothing was ever saved); if the keys changed since, nothing is saved and you get how they stand now." + NEEDS_ADMIN,
       inputSchema: {
         provider: z.string().describe("Provider id from list_connections, e.g. e2b"),
         values: z.record(z.string()).describe("Variables, e.g. { E2B_API_KEY: \"…\" }. A key may be a 1Password reference (op://Vault/Item/credential) once connect_1password has saved a token"),
@@ -141,7 +149,7 @@ export function registerVaultTools(server: McpServer, deps: VaultToolsDeps): voi
   server.registerTool(
     "remove_provider",
     {
-      description: "Forget this account's saved key for a provider. expectedVersion is the version list_connections showed.",
+      description: "Forget this account's saved key for a provider. expectedVersion is the version list_connections showed." + NEEDS_ADMIN,
       inputSchema: { provider: z.string(), expectedVersion: version },
       annotations: { destructiveHint: true },
     },
@@ -171,7 +179,7 @@ export function registerVaultTools(server: McpServer, deps: VaultToolsDeps): voi
     "set_config",
     {
       description:
-        "Replace this account's routing config: the router's config file format (routing.strategy, allowPaid, budgets.monthlyUsd, providers.<id>.enabled …), without serverToken, report, selfHosted or providers.*.options. expectedVersion is the version get_config showed (0 if never saved); if it changed since, nothing is saved and you get the current one.",
+        "Replace this account's routing config: the router's config file format (routing.strategy, allowPaid, budgets.monthlyUsd, providers.<id>.enabled …), without serverToken, report, selfHosted or providers.*.options. expectedVersion is the version get_config showed (0 if never saved); if it changed since, nothing is saved and you get the current one." + NEEDS_ADMIN,
       inputSchema: { config: z.record(z.unknown()), expectedVersion: version },
     },
     async ({ config, expectedVersion }) => {

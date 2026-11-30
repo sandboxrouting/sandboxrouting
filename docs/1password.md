@@ -145,7 +145,8 @@ The hosted router can't run `op` or ask your desktop app, so it reads 1Password 
 1. In 1Password, make a [service account](https://developer.1password.com/docs/service-accounts/get-started)
    with read access to one vault. Its token starts with `ops_`.
 2. On the dashboard's **Provider keys** page, paste it under **1Password**. You can also use the
-   `connect_1password` MCP tool, which checks the token with 1Password before saving it.
+   `connect_1password` MCP tool with an admin key, which checks the token with 1Password before
+   saving it.
 3. Save provider keys as references (`op://Sandbox/E2B/credential`). The page shows a reference
    in full, since it says where the key is, not what it is.
 4. Agents can put references in a sandbox's `env` and use `list_secret_refs`. On the hosted

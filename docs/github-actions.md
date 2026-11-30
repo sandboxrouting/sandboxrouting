@@ -37,7 +37,7 @@ jobs:
 | `RouterApi`/`SandboxHandle`, and `connectRouter()` implementing them over REST (retries, safe create retries, lost-stream detection, 401 refresh hook) | `src/core/api.ts`, `src/client/remote.ts`, `test/remote.test.ts` |
 | `pushDir`/`pullPaths`: tar.gz in ≤24 MiB parts, sha256-checked, scratch removed on every outcome | `src/client/transfer.ts`, `test/transfer.test.ts` |
 | `sbr` remote mode (`SBR_ROUTER_URL`), `sbr push`, `sbr pull`, `sbr cleanup`; run metadata recorded inside Actions | `src/cli.ts`, `src/client/github.ts`, `test/cli-remote.test.ts` |
-| Hosted router: each sandbox records the credential that made it; `github.*` and owner reported to the dashboard; compaction after 3 days | `back/src/hosted-router/account.ts` |
+| Hosted router: each sandbox records the credential that made it, and a router key reaches only its own (G4); `github.*` and owner reported to the dashboard; compaction after 3 days | `back/src/hosted-router/account.ts`, `back/test/hosted-router.test.ts` |
 | `sandboxrouting/action` (run) and `sandboxrouting/action/setup`, no runtime dependencies, committed bundles with a freshness check | `action/` |
 | Release workflow publishing `action/` to `github.com/sandboxrouting/action` on `action-v*` tags | `.github/workflows/release-action.yml` |
 
@@ -60,7 +60,12 @@ jobs:
 - **The action sends a fresh idempotency key per create** (connectRouter does by default). A re-run of a step is a new
   attempt and should get a new box, so keys aren't derived from the run.
 
-**Still open:** whether a router key should keep seeing the account's every sandbox (Q2 in §9).
+- **A router key reaches only the sandboxes it made** (decided 2026-11-29, Q2). Another key of the same account
+  gets `404` for them on every call (read, exec, files, timeout, pause, move, kill), doesn't list them, and can't
+  adopt any box by its provider id (`400`). The account's admin keys and the dashboard's sign-ins reach every
+  sandbox in the account. No credential reaches another account's: each request's router is built from its own
+  account's ledger, config and provider keys. Sandboxes made before owners were recorded carry none, so only admin
+  keys and the dashboard see them; their own timeouts end them.
 
 ---
 
@@ -360,8 +365,7 @@ stream lost without an exit line read as failure, and parts transfer with an inj
   `sees` accepts, and answer `404` for the rest (not 403, so ids don't leak). `sweep` ignores it. The default (no
   owner) sees everything, so local use doesn't change. The hosted router passes, for:
   - an admin key or session: sees everything (the owner managing their account);
-  - a router key: sees everything (today's behaviour, kept so existing MCP users don't break; the docs say CI
-    should use OIDC);
+  - a router key: sees only what it made (`sandboxrouting.owner` = `key:<key id>`), decided in Q2;
   - a CI token: sees only `sandboxrouting.owner` starting with `ci:<rule id>:<repository_id>`.
 - **Server-set metadata.** `RouterOptions.stamp?: Record<string,string>` is merged over the request's metadata at
   create. A request may not set `sandboxrouting.*` keys (400).
@@ -776,7 +780,5 @@ const router = process.env.SBR_ROUTER_URL ? await connectRouter() : await create
   action repository (one root `action.yml`; reportedly no workflow files, which is why e2e lives here); that `post:`
   runs on cancellation with the default `post-if`; the `node24` runtime; OIDC claim names
   (`runner_environment`, `job_workflow_ref`); the id-token's lifetime.
-- **Q2. Should a router key keep seeing every sandbox?** The plan keeps today's behaviour so MCP users don't break.
-  The stricter alternative scopes each key to what it created. That would be a visible change, and better done now
-  while there are few users.
-- ~~Q1~~ (one repository), ~~Q3~~ (no default limits) and ~~R1~~ (W10) are decided; see §0.
+- ~~Q1~~ (one repository), ~~Q2~~ (a router key reaches only what it made), ~~Q3~~ (no default limits) and ~~R1~~
+  (W10) are decided; see §0.

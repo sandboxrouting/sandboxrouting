@@ -100,6 +100,8 @@ dashboard groups them by run, and `sbr cleanup` kills a run's leftovers.
 
 - Your code (the uploaded checkout) and the `env` values you pass go to the sandbox's provider. Pass only what the
   script needs.
+- A router key reaches only the sandboxes it made itself. Give CI its own key: if it leaks, it can't read, run
+  commands in or kill the sandboxes your agents or other keys made. The dashboard shows them all.
 - Pull requests from forks don't get your repository's secrets, so they can't use your router key.
 - Each command's output, and the exit code, come back through the router. Commands, env and file contents are never
   reported to the dashboard: only ids, providers, sizes, times, states, prices and the run's GitHub metadata.

@@ -76,8 +76,18 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
     },
   });
 
-  // Each sandbox records the credential that made it. Every credential still sees the whole
-  // account (`sees` unset); a credential scoped to its own sandboxes passes `sees`.
-  const owner = "principal" in acting ? { owner: { tag: `${acting.principal.via}:${acting.principal.credentialId}` } } : {};
+  const owner = "principal" in acting ? { owner: ownerFor(acting.principal) } : {};
   return new SandboxRouter({ config, providers: adapters, ledger, env, maxLive: deps.maxLive, now, compactAfterDays: HOSTED_COMPACT_AFTER_DAYS, ...owner });
+}
+
+/**
+ * Each sandbox records the credential that made it. A router key reaches only the sandboxes it
+ * made: a key leaked from a CI job or an agent can't read, run in or kill the account's other
+ * boxes, and can't adopt one by its provider id. The account's admin keys and the dashboard's
+ * sign-ins reach every sandbox in the account. Nothing reaches another account's: its router is
+ * built from that account's ledger and keys alone. The sweep has no owner and sees everything.
+ */
+export function ownerFor(p: Principal): { tag: string; sees?: (owner: string | undefined) => boolean } {
+  const tag = `${p.via}:${p.credentialId}`;
+  return p.scope === "admin" ? { tag } : { tag, sees: (o) => o === tag };
 }

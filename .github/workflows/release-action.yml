@@ -6,9 +6,11 @@
 # Each step checks what is already there and skips it, so re-running a failed release finishes
 # what the first run didn't instead of failing on what already went out.
 #
-# One-time setup: create github.com/sandboxrouting/action (public, empty), and store a token that
-# may push to it (a fine-grained token with Contents: read and write on that repository only, or a
-# GitHub App's) as the ACTION_REPO_TOKEN secret. Without the secret the publish step is skipped.
+# It pushes with a deploy key: write access to github.com/sandboxrouting/action and nothing else,
+# held as this repository's ACTION_DEPLOY_KEY secret (the private half; the public half is a
+# deploy key with write access on the action repository). Without the secret the publish step is
+# skipped. To rotate: make a new ed25519 pair, add the public key there, set the secret here,
+# delete the old deploy key.
 name: Release action
 
 on:
@@ -47,14 +49,22 @@ jobs:
 
       - name: Publish to sandboxrouting/action
         env:
-          TOKEN: ${{ secrets.ACTION_REPO_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.ACTION_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "${TOKEN}" ]; then echo "ACTION_REPO_TOKEN is not set; skipping"; exit 0; fi
+          if [ -z "${DEPLOY_KEY}" ]; then echo "ACTION_DEPLOY_KEY is not set; skipping"; exit 0; fi
           v="$(node -p 'require("./action/package.json").version')"
           major="v${v%%.*}"
           src="$(git rev-parse HEAD)"
-          git clone --quiet "https://x-access-token:${TOKEN}@github.com/sandboxrouting/action.git" out
+          ssh_dir="$RUNNER_TEMP/action-ssh"
+          mkdir -m 700 "$ssh_dir"
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$ssh_dir/key"
+          chmod 600 "$ssh_dir/key"
+          # GitHub's published host key (docs.github.com, "GitHub's SSH key fingerprints"): no trust on first use.
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
+          git clone --quiet git@github.com:sandboxrouting/action.git out
           cd out
           git config user.name "sandboxrouting release"
           git config user.email "release@sandboxrouting.com"
@@ -71,7 +81,8 @@ jobs:
             git add -A
             git commit --quiet --allow-empty -m "v$v from sandboxrouting/sandboxrouting@$src"
             git tag "v$v"
-            git push --quiet origin HEAD "refs/tags/v$v"
+            # HEAD:main, not HEAD: the first release clones an empty repository, whose branch has no name yet.
+            git push --quiet origin HEAD:refs/heads/main "refs/tags/v$v"
           fi
           # The major tag follows the newest release of that major version.
           git tag -f "$major" "v$v^{commit}"

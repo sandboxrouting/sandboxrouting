@@ -3,7 +3,7 @@
 // own machine or would reach past their account: a server token, a reporter, self-hosted
 // providers, adapter options (some name a URL to call), and how 1Password is reached (a CLI
 // path, an account): the hosted router reads 1Password only with the account's own connection,
-// so of `secrets` only `onepassword.allow` and `mask` apply.
+// so of `secrets` only `onepassword.allow`, `onepassword.requireAllow` and `mask` apply.
 //
 // The config is stored as the person wrote it, so defaults can improve later; toRouterConfig is
 // the one place that turns it into what the router runs with.
@@ -27,7 +27,7 @@ export function checkHostedConfig(input: unknown): HostedConfigCheck {
     if (!secrets || typeof secrets !== "object" || Array.isArray(secrets)) return { ok: false, message: "secrets must be an object" };
     const op = (secrets as Record<string, unknown>)["onepassword"];
     if (op && typeof op === "object" && !Array.isArray(op)) {
-      const extra = Object.keys(op).find((k) => k !== "allow");
+      const extra = Object.keys(op).find((k) => k !== "allow" && k !== "requireAllow");
       if (extra) return { ok: false, message: `secrets.onepassword.${extra} isn't used on the hosted router: it reads 1Password with the connection saved on the Provider keys page` };
     }
   }
@@ -52,11 +52,14 @@ export function checkHostedConfig(input: unknown): HostedConfigCheck {
 /** What the hosted router runs with for a stored config. */
 export function toRouterConfig(stored: Record<string, unknown>): RouterConfig {
   const { serverToken: _t, report: _r, secrets, ...rest } = stored;
-  const s = (secrets && typeof secrets === "object" ? secrets : {}) as { onepassword?: { allow?: unknown }; mask?: unknown };
-  const allow = s.onepassword && typeof s.onepassword === "object" ? s.onepassword.allow : undefined;
+  const s = (secrets && typeof secrets === "object" ? secrets : {}) as { onepassword?: { allow?: unknown; requireAllow?: unknown }; mask?: unknown };
+  const op = s.onepassword && typeof s.onepassword === "object" ? s.onepassword : undefined;
   return parseConfig({
     ...rest,
     selfHosted: "never",
-    secrets: { onepassword: allow === undefined ? {} : { allow }, ...(s.mask === undefined ? {} : { mask: s.mask }) },
+    secrets: {
+      onepassword: { ...(op?.allow === undefined ? {} : { allow: op.allow }), ...(op?.requireAllow === undefined ? {} : { requireAllow: op.requireAllow }) },
+      ...(s.mask === undefined ? {} : { mask: s.mask }),
+    },
   });
 }

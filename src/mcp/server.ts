@@ -7,6 +7,7 @@ import { packageVersion } from "../version.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { SandboxRouter } from "../core/router.js";
+import { asAgentCall } from "../core/secrets/index.js";
 import { strategyNameFor } from "../core/config.js";
 import { classify, SandboxRouterError } from "../core/errors.js";
 import type { JobManagerApi, JobRunOptions, JobSpec, JobView } from "../core/jobs/types.js";
@@ -22,7 +23,7 @@ const failure = (raw: unknown) => {
 
 async function guarded<T>(fn: () => Promise<T>) {
   try {
-    return text(await fn());
+    return text(await asAgentCall(fn));
   } catch (raw) {
     return failure(raw);
   }
@@ -329,7 +330,7 @@ function registerJobTools(server: McpServer, jobs: JobManagerApi): void {
         waitSec,
       },
     },
-    ({ waitSec: wait, ...spec }) => follow(jobs, (opts) => jobs.run(spec as JobSpec, opts), wait ?? DEFAULT_WAIT_SEC),
+    ({ waitSec: wait, ...spec }) => asAgentCall(() => follow(jobs, (opts) => jobs.run(spec as JobSpec, opts), wait ?? DEFAULT_WAIT_SEC)),
   );
 
   server.registerTool(
@@ -377,7 +378,7 @@ function registerJobTools(server: McpServer, jobs: JobManagerApi): void {
         "Take over a queued or orphaned job (its runner died) and drive it on from where it was recorded. Waits up to waitSec like run_job. A job that already ended is returned as it ended.",
       inputSchema: { id: z.string(), waitSec },
     },
-    ({ id, waitSec: wait }) => follow(jobs, (opts) => jobs.resume(id, opts), wait ?? DEFAULT_WAIT_SEC, id),
+    ({ id, waitSec: wait }) => asAgentCall(() => follow(jobs, (opts) => jobs.resume(id, opts), wait ?? DEFAULT_WAIT_SEC, id)),
   );
 
   server.registerTool(

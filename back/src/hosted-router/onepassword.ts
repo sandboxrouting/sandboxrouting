@@ -3,10 +3,10 @@
 //
 // The token is the account's saved one (sealed in secret_sources, opened with the KMS key), or one
 // the caller sends in the X-1Password-Token header for this request only, which is never stored.
-// What it resolves is kept in memory for 15 minutes (service accounts on Teams and personal plans
-// may make about 1,000 reads an hour), keyed by the account, the token's version (or hash) and the
-// account's `allow` and `mask`, so a token replaced, removed or narrowed in the dashboard is used
-// from the next request on.
+// What it resolves is kept in memory for 15 minutes (a 1Password, Families or Teams token may read
+// 1,000 times an hour; Business, 10,000), keyed by the account, the token's version (or hash) and
+// the account's `allow`, `requireAllow` and `mask`, so a token replaced, removed or narrowed in
+// the dashboard is used from the next request on.
 
 import { createHash } from "node:crypto";
 import type { Db } from "../db.js";
@@ -54,13 +54,16 @@ export class AccountSecrets {
   }
 
   private make(token: string | undefined, config: RouterConfig): Secrets {
+    const warn = (message: string) => (this.opts.log ?? ((m: string) => console.error(m)))(`[sbr] ${message}`);
     const common = {
       ...(config.secrets.onepassword.allow ? { allow: config.secrets.onepassword.allow } : {}),
+      ...(config.secrets.onepassword.requireAllow ? { requireAllow: true } : {}),
       mask: config.secrets.mask,
       cacheTtlMs: this.ttlMs,
       // The token reaches only the vaults its person chose: listing what it sees is the point.
       listWithoutAllow: true,
       now: this.now,
+      warn,
     };
     if (!token) return new Secrets({ ...common, unavailableReason: NOT_CONNECTED });
     return new Secrets({ ...common, resolver: new OpSdkResolver({ auth: { token }, integrationVersion: this.opts.version, ...(this.opts.load ? { load: this.opts.load } : {}) }) });
@@ -86,7 +89,7 @@ export class AccountSecrets {
    * one; a saved token that can't be opened reads as no connection, and is logged.
    */
   async for(db: Db, accountId: string, config: RouterConfig, headerToken?: string): Promise<Secrets> {
-    const shape = JSON.stringify([config.secrets.onepassword.allow ?? null, config.secrets.mask]);
+    const shape = JSON.stringify([config.secrets.onepassword.allow ?? null, config.secrets.onepassword.requireAllow, config.secrets.mask]);
     if (headerToken !== undefined) {
       const checked = checkOnePasswordToken(headerToken);
       if (!checked.ok) throw new HeaderTokenError(`${ONEPASSWORD_HEADER}: ${checked.message}`);

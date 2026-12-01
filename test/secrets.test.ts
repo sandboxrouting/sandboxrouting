@@ -11,6 +11,7 @@ import {
   defineProvider,
   MemoryLedger,
   NoProviderAvailableError,
+  parseConfig,
   OpCliResolver,
   OpSdkResolver,
   SandboxRouter,
@@ -23,7 +24,7 @@ import {
   type SecretListing,
   type SecretResolver,
 } from "../src/index.js";
-import { classifyOpError } from "../src/core/secrets/index.js";
+import { asAgentCall, classifyOpError } from "../src/core/secrets/index.js";
 import { checkHostedConfig, toRouterConfig } from "../src/hosted/config.js";
 import { clock } from "./fake.js";
 import { localShellProvider } from "./localshell.js";
@@ -94,8 +95,15 @@ function recorder(id: string, env: string[] = []): ProviderAdapter & { seen: See
 function routerWith(providers: ProviderAdapter[], resolver: SecretResolver, opts: { env?: Record<string, string>; config?: unknown; secrets?: Partial<ConstructorParameters<typeof Secrets>[0]> } = {}) {
   const c = clock();
   const ledger = new MemoryLedger();
-  const cfg = (opts.config ?? {}) as { secrets?: { onepassword?: { allow?: string[] } } };
-  const secrets = new Secrets({ resolver, now: c.now, ...(cfg.secrets?.onepassword?.allow ? { allow: cfg.secrets.onepassword.allow } : {}), ...opts.secrets });
+  const cfg = (opts.config ?? {}) as { secrets?: { onepassword?: { allow?: string[]; requireAllow?: boolean } } };
+  const op = cfg.secrets?.onepassword;
+  const secrets = new Secrets({
+    resolver,
+    now: c.now,
+    ...(op?.allow ? { allow: op.allow } : {}),
+    ...(op?.requireAllow ? { requireAllow: true } : {}),
+    ...opts.secrets,
+  });
   const router = new SandboxRouter({ providers, config: opts.config ?? {}, ledger, env: opts.env ?? {}, now: c.now, secrets });
   return { router, ledger, clock: c, secrets };
 }
@@ -220,6 +228,108 @@ describe("secrets into sandboxes", () => {
     expect((await sbx.commands.run("echo $DATABASE_URL")).stdout).toBe("echo ***");
     const err = await router.create({ timeoutSec: 60, envFrom: [{ onepassword: { environment: "env2" } }] }).catch((e: unknown) => e);
     expect((err as Error).message).toContain("add env:env2 to secrets.onepassword.allow");
+  });
+
+  it("warns an MCP caller once when allow is unset, and still resolves", async () => {
+    const warnings: string[] = [];
+    const r = tableResolver({ "op://Sandbox/OpenAI/credential": OPENAI, "op://Private/Bank/password": "hunter22hunter22" });
+    const s = new Secrets({ resolver: r, warn: (m) => warnings.push(m) });
+    // The SDK and the CLI are the operator: no warning, and the reference is resolved.
+    expect(await s.callerEnv({ A: "op://Private/Bank/password" })).toEqual({ A: "hunter22hunter22" });
+    expect(warnings).toEqual([]);
+
+    const again = async () => s.callerEnv({ A: "op://Sandbox/OpenAI/credential" });
+    expect(await asAgentCall(again)).toEqual({ A: OPENAI });
+    expect(await asAgentCall(again)).toEqual({ A: OPENAI });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("secrets.onepassword.allow is unset");
+    expect(warnings[0]).toContain("requireAllow");
+
+    // Work started inside the call keeps the mark after the call returns (a job that runs on).
+    let later!: Promise<Record<string, string>>;
+    await asAgentCall(async () => {
+      later = (async () => {
+        await Promise.resolve();
+        return s.callerEnv({ B: "op://Sandbox/OpenAI/credential" });
+      })();
+    });
+    expect(await later).toEqual({ B: OPENAI });
+    expect(warnings).toHaveLength(1);
+  });
+
+  it("requireAllow refuses a caller reference before 1Password is asked, including from MCP", async () => {
+    const warnings: string[] = [];
+    let environments = 0;
+    const r = tableResolver({ "op://Sandbox/OpenAI/credential": OPENAI }, {
+      environment: async () => {
+        environments++;
+        return { MODE: "dev" };
+      },
+    });
+    const s = new Secrets({ resolver: r, requireAllow: true, warn: (m) => warnings.push(m) });
+    const err = await asAgentCall(() => s.callerEnv({ K: "op://Private/Bank/password" })).catch((e: unknown) => e);
+    expect((err as Error).message).toContain("isn't allowed until secrets.onepassword.allow");
+    expect(r.asked).toEqual([]);
+    expect(warnings).toEqual([]);
+    await expect(s.callerEnv(undefined, [{ onepassword: { environment: "abc" } }])).rejects.toThrow(/isn't allowed until secrets\.onepassword\.allow/);
+    expect(environments).toBe(0);
+    // A list that is set still decides, and literals never ask.
+    const listed = new Secrets({ resolver: r, requireAllow: true, allow: ["op://Sandbox/*"] });
+    expect(await listed.callerEnv({ A: "op://Sandbox/OpenAI/credential", MODE: "test" })).toEqual({ A: OPENAI, MODE: "test" });
+    await expect(listed.callerEnv({ B: "op://Private/Bank/password" })).rejects.toThrow(/isn't allowed here/);
+  });
+
+  it("requireAllow from config does not apply to a provider's own variables", async () => {
+    const warnings: string[] = [];
+    const p = recorder("p", ["P_KEY"]);
+    const r = tableResolver({ "op://Sandbox/E2B/credential": E2B_KEY, "op://Private/Bank/password": "hunter22hunter22" });
+    const { router } = routerWith([p], r, { env: { P_KEY: "op://Sandbox/E2B/credential" }, secrets: { requireAllow: true, warn: (m) => warnings.push(m) } });
+    await asAgentCall(() => router.create({ timeoutSec: 60 }));
+    expect(p.seen.ctxEnv[0]?.["P_KEY"]).toBe(E2B_KEY);
+    expect(warnings).toEqual([]);
+    const err = await asAgentCall(() => router.create({ timeoutSec: 60, env: { K: "op://Private/Bank/password" } })).catch((e: unknown) => e);
+    expect((err as Error).message).toContain("isn't allowed until");
+    expect(r.asked.flat()).not.toContain("op://Private/Bank/password");
+    expect(p.seen.createEnv).toHaveLength(1);
+  });
+
+  it("the router reads requireAllow from config and refuses before spawning op", async () => {
+    const p = recorder("p");
+    const router = new SandboxRouter({
+      providers: [p],
+      ledger: new MemoryLedger(),
+      env: {},
+      config: { secrets: { onepassword: { requireAllow: true } } },
+    });
+    const err = await router.create({ timeoutSec: 60, env: { K: "op://Sandbox/OpenAI/credential" } }).catch((e: unknown) => e);
+    expect((err as SandboxRouterError).kind).toBe("invalid");
+    expect((err as Error).message).toContain('["op://Sandbox/*"]');
+    expect(p.seen.createEnv).toHaveLength(0);
+    expect(parseConfig({}).secrets.onepassword.requireAllow).toBe(false);
+    expect(parseConfig({ secrets: { onepassword: { requireAllow: true, allow: ["op://Sandbox/*"] } } }).secrets.onepassword).toMatchObject({
+      requireAllow: true,
+      allow: ["op://Sandbox/*"],
+    });
+  });
+
+  it("MCP resolves a reference when allow is unset, and warns the operator once", async () => {
+    const p = recorder("p");
+    const r = tableResolver({ "op://Sandbox/OpenAI/credential": OPENAI });
+    const warnings: string[] = [];
+    const { router } = routerWith([p], r, { secrets: { warn: (m) => warnings.push(m) } });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await createMcpServer(router).connect(a);
+    const client = new Client({ name: "test", version: "0" });
+    await client.connect(b);
+    const text = (res: unknown) => (res as { content: { text: string }[] }).content[0]!.text;
+    const created = JSON.parse(text(await client.callTool({ name: "create_sandbox", arguments: { timeoutSec: 60, env: { OPENAI_API_KEY: "op://Sandbox/OpenAI/credential" } } })));
+    const run = JSON.parse(
+      text(await client.callTool({ name: "run_command", arguments: { id: created.id, command: "echo $OPENAI_API_KEY", env: { OPENAI_API_KEY: "op://Sandbox/OpenAI/credential" } } })),
+    );
+    expect(run.stdout).toBe("echo ***");
+    expect(p.seen.createEnv[0]).toEqual({ OPENAI_API_KEY: OPENAI });
+    expect(warnings).toHaveLength(1);
+    await client.close();
   });
 
   it("a resolver that can't read Environments says how to get one that can", async () => {
@@ -530,15 +640,18 @@ describe("1Password SDK resolver", () => {
 });
 
 describe("hosted config", () => {
-  it("takes secrets.onepassword.allow and mask, and refuses how 1Password is reached", () => {
-    expect(checkHostedConfig({ secrets: { onepassword: { allow: ["op://Sandbox/*"] }, mask: false } }).ok).toBe(true);
+  it("takes secrets.onepassword.allow, requireAllow and mask, and refuses how 1Password is reached", () => {
+    expect(checkHostedConfig({ secrets: { onepassword: { allow: ["op://Sandbox/*"], requireAllow: true }, mask: false } }).ok).toBe(true);
     for (const k of ["cliPath", "via", "account", "cacheTtlSec"]) {
       const r = checkHostedConfig({ secrets: { onepassword: { [k]: k === "cacheTtlSec" ? 1 : "x" } } });
       expect(r.ok, k).toBe(false);
     }
-    const cfg = toRouterConfig({ secrets: { onepassword: { allow: ["op://S/*"], cliPath: "/bin/sh" }, mask: false } });
+    expect(checkHostedConfig({ secrets: { onepassword: { requireAllow: "yes" } } }).ok).toBe(false);
+    const cfg = toRouterConfig({ secrets: { onepassword: { allow: ["op://S/*"], requireAllow: true, cliPath: "/bin/sh" }, mask: false } });
     expect(cfg.secrets.onepassword.allow).toEqual(["op://S/*"]);
+    expect(cfg.secrets.onepassword.requireAllow).toBe(true);
     expect(cfg.secrets.onepassword.cliPath).toBeUndefined();
     expect(cfg.secrets.mask).toBe(false);
+    expect(toRouterConfig({}).secrets.onepassword.requireAllow).toBe(false);
   });
 });

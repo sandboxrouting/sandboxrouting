@@ -147,10 +147,16 @@ export const configSchema = z
             cacheTtlSec: z.number().int().nonnegative().default(600),
             /**
              * References a caller (an agent, a REST client) may put in a sandbox, e.g.
-             * `op://Sandbox/*`; `env:<id>` for a 1Password Environment. Unset: any. Provider
-             * variables from the environment aren't limited by it.
+             * `op://Sandbox/*`; `env:<id>` for a 1Password Environment. Unset: any, and an MCP
+             * client is warned once. Provider variables from the environment aren't limited by it.
              */
             allow: z.array(z.string().min(1)).max(100).optional(),
+            /**
+             * Refuse a caller's references (a sandbox's, command's or job's env, and envFrom) when
+             * `allow` is unset. Default false: they are resolved. Provider variables from the
+             * environment aren't affected.
+             */
+            requireAllow: z.boolean().default(false),
           })
           .strict()
           .default({}),

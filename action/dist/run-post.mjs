@@ -367,6 +367,10 @@ async function connectRouter(opts = {}) {
   return new RemoteRouter(opts);
 }
 
+// ../src/core/secrets/index.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+var agentCall = new AsyncLocalStorage();
+
 // ../src/core/sandbox.ts
 var WRITE_CHUNK = 48 * 1024;
 

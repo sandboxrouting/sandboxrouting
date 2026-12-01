@@ -396,8 +396,12 @@ Notes:
 
 Any of these variables can hold a 1Password secret reference instead of the key
 (`E2B_API_KEY=op://Sandbox/E2B/credential`). The router reads it with the 1Password CLI or SDK
-just before calling that provider, and never stores it. A sandbox's `env` takes references too.
-See [docs/1password.md](docs/1password.md).
+just before calling that provider, and never stores it. A sandbox's `env` takes references too,
+and the resolved value is placed in that environment, so code in the box can read it. Set
+`secrets.onepassword.allow` (for example `["op://Sandbox/*"]`) before an agent or MCP client can
+pass references: without that list, the agent can ask for any reference the sign-in can read, and
+masking output as `***` does not stop it sending the value out.
+See [docs/1password.md](docs/1password.md#security).
 
 `npm install sandboxrouting` is all every provider needs but four: the adapters speak each
 provider's HTTP, Connect, gRPC or WebSocket API themselves, with no provider SDK installed.
@@ -584,6 +588,7 @@ sbr job run --step "make" --step "make test"   # steps that survive losing a box
 sbr job status <job-id>       # where it ran, why it moved, how each step ended
 sbr job download <job-id>     # the final workdir, as a .tgz
 sbr run --env OPENAI_API_KEY=op://Sandbox/OpenAI/credential -- python3 agent.py  # from 1Password
+# agents and MCP need secrets.onepassword.allow, e.g. ["op://Sandbox/*"] (docs/1password.md)
 sbr secrets Sandbox OpenAI    # an item's fields and their op:// references (never values)
 ```
 
@@ -705,14 +710,17 @@ Every field is optional. See [sandboxrouting.example.json](sandboxrouting.exampl
     "docker": { "isolation": "gvisor" },     // when Docker runs with runtime runsc
     "fly": { "enabled": false }
   },
+  "secrets": { "onepassword": { "allow": ["op://Sandbox/*"] } },
   "jobs": { "maxMigrations": 5, "maxWaitSec": 300, "rebalance": false }
 }
 ```
 
 `routing` also takes `weights` for `balanced`, `circuitBreaker` settings, and
 `secrets` says how 1Password references (`op://…`) are read (the `op` CLI or `@1password/sdk`),
-how long values are cached, which references callers may use (`allow`) and whether output is
-masked: see [docs/1password.md](docs/1password.md).
+how long values are cached, which references a caller may use (`secrets.onepassword.allow`) and
+whether output is masked. With `allow` unset, an MCP client is warned once and then still
+resolved: any reference the sign-in can read. `secrets.onepassword.requireAllow: true` refuses
+those requests until `allow` is set. See [docs/1password.md](docs/1password.md#security).
 
 `activeCpuShare`, the expected busy share of the vCPUs used to rank providers that bill only
 active CPU (default 0.3). A provider's `pricing` override takes `vcpuSecondUsd`,
@@ -783,8 +791,11 @@ made; the account's admin keys and the dashboard see them all. Its MCP server ad
 which need an admin key: a router key only runs sandboxes. With a 1Password service-account token saved on the
 Provider keys page (or sent per request in an `X-1Password-Token` header, never stored), provider
 keys can be saved as `op://` references and sandboxes' env can hold them: the hosted router keeps
-the token instead of your keys ([docs/1password.md](docs/1password.md#the-hosted-router)). Every
-outgoing connection goes through a guard that refuses private, loopback, link-local and metadata
+the token instead of your keys ([docs/1password.md](docs/1password.md#the-hosted-router)). Set
+`secrets.onepassword.allow` in the account's routing config (for example `["op://Sandbox/*"]`)
+so an agent cannot ask for every reference that token can read.
+
+Every outgoing connection goes through a guard that refuses private, loopback, link-local and metadata
 addresses.
 
 Nothing has to run in the background: whatever changes with time (a sandbox past its deadline,

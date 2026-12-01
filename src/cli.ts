@@ -77,6 +77,7 @@ Spec flags:
   --cpu <n>  --memory <MiB>  --timeout <sec>   --env KEY=VALUE (repeatable)
   --env-from <id>   (repeatable) every variable of a 1Password Environment (--env overrides)
                     A value may be a 1Password reference: --env OPENAI_API_KEY=op://Dev/OpenAI/credential
+                    An agent or MCP client needs secrets.onepassword.allow (docs/1password.md)
   --needs <cap>     ports|pause|customImage|gpu|snapshot|fileList|extendTimeout
   --strategy <name> how to rank providers (see sbr strategies)
   --min-isolation <level>  container|gvisor|microvm|vm; weaker or unknown is skipped

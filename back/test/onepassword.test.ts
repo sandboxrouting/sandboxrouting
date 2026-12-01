@@ -147,7 +147,7 @@ describe("the 1Password connection (back)", () => {
   it("refuses config that says how to reach 1Password; takes allow", async () => {
     const f = await fixture({ secrets: box });
     expect((await f.call("PUT", "/v1/config", { body: { config: { secrets: { onepassword: { cliPath: "/bin/sh" } } }, expectedVersion: 0 } })).status).toBe(400);
-    expect((await f.call("PUT", "/v1/config", { body: { config: { secrets: { onepassword: { allow: ["op://Sandbox/*"] } } }, expectedVersion: 0 } })).status).toBe(200);
+    expect((await f.call("PUT", "/v1/config", { body: { config: { secrets: { onepassword: { allow: ["op://Sandbox/*"], requireAllow: true } } }, expectedVersion: 0 } })).status).toBe(200);
   });
 });
 
@@ -177,6 +177,20 @@ describe("the hosted router with 1Password", () => {
     // One read per reference: the second request reused the account's cache.
     const reads = s.op.calls.filter((c) => c.op === "resolveAll").flatMap((c) => c.refs);
     expect(reads.filter((r) => r === "op://Sandbox/E2B/credential")).toHaveLength(1);
+  });
+
+  it("requireAllow with no allow refuses a caller reference before 1Password is asked", async () => {
+    const s = await setup();
+    await connect(s.f);
+    expect((await s.f.call("PUT", "/v1/credentials/e2b", { body: { values: { E2B_API_KEY: "plain_key_0123456789" }, expectedVersion: 0 } })).status).toBe(200);
+    expect((await s.f.call("PUT", "/v1/config", { body: { config: { secrets: { onepassword: { requireAllow: true } } }, expectedVersion: 0 } })).status).toBe(200);
+    const client = await mcpClient(s, s.routerKey);
+    const r = await client.callTool({ name: "create_sandbox", arguments: { timeoutSec: 600, env: { K: "op://Sandbox/OpenAI/credential" } } });
+    expect(r.isError).toBe(true);
+    expect(toolText(r)).toContain("secrets.onepassword.allow");
+    expect(s.op.calls.filter((c) => c.op === "resolveAll")).toHaveLength(0);
+    expect(s.fake.calls).toHaveLength(0);
+    await client.close();
   });
 
   it("a reference with no 1Password connection says how to add one; the provider is benched, not the request broken", async () => {

@@ -188,6 +188,7 @@ export class SandboxRouter implements RouterApi {
       new Secrets({
         resolver: onePasswordResolver(sc.onepassword, this.env, packageVersion),
         ...(sc.onepassword.allow ? { allow: sc.onepassword.allow } : {}),
+        ...(sc.onepassword.requireAllow ? { requireAllow: true } : {}),
         mask: sc.mask,
         cacheTtlMs: sc.onepassword.cacheTtlSec * 1000,
         now: this.now,

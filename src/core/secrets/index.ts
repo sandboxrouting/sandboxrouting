@@ -3,12 +3,14 @@
 //   - Provider variables (E2B_API_KEY=op://Sandbox/E2B/credential) are resolved when a provider is
 //     about to be called. They come from whoever runs the router, so `allow` doesn't apply.
 //   - A sandbox's or a command's env, and a sandbox's `envFrom`, come from the caller (perhaps an
-//     agent), so they are checked against `allow` first.
+//     agent), so they are checked against `allow` first. With `allow` unset, an MCP call is warned
+//     once and still resolved; `requireAllow` refuses it instead.
 //   - Every value resolved is remembered (in memory only) so it can be masked in command output.
 //
 // Values live in memory only. The ledger, the reporter, job specs and error messages carry the
 // references.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { SandboxRouterError, type ErrorKind } from "../errors.js";
 import type { EnvSource, ExecResult, ProviderAdapter } from "../types.js";
 import { OpCliResolver } from "./onepassword-cli.js";
@@ -21,14 +23,37 @@ export { OpSdkResolver, classifySdkError, loadOnePasswordSdk, onePasswordSdkAvai
 
 export type { EnvSource };
 
+/** Set for the async work of an MCP tool call, so an unset `allow` is warned about or refused. */
+const agentCall = new AsyncLocalStorage<true>();
+
+/** Runs `fn` as an MCP tool call. Secret resolution treats that caller as an agent. */
+export function asAgentCall<T>(fn: () => T): T {
+  return agentCall.run(true, fn);
+}
+
+const inAgentCall = () => agentCall.getStore() === true;
+
+const UNSET_ALLOW_WARNING =
+  'secrets.onepassword.allow is unset, so this agent can ask for any 1Password reference the sign-in can read, and the plaintext is placed in the sandbox environment. Set allow (for example ["op://Sandbox/*"]), or secrets.onepassword.requireAllow: true to refuse these requests. Masking output as *** does not stop the value leaving the box.';
+
+const defaultWarn = (message: string) => console.error(`[sbr] ${message}`);
+
 export interface SecretsOptions {
   /** The resolver, or how to make one the first time a reference shows up. */
   resolver?: SecretResolver | (() => Promise<SecretResolver>);
   /**
    * Patterns a caller's references must match (`*` matches anything, case-insensitive), e.g.
-   * `op://Sandbox/*`. A 1Password Environment is `env:<id>`. Unset: callers may ask for any.
+   * `op://Sandbox/*`. A 1Password Environment is `env:<id>`. Unset: callers may ask for any;
+   * an MCP call is warned once, and `requireAllow` refuses them.
    */
   allow?: string[];
+  /**
+   * Refuse caller-supplied references when `allow` is unset. Default false: they are resolved.
+   * Provider variables from the router's own environment are not affected.
+   */
+  requireAllow?: boolean;
+  /** Where the unset-`allow` warning goes. Default: stderr, prefixed with `[sbr]`. At most once. */
+  warn?: (message: string) => void;
   /** Replace resolved values with *** in command output. Default true. */
   mask?: boolean;
   /** How long a resolved value is kept. Default 10 minutes. */
@@ -72,6 +97,7 @@ export class Secrets {
   private readonly seen = new Set<string>();
   private resolverP?: Promise<SecretResolver>;
   private readonly allow?: RegExp[];
+  private warnedUnsetAllow = false;
   readonly masking: boolean;
   private readonly ttl: number;
   private readonly errorTtl: number;
@@ -110,6 +136,23 @@ export class Secrets {
   /** Whether a caller may ask for this reference (or `env:<id>`). */
   allowed(subject: string): boolean {
     return !this.allow || this.allow.some((re) => re.test(subject));
+  }
+
+  /**
+   * `allow` unset means any reference this sign-in can read. `requireAllow` refuses that for every
+   * caller. An MCP call is warned once, then resolved, so a setup that already omits `allow` keeps working.
+   */
+  private guardUnsetAllow(subject: string): void {
+    if (this.allow) return;
+    if (this.opts.requireAllow) {
+      throw new SandboxRouterError(
+        "invalid",
+        `${subject} isn't allowed until secrets.onepassword.allow is set (for example ["op://Sandbox/*"]). Without that list, a caller can ask for any reference this sign-in can read`,
+      );
+    }
+    if (!inAgentCall() || this.warnedUnsetAllow) return;
+    this.warnedUnsetAllow = true;
+    (this.opts.warn ?? defaultWarn)(UNSET_ALLOW_WARNING);
   }
 
   /** Resolves references through the cache; never throws (each reference has its own outcome). */
@@ -192,6 +235,7 @@ export class Secrets {
     const refs = Object.entries(given).filter(([, v]) => isSecretRef(v));
     for (const [name, ref] of refs) {
       if (!this.allowed(ref)) throw new SandboxRouterError("invalid", `${name}: ${ref} isn't allowed here (secrets.onepassword.allow)`);
+      this.guardUnsetAllow(`${name}: ${ref}`);
     }
     const got = refs.length ? await this.resolve(refs.map(([, ref]) => ref)) : new Map<string, Resolved>();
     for (const [name, value] of Object.entries(given)) {
@@ -210,6 +254,7 @@ export class Secrets {
     const id = src?.onepassword?.environment;
     if (typeof id !== "string" || !id) throw new SandboxRouterError("invalid", "envFrom takes { onepassword: { environment: \"<id>\" } }");
     if (!this.allowed(`env:${id}`)) throw new SandboxRouterError("invalid", `1Password Environment ${id} isn't allowed here (add env:${id} to secrets.onepassword.allow)`);
+    this.guardUnsetAllow(`1Password Environment ${id}`);
     const hit = this.envCache.get(id);
     if (hit && this.now() - hit.at < this.ttl) return hit.vars;
     let vars: Record<string, string>;

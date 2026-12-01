@@ -375,6 +375,10 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 
+// ../src/core/secrets/index.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+var agentCall = new AsyncLocalStorage();
+
 // ../src/core/sandbox.ts
 var shellQuote = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 var WRITE_CHUNK = 48 * 1024;

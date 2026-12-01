@@ -20,7 +20,8 @@ provider adapters in this repository. For example: keys leaking into logs, ledge
 error messages; `sbr serve` answering without its token; a sandbox reached through another
 caller's id; a value resolved from a 1Password reference (`op://…`) reaching the ledger, a
 report, a log or an error message; a caller reading a reference outside
-`secrets.onepassword.allow`.
+`secrets.onepassword.allow` (with `secrets.onepassword.requireAllow`, any caller reference
+while `allow` is unset).
 
 Out of scope: weaknesses of a provider's own sandbox isolation (report them to that
 provider), and setups that expose `sbr serve` without `serverToken` on purpose.

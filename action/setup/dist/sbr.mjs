@@ -4950,10 +4950,16 @@ var init_config = __esm({
           cacheTtlSec: external_exports.number().int().nonnegative().default(600),
           /**
            * References a caller (an agent, a REST client) may put in a sandbox, e.g.
-           * `op://Sandbox/*`; `env:<id>` for a 1Password Environment. Unset: any. Provider
-           * variables from the environment aren't limited by it.
+           * `op://Sandbox/*`; `env:<id>` for a 1Password Environment. Unset: any, and an MCP
+           * client is warned once. Provider variables from the environment aren't limited by it.
            */
-          allow: external_exports.array(external_exports.string().min(1)).max(100).optional()
+          allow: external_exports.array(external_exports.string().min(1)).max(100).optional(),
+          /**
+           * Refuse a caller's references (a sandbox's, command's or job's env, and envFrom) when
+           * `allow` is unset. Default false: they are resolved. Provider variables from the
+           * environment aren't affected.
+           */
+          requireAllow: external_exports.boolean().default(false)
         }).strict().default({}),
         /** Replace resolved values with *** in command output. */
         mask: external_exports.boolean().default(true)
@@ -6056,6 +6062,10 @@ var init_onepassword_sdk = __esm({
 });
 
 // ../src/core/secrets/index.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+function asAgentCall(fn) {
+  return agentCall.run(true, fn);
+}
 function prefixCompatible(pattern, prefix) {
   const literal2 = pattern.split("*")[0].toLowerCase();
   const p = prefix.toLowerCase();
@@ -6075,7 +6085,7 @@ function onePasswordResolver(cfg, env, integrationVersion) {
     return new OpCliResolver({ ...cfg.cliPath ? { path: cfg.cliPath } : {}, ...cfg.account ? { account: cfg.account } : {}, env });
   };
 }
-var MIN_MASK, MAX_CACHE, MAX_SEEN, globRe, providerKind, callerKind, Secrets;
+var agentCall, inAgentCall, UNSET_ALLOW_WARNING, defaultWarn, MIN_MASK, MAX_CACHE, MAX_SEEN, globRe, providerKind, callerKind, Secrets;
 var init_secrets = __esm({
   "../src/core/secrets/index.ts"() {
     "use strict";
@@ -6086,6 +6096,10 @@ var init_secrets = __esm({
     init_types5();
     init_onepassword_cli();
     init_onepassword_sdk();
+    agentCall = new AsyncLocalStorage();
+    inAgentCall = () => agentCall.getStore() === true;
+    UNSET_ALLOW_WARNING = 'secrets.onepassword.allow is unset, so this agent can ask for any 1Password reference the sign-in can read, and the plaintext is placed in the sandbox environment. Set allow (for example ["op://Sandbox/*"]), or secrets.onepassword.requireAllow: true to refuse these requests. Masking output as *** does not stop the value leaving the box.';
+    defaultWarn = (message) => console.error(`[sbr] ${message}`);
     MIN_MASK = 8;
     MAX_CACHE = 1e3;
     MAX_SEEN = 2e3;
@@ -6108,6 +6122,7 @@ var init_secrets = __esm({
       seen = /* @__PURE__ */ new Set();
       resolverP;
       allow;
+      warnedUnsetAllow = false;
       masking;
       ttl;
       errorTtl;
@@ -6134,6 +6149,22 @@ var init_secrets = __esm({
       /** Whether a caller may ask for this reference (or `env:<id>`). */
       allowed(subject) {
         return !this.allow || this.allow.some((re) => re.test(subject));
+      }
+      /**
+       * `allow` unset means any reference this sign-in can read. `requireAllow` refuses that for every
+       * caller. An MCP call is warned once, then resolved, so a setup that already omits `allow` keeps working.
+       */
+      guardUnsetAllow(subject) {
+        if (this.allow) return;
+        if (this.opts.requireAllow) {
+          throw new SandboxRouterError(
+            "invalid",
+            `${subject} isn't allowed until secrets.onepassword.allow is set (for example ["op://Sandbox/*"]). Without that list, a caller can ask for any reference this sign-in can read`
+          );
+        }
+        if (!inAgentCall() || this.warnedUnsetAllow) return;
+        this.warnedUnsetAllow = true;
+        (this.opts.warn ?? defaultWarn)(UNSET_ALLOW_WARNING);
       }
       /** Resolves references through the cache; never throws (each reference has its own outcome). */
       async resolve(refs) {
@@ -6211,6 +6242,7 @@ var init_secrets = __esm({
         const refs = Object.entries(given).filter(([, v]) => isSecretRef(v));
         for (const [name, ref2] of refs) {
           if (!this.allowed(ref2)) throw new SandboxRouterError("invalid", `${name}: ${ref2} isn't allowed here (secrets.onepassword.allow)`);
+          this.guardUnsetAllow(`${name}: ${ref2}`);
         }
         const got = refs.length ? await this.resolve(refs.map(([, ref2]) => ref2)) : /* @__PURE__ */ new Map();
         for (const [name, value] of Object.entries(given)) {
@@ -6228,6 +6260,7 @@ var init_secrets = __esm({
         const id2 = src?.onepassword?.environment;
         if (typeof id2 !== "string" || !id2) throw new SandboxRouterError("invalid", 'envFrom takes { onepassword: { environment: "<id>" } }');
         if (!this.allowed(`env:${id2}`)) throw new SandboxRouterError("invalid", `1Password Environment ${id2} isn't allowed here (add env:${id2} to secrets.onepassword.allow)`);
+        this.guardUnsetAllow(`1Password Environment ${id2}`);
         const hit = this.envCache.get(id2);
         if (hit && this.now() - hit.at < this.ttl) return hit.vars;
         let vars;
@@ -25040,6 +25073,7 @@ var init_router = __esm({
         this.secrets = opts.secrets ?? new Secrets({
           resolver: onePasswordResolver(sc.onepassword, this.env, packageVersion),
           ...sc.onepassword.allow ? { allow: sc.onepassword.allow } : {},
+          ...sc.onepassword.requireAllow ? { requireAllow: true } : {},
           mask: sc.mask,
           cacheTtlMs: sc.onepassword.cacheTtlSec * 1e3,
           now: this.now
@@ -44042,7 +44076,7 @@ __export(server_exports, {
 });
 async function guarded2(fn) {
   try {
-    return text4(await fn());
+    return text4(await asAgentCall(fn));
   } catch (raw) {
     return failure(raw);
   }
@@ -44248,7 +44282,7 @@ function registerJobTools(server2, jobs) {
         waitSec
       }
     },
-    ({ waitSec: wait, ...spec2 }) => follow(jobs, (opts) => jobs.run(spec2, opts), wait ?? DEFAULT_WAIT_SEC)
+    ({ waitSec: wait, ...spec2 }) => asAgentCall(() => follow(jobs, (opts) => jobs.run(spec2, opts), wait ?? DEFAULT_WAIT_SEC))
   );
   server2.registerTool(
     "list_jobs",
@@ -44290,7 +44324,7 @@ function registerJobTools(server2, jobs) {
       description: "Take over a queued or orphaned job (its runner died) and drive it on from where it was recorded. Waits up to waitSec like run_job. A job that already ended is returned as it ended.",
       inputSchema: { id: external_exports.string(), waitSec }
     },
-    ({ id: id2, waitSec: wait }) => follow(jobs, (opts) => jobs.resume(id2, opts), wait ?? DEFAULT_WAIT_SEC, id2)
+    ({ id: id2, waitSec: wait }) => asAgentCall(() => follow(jobs, (opts) => jobs.resume(id2, opts), wait ?? DEFAULT_WAIT_SEC, id2))
   );
   server2.registerTool(
     "cancel_job",
@@ -44313,6 +44347,7 @@ var init_server3 = __esm({
     init_version();
     init_mcp();
     init_zod();
+    init_secrets();
     init_config();
     init_errors2();
     text4 = (value) => ({
@@ -44808,6 +44843,7 @@ Spec flags:
   --cpu <n>  --memory <MiB>  --timeout <sec>   --env KEY=VALUE (repeatable)
   --env-from <id>   (repeatable) every variable of a 1Password Environment (--env overrides)
                     A value may be a 1Password reference: --env OPENAI_API_KEY=op://Dev/OpenAI/credential
+                    An agent or MCP client needs secrets.onepassword.allow (docs/1password.md)
   --needs <cap>     ports|pause|customImage|gpu|snapshot|fileList|extendTimeout
   --strategy <name> how to rank providers (see sbr strategies)
   --min-isolation <level>  container|gvisor|microvm|vm; weaker or unknown is skipped

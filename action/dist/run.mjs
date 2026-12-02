@@ -69,7 +69,7 @@ function classify(err, provider) {
 // ../src/version.ts
 import { readFileSync } from "node:fs";
 function packageVersion() {
-  if (true) return "0.4.0";
+  if (true) return "0.4.1";
   cached ??= JSON.parse(
     readFileSync(new URL("../package.json", import.meta.url), "utf8")
   ).version;

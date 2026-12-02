@@ -18,8 +18,10 @@ export const metadata: Metadata = {
   title: { default: `${SITE_NAME}: one router for every sandbox provider`, template: `%s · ${SITE_NAME}` },
   description,
   applicationName: SITE_NAME,
-  alternates: { canonical: `${SITE_URL}/` },
-  openGraph: { siteName: SITE_NAME, type: "website", locale: "en_US", url: `${SITE_URL}/`, description, images: [ogImageRef("home")] },
+  // No canonical and no og:url here. Both would name the homepage, and the not-found page
+  // inherits this layout: a 404 that says it is the homepage is how Search Console marks the
+  // homepage a soft 404. Every real page sets its own URL in pageMetadata.
+  openGraph: { siteName: SITE_NAME, type: "website", locale: "en_US", description, images: [ogImageRef("home")] },
   twitter: { card: "summary_large_image" },
   icons: { icon: [{ url: "/icon.svg", type: "image/svg+xml" }] },
 };

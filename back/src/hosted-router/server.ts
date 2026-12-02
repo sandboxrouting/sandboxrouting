@@ -10,6 +10,8 @@
 //                                  still be running (deadlines the provider doesn't enforce, boxes
 //                                  the ledger closed but the provider still runs)
 //   GET  /health                   checks the database
+//   GET  /robots.txt               no crawler. This host is an API on the Search Console domain,
+//                                  and a 401 or a 404 there is an indexing error.
 //
 // /mcp and /v1 take an X-1Password-Token header: a service-account token used for that request
 // instead of the account's saved one, and never stored.
@@ -167,11 +169,24 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
   }
 
   return async (req, res) => {
+    // mcp.sandboxrouting.com sits in the domain property. A 401 or a 404 on it is an indexing
+    // error, so every response says noindex, including the ones the MCP transport writes itself.
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
       const path = url.pathname;
       const method = req.method ?? "GET";
 
+      if (path === "/robots.txt" && (method === "GET" || method === "HEAD")) {
+        const body = "User-agent: *\nDisallow: /\n";
+        res.writeHead(200, {
+          "content-type": "text/plain; charset=utf-8",
+          "content-length": Buffer.byteLength(body),
+          "cache-control": "public, max-age=86400",
+        });
+        res.end(method === "GET" ? body : undefined);
+        return;
+      }
       if (path === "/health" && method === "GET") {
         await db.query("SELECT 1");
         return send(res, 200, { ok: true });

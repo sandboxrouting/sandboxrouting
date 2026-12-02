@@ -1,4 +1,14 @@
+import type { Metadata } from "next";
 import Link from "next/link";
+
+// A missing path is not the homepage. The root layout used to put the homepage canonical on
+// this page, and nginx served /404/ and /404.html with status 200, so Google could drop the
+// homepage as a soft 404. nginx now answers 404; this page says so too, and names no other URL.
+export const metadata: Metadata = {
+  title: "Page not found",
+  description: "This address isn't a page on sandboxrouting.",
+  robots: { index: false, follow: false, googleBot: { index: false, follow: false } },
+};
 
 export default function NotFound() {
   return (

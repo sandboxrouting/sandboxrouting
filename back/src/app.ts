@@ -23,6 +23,8 @@
 //   POST /v1/sweep                  sweep token (all accounts) or admin key (its own account)
 //   GET  /v1/operator/stats?days=30 operator token: every account's people, usage and reliability (404 without SBR_OPERATOR_TOKEN)
 //   GET  /health, /healthz          checks the database (Cloud Run's front end swallows paths ending in z, so it gets /health)
+//   GET  /robots.txt                no crawler. This host is an API on the Search Console domain,
+//                                   and a 401 or a 404 there is an indexing error.
 
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -74,6 +76,13 @@ export function createApp(opts: AppOptions): Hono<Env> {
   const log = opts.log ?? ((msg, err) => console.error(msg, err));
   const app = new Hono<Env>();
 
+  // api.sandboxrouting.com sits in the domain property. Nothing on it is a page: robots.txt
+  // refuses the crawl, and every response says noindex for a client that fetches one anyway.
+  app.use("*", async (c, next) => {
+    c.header("X-Robots-Tag", "noindex, nofollow");
+    await next();
+  });
+
   app.onError((err, c) => {
     if (err instanceof IngestError) return fail(c, err.status, err.code, err.message);
     log(`${c.req.method} ${c.req.path} failed`, err);
@@ -87,6 +96,10 @@ export function createApp(opts: AppOptions): Hono<Env> {
   };
   app.get("/health", health);
   app.get("/healthz", health);
+  app.get("/robots.txt", (c) => {
+    c.header("Cache-Control", "public, max-age=86400");
+    return c.text("User-agent: *\nDisallow: /\n");
+  });
 
   const bearer = (c: Context) => {
     const h = c.req.header("authorization") ?? "";

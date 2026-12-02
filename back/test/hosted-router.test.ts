@@ -377,3 +377,23 @@ describe("the sweep", () => {
     expect(fake.alive.size).toBe(0);
   });
 });
+
+describe("crawlers", () => {
+  it("refuses the whole host and marks 401 and 404 responses noindex", async () => {
+    const s = await setup();
+    const robots = await fetch(`${s.url}/robots.txt`);
+    expect(robots.status).toBe(200);
+    expect(robots.headers.get("content-type")).toMatch(/^text\/plain/);
+    expect(robots.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    expect(robots.headers.get("cache-control")).toBe("public, max-age=86400");
+    expect(await robots.text()).toBe("User-agent: *\nDisallow: /\n");
+
+    const missing = await fetch(`${s.url}/`);
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+
+    const denied = await fetch(`${s.url}/v1/me`);
+    expect(denied.status).toBe(401);
+    expect(denied.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+  });
+});

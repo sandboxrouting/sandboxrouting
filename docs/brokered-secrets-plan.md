@@ -255,9 +255,23 @@ A new workspace package `broker/`, run by the hosted router and by anyone who se
   `sbr://<name>`; from the SDK, a literal value. On the hosted router the broker resolves `op://`
   with the account's saved 1Password connection (`back/src/hosted-router/onepassword.ts`) through
   the existing `Secrets` cache, and `sbr://` with the same envelope encryption as saved provider
-  keys. A router on a laptop either resolves locally and sends the value sealed to the broker's key
-  (the value leaves the laptop, to the broker), or uses a broker it runs itself. Config makes the
-  choice explicit.
+  keys.
+- **The broker resolves, not the router.** A grant carries references, never values, wherever the
+  router runs: the hosted router, `sbr serve` on a server, or the SDK on a laptop talking to the
+  hosted broker. The broker resolves each reference with the 1Password connection saved on the
+  account (or `OP_SERVICE_ACCOUNT_TOKEN` on a self-hosted broker), at first use and then from its
+  cache. So the value goes from 1Password to the broker and from the broker to the API, and nowhere
+  else: not to the laptop, not to the router's process, not into the box. It also means a key
+  rotated in 1Password reaches running sandboxes once the cache expires (15 minutes), and a key
+  removed from 1Password stops working there too, with no sandbox recreated.
+  Fallback, for a laptop with no 1Password connection on the hosted account: the router resolves
+  locally and sends the value sealed to the broker's public key (`sealValuesLocally: true`), so the
+  value does leave the laptop, to the broker. A broker the user runs avoids even that.
+- **The one exception is native injection.** A provider's secret store needs the value itself, so
+  for those bindings the value is resolved and copied into the provider's store at create (by the
+  hosted router, or by the local router from its own 1Password sign-in). It still never enters the
+  box. `secrets.broker.nativeStores: false` sends those bindings through our broker instead, so that
+  1Password and the broker remain the only places the value exists.
 - **Substitution**: only on bound hosts; only in the headers the binding names (or where the
   placeholder appears in a header, in placeholder mode); never in the path or the body unless the
   binding opts in. A placeholder sent to any other host goes through unchanged and is logged.
@@ -388,7 +402,7 @@ downgraded until it passes again, with a mark like any other.
         "minProtection": "brokered",                  // "sealed" refuses providers that can't
         "egress": "deny",                              // the broker's own policy for a grant
         "directAllow": ["pypi.org", "files.pythonhosted.org"],
-        "sealValuesLocally": false                     // laptop: resolve here, send sealed
+        "sealValuesLocally": false                     // default: the broker resolves references; true: resolve here, send sealed
       },
       "onepassword": {
         "allow": ["op://Sandbox/*"],

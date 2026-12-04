@@ -85,9 +85,16 @@ export async function ogImage({ title, line, accent = false }: { title: string; 
     try {
       return await draw(title, line, accent, data);
     } catch (err) {
+      // The build only shows "at ignore-listed frames": print where it came from.
+      console.error(`og: drawing "${title}" ${data ? `with Albert Sans (${data.byteLength} bytes)` : "with the built-in font"} failed:`, err instanceof Error ? err.stack : err);
       // A bad download, or a glyph the fetched file can't draw. The built-in font still can.
       if (!data) throw err;
-      return draw(title, line, accent, undefined);
+      try {
+        return await draw(title, line, accent, undefined);
+      } catch (again) {
+        console.error(`og: drawing "${title}" with the built-in font failed too:`, again instanceof Error ? again.stack : again);
+        throw again;
+      }
     }
   });
 }

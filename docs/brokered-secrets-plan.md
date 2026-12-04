@@ -11,6 +11,9 @@ included, can read it and send it anywhere ([1password.md#security](1password.md
 *broker* the secret instead of injecting it. The box gets a placeholder; something outside the box
 swaps in the real value on requests to the hosts the secret is meant for.
 
+Brokering is **opt-in**. We encourage it for sandboxes and make it the easy path, but each user
+decides; injecting secrets as today keeps working.
+
 This plan covers who does the swap (the provider, or a proxy the router runs), how the router makes
 sure the box can't get around it, what each of the 108 providers supports, and the order to build
 it in.
@@ -407,18 +410,22 @@ downgraded until it passes again, with a mark like any other.
       "onepassword": {
         "allow": ["op://Sandbox/*"],
         "requireAllow": true,
-        "brokerOnly": true                             // refuse references injected as plain env
+        "brokerOnly": false,                           // true: refuse references injected as plain env
+        "autoBroker": false                            // true: broker env references that match a preset
       }
     }
   }
   ```
 
-  `brokerOnly` is the switch for agents: with it, no caller reference can land in a box as a
-  plaintext variable.
+  `brokerOnly` and `autoBroker` are for accounts that let agents ask for secrets: with
+  `brokerOnly`, no caller reference can land in a box as a plaintext variable; with `autoBroker`,
+  an `env` reference whose variable matches a preset is brokered instead of injected. Both are off
+  by default (section 7, decision 3).
 
 ### 3.9 What stays the same
 
-- `env` keeps working as today. `secrets` is the new, opt-in field.
+- Brokering is opt-in and each user decides (section 7, decision 3). `env` keeps working as today;
+  `secrets` is the new field, which we recommend for sandboxes.
 - The ledger, reports, job specs and the dashboard carry references, binding hosts and provider
   secret names, never values.
 - Masking stays, as the seatbelt it is.
@@ -463,7 +470,7 @@ Done when wave 1 is confirmed live, or moved down a wave, and the broker hosting
 
 - `SecretBinding`, presets (`src/core/secrets/presets.ts`), `secrets` and `minSecretProtection` on
   `SandboxSpec`, `network` on `SandboxSpec`, `egress` and `broker` on `ProviderInfo`.
-- Config schema (`src/core/config.ts`): `secrets.broker.*`, `secrets.onepassword.brokerOnly`,
+- Config schema (`src/core/config.ts`): `secrets.broker.*`, `secrets.onepassword.brokerOnly` and `autoBroker`,
   `providers.<id>.secretProtection` and `providers.<id>.egress`.
 - The protection filter in `assess()`, and the levels in `sbr route` and `sbr providers --explain`.
 - The provider-secret lifecycle (section 3.3): ledger fields, the sweep and reconciliation.
@@ -575,29 +582,20 @@ Decided (2026-12-04):
      `secrets.broker.nativeStores: false` turns this off for users who would rather the value never
      sit in a provider's store; those bindings then go through our broker instead.
 
-Still open:
-
-3. **What the router does when the only providers left can't confine the key.** When a request
-   has `secrets`, each provider gives some level: `native` and `sealed` keep the key's use inside
-   the box; `brokered` (the 27 case 3 providers, such as Fly or Railway) keeps the value out of the
-   box, but a stolen broker credential can use the key from outside until the box ends. Should a
-   request with `secrets` be allowed to land on a `brokered` provider by default?
-   - **Yes, with a warning** (recommended): every provider stays usable, free tiers keep being
-     used, and `sbr route` and the MCP answer say the box is only `brokered`. Users who need more set
-     `minProtection: "sealed"`.
-   - **No**: require `sealed` by default. Safer, but 27 providers (and some free capacity) drop out
-     for any request with secrets, and some requests that work today would fail.
-4. **Whether agents may still put plaintext secrets into a box.** Today an MCP agent can pass
-   `env: { OPENAI_API_KEY: "op://…" }`; the router resolves it and the real key lands in the box,
-   where the agent can read it. Once brokering exists, `secrets.onepassword.brokerOnly: true` would
-   refuse that and accept references only through `secrets` (placeholder in the box). Should
-   `brokerOnly` be on by default for MCP callers on the hosted router?
-   - **Yes** (recommended for the hosted router): an agent can never pull a real key into a box.
-     It breaks existing MCP setups that pass `op://` in `env`, so it needs an announcement and a
-     transition period in which those calls are brokered automatically where a preset matches
-     (`OPENAI_API_KEY` → `openai`) and refused otherwise.
-   - **No**: keep today's behaviour, and let each account turn it on.
-5. **Build or adopt the MITM proxy** (`superfly/tokenizer` or another), decided in phase 0.
+3. **Brokering is opt-in, and encouraged.** Each user decides whether a sandbox gets its secrets
+   brokered or injected as today; nothing switches on by itself and nothing that works today
+   breaks. We recommend brokering for sandboxes wherever we explain secrets (the docs, the
+   dashboard, the MCP tool descriptions, `sbr route` hints), and make it the easy path, but the
+   router never forces it. Concretely:
+   - `env: { X: "op://…" }` keeps injecting the value, as now. `secrets: { … }` brokers it.
+   - **When only weak providers are left:** a request with `secrets` may land on a `brokered`
+     provider (the 27 case 3 providers), with a warning in `sbr route`, in the MCP answer and on the
+     dashboard. Users who want the key's use confined to the box set `minProtection: "sealed"`.
+   - **Agents and plaintext:** `secrets.onepassword.brokerOnly` (refuse references that would be
+     injected as plain env) and `secrets.onepassword.autoBroker` (broker an `env` reference
+     automatically when its variable matches a preset, such as `OPENAI_API_KEY`) are both off by
+     default, on the local router and on the hosted router. An account turns them on.
+4. **Build or adopt the MITM proxy** (`superfly/tokenizer` or another), decided in phase 0. Still open.
 
 ## 8. Provider waves
 

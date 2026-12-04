@@ -21,7 +21,7 @@ it in.
 - [4. Verifying it: the canary](#4-verifying-it-the-canary)
 - [5. Phases](#5-phases)
 - [6. Cost and operations](#6-cost-and-operations)
-- [7. Decisions to make](#7-decisions-to-make)
+- [7. Decisions](#7-decisions)
 - [8. Provider waves](#8-provider-waves)
 
 ---
@@ -250,9 +250,12 @@ A new workspace package `broker/`, run by the hosted router and by anyone who se
   hold. `setTimeout` extends a grant; `kill` and the sweep revoke it; `move` makes a new one and
   revokes the old one. On the hosted router grants live in the `back` database (new migration
   `0006_broker_grants`); a self-hosted single instance keeps them in memory.
-- **Resolving `op://`**: on the hosted router the broker resolves with the account's saved
-  1Password connection (`back/src/hosted-router/onepassword.ts`) through the existing `Secrets`
-  cache. A router on a laptop either resolves locally and sends the value sealed to the broker's key
+- **Where values come from** (decision 2 in section 7): a 1Password reference, reused on every
+  provider; on the hosted router, also a secret saved in its existing sealed store and referred to as
+  `sbr://<name>`; from the SDK, a literal value. On the hosted router the broker resolves `op://`
+  with the account's saved 1Password connection (`back/src/hosted-router/onepassword.ts`) through
+  the existing `Secrets` cache, and `sbr://` with the same envelope encryption as saved provider
+  keys. A router on a laptop either resolves locally and sends the value sealed to the broker's key
   (the value leaves the laptop, to the broker), or uses a broker it runs itself. Config makes the
   choice explicit.
 - **Substitution**: only on bound hosts; only in the headers the binding names (or where the
@@ -480,8 +483,11 @@ Done when wave 1 passes the canary at `native`, and `router.create({ secrets })`
 - `broker/` package: grants API, gateway listener, presets, audit log, limits, sealed values.
 - Router side: `src/core/secrets/broker-client.ts` (grant on create, extend on `setTimeout`, revoke
   on kill, the sweep and `move`).
-- Hosted deployment: a new Cloud Run service for the gateway, migration `0006_broker_grants`, a
-  dashboard view of grants and audit entries.
+- Hosted deployment (we run it for the public router, decision 1): a new Cloud Run service for the
+  gateway, migration `0006_broker_grants`, a dashboard view of grants and audit entries.
+- Sandbox secrets in the hosted router's existing sealed store: a `sandbox_secrets` table next to
+  `provider_credentials` (same envelope encryption), a page on the dashboard to save them, the
+  `sbr://<name>` reference, and `allow` patterns that cover it (`sbr://*`).
 - Self-host: a container image, and a `--profile broker` in `deploy/docker-compose.yml`.
 - `docker` provider: the router-enforced lock (section 3.6), with the broker as the network's only
   way out. This is the integration test bed for everything after.
@@ -533,20 +539,50 @@ Done when B providers reach `sealed` and non-preset bindings (git, arbitrary hos
 - **Provider secrets.** Native injection puts keys in providers' stores for a sandbox's lifetime.
   The sweep has to be reliable; a leaked `sbr-` secret object is a long-lived copy of a key.
 
-## 7. Decisions to make
+## 7. Decisions
 
-1. **Run a hosted broker, or self-host only at first?** The hosted broker makes the feature work for
-   laptop routers without setup, but means running a TLS-terminating proxy for customers' keys.
-   Native injection (phase 2) needs neither, and covers 52 providers.
-2. **Default protection when `secrets` is used.** Recommendation: `brokered` (works everywhere, the
-   key never enters a box) with a visible warning below `sealed`. Users who need confinement set
-   `minProtection: "sealed"`.
-3. **Default for MCP callers.** Recommendation: once phase 3 ships, `brokerOnly` defaults to true
-   for MCP on the hosted router, so agents can't pull plaintext into a box at all.
-4. **Native secret stores.** Using a provider's own store means the provider keeps a copy of the key
-   for the box's lifetime. Recommendation: allow it by default (the provider already receives the
-   value today) and document it; offer `secrets.broker.nativeStores: false` for users who would
-   rather go through our broker.
+Decided (2026-12-04):
+
+1. **Both: hosted and self-hosted.** We run the broker for the public hosted router
+   (`broker.sandboxrouting.com`), and the same `broker/` package ships as an image anyone can run
+   for their own router. Phase 3 builds both; the hosted one is the default `secrets.broker.url`.
+2. **Where secret values live.** The value has one home, and providers only ever get a temporary
+   copy:
+   - **1Password** is the source to recommend: one reference (`op://Sandbox/OpenAI/credential`) is
+     reused on every provider, and the router resolves it per sandbox.
+   - **Our own store**, only where one already exists: the hosted router already seals provider keys
+     (`provider_credentials`) and 1Password connections (`secret_sources`) with envelope encryption.
+     Sandbox secrets can be saved there the same way (a new `sbr://` reference scheme resolved by
+     the hosted router). The local router gets no store of its own; it uses 1Password or the
+     caller's literal value.
+   - **A provider's own store** is a delivery option, not a home. For the 26 native providers that
+     need a secret object, the router copies the value from 1Password (or our store) into it at
+     create, under a per-sandbox name, and deletes it when the sandbox ends (section 3.3).
+     `secrets.broker.nativeStores: false` turns this off for users who would rather the value never
+     sit in a provider's store; those bindings then go through our broker instead.
+
+Still open:
+
+3. **What the router does when the only providers left can't confine the key.** When a request
+   has `secrets`, each provider gives some level: `native` and `sealed` keep the key's use inside
+   the box; `brokered` (the 27 case 3 providers, such as Fly or Railway) keeps the value out of the
+   box, but a stolen broker credential can use the key from outside until the box ends. Should a
+   request with `secrets` be allowed to land on a `brokered` provider by default?
+   - **Yes, with a warning** (recommended): every provider stays usable, free tiers keep being
+     used, and `sbr route` and the MCP answer say the box is only `brokered`. Users who need more set
+     `minProtection: "sealed"`.
+   - **No**: require `sealed` by default. Safer, but 27 providers (and some free capacity) drop out
+     for any request with secrets, and some requests that work today would fail.
+4. **Whether agents may still put plaintext secrets into a box.** Today an MCP agent can pass
+   `env: { OPENAI_API_KEY: "op://…" }`; the router resolves it and the real key lands in the box,
+   where the agent can read it. Once brokering exists, `secrets.onepassword.brokerOnly: true` would
+   refuse that and accept references only through `secrets` (placeholder in the box). Should
+   `brokerOnly` be on by default for MCP callers on the hosted router?
+   - **Yes** (recommended for the hosted router): an agent can never pull a real key into a box.
+     It breaks existing MCP setups that pass `op://` in `env`, so it needs an announcement and a
+     transition period in which those calls are brokered automatically where a preset matches
+     (`OPENAI_API_KEY` → `openai`) and refused otherwise.
+   - **No**: keep today's behaviour, and let each account turn it on.
 5. **Build or adopt the MITM proxy** (`superfly/tokenizer` or another), decided in phase 0.
 
 ## 8. Provider waves

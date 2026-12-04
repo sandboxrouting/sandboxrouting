@@ -389,6 +389,29 @@ downgraded until it passes again, with a mark like any other.
   sbx.secretProtection; // what the box actually got, per binding
   ```
 
+  **Per key, not per sandbox.** One sandbox can mix brokered and injected keys: each key goes in
+  `secrets` (brokered) or in `env` (injected, as today), and the user picks for each one.
+
+  ```ts
+  await router.create({
+    secrets: { OPENAI_API_KEY: { ref: "op://Sandbox/OpenAI/credential", preset: "openai" } }, // brokered
+    env: {
+      HF_TOKEN: "op://Sandbox/HuggingFace/read-token",  // injected: the box can read it
+      MODE: "test",                                      // plain config
+    },
+  });
+  ```
+
+  How the two interact:
+  - `minSecretProtection` and the routing filter look only at the keys in `secrets`. Keys in `env`
+    never narrow the provider list.
+  - A key in `env` can't be named again in `secrets` (and the reverse); the router refuses the
+    request rather than guess.
+  - If a brokered key asks for `sealed`, the box's egress is locked to the broker. Hosts the
+    injected keys need must then be reachable through the broker (`directAllow` or the grant's
+    egress policy), or the box can't use them. `sbr route` says so before anything is created.
+  - The same mix works for a command's `env` and a job's `env` and `secrets`.
+
 - **CLI**: `sbr create --secret OPENAI_API_KEY=op://Sandbox/OpenAI/credential:openai`,
   `--secret GH_TOKEN=op://Sandbox/GitHub/token@api.github.com,github.com`, `--min-protection sealed`.
   `sbr providers --explain` shows each provider's level and why.
@@ -587,7 +610,8 @@ Decided (2026-12-04):
    breaks. We recommend brokering for sandboxes wherever we explain secrets (the docs, the
    dashboard, the MCP tool descriptions, `sbr route` hints), and make it the easy path, but the
    router never forces it. Concretely:
-   - `env: { X: "op://…" }` keeps injecting the value, as now. `secrets: { … }` brokers it.
+   - `env: { X: "op://…" }` keeps injecting the value, as now. `secrets: { … }` brokers it. The
+     choice is per key, so one sandbox can have some keys brokered and others injected (section 3.8).
    - **When only weak providers are left:** a request with `secrets` may land on a `brokered`
      provider (the 27 case 3 providers), with a warning in `sbr route`, in the MCP answer and on the
      dashboard. Users who want the key's use confined to the box set `minProtection: "sealed"`.

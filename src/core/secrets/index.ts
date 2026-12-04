@@ -250,6 +250,20 @@ export class Secrets {
     return out;
   }
 
+  /**
+   * Checks that a caller may use a reference (allow list, `requireAllow`) without reading it: for
+   * brokered secrets the broker may be the one that resolves.
+   */
+  checkRef(name: string, ref: string): void {
+    if (!this.allowed(ref)) throw new SandboxRouterError("invalid", `${name}: ${ref} isn't allowed here (secrets.onepassword.allow)`);
+    this.guardUnsetAllow(`${name}: ${ref}`);
+  }
+
+  /** Adds values the router learned another way (a brokered `value`), so output masks them too. */
+  learn(value: string): void {
+    this.remember(value);
+  }
+
   private async environment(src: EnvSource): Promise<Record<string, string>> {
     const id = src?.onepassword?.environment;
     if (typeof id !== "string" || !id) throw new SandboxRouterError("invalid", "envFrom takes { onepassword: { environment: \"<id>\" } }");

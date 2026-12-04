@@ -2,7 +2,7 @@
 // by. A provider that fails a filter is skipped with the reason `sbr route` shows; one that
 // passes becomes a Candidate, built here and nowhere else. Pure: the ledger snapshot in.
 
-import { ISOLATION_STRENGTH, type ProviderAdapter, type ProviderContext, type ProviderInfo } from "../types.js";
+import { ISOLATION_STRENGTH, SECRET_PROTECTION_STRENGTH, type ProviderAdapter, type ProviderContext, type ProviderInfo } from "../types.js";
 import type { ProviderConfig } from "../config.js";
 import { isLive, type SandboxRecord } from "../state.js";
 import {
@@ -23,6 +23,7 @@ import {
 } from "../metering.js";
 import { availability, quotaProbeInFlight, quotaState } from "../marks.js";
 import { providerHealth } from "../health.js";
+import { planSecrets } from "../secrets/bindings.js";
 import type { Billing, Candidate, PolicyInput, Skip } from "./types.js";
 
 const HOUR = 3_600_000;
@@ -138,6 +139,16 @@ function assess(input: PolicyInput, adapter: ProviderAdapter, budget: Budget | u
     }
     if (ISOLATION_STRENGTH[isolation] < ISOLATION_STRENGTH[spec.minIsolation]) {
       return { reason: `isolation ${isolation} is weaker than ${spec.minIsolation}` };
+    }
+  }
+  if (spec.secretBindings?.length) {
+    const caps = input.secretCaps ?? { broker: false, nativeAllowed: true };
+    const min = spec.minSecretProtection ?? config.secrets.broker.minProtection;
+    const seal = SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed;
+    const sp = planSecrets(adapter, spec.secretBindings, { ...caps, seal, ...(cfg?.secretProtection ? { override: cfg.secretProtection } : {}) });
+    if ("reason" in sp) return { reason: sp.reason };
+    if (SECRET_PROTECTION_STRENGTH[sp.level] < SECRET_PROTECTION_STRENGTH[min]) {
+      return { reason: `secret protection ${sp.level} is weaker than ${min}${sp.level === "brokered" ? " (it can't lock egress to the broker)" : ""}` };
     }
   }
   const avail = availability(data, id, now);

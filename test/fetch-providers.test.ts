@@ -82,6 +82,28 @@ describe("e2b over HTTP", () => {
     expect(api.bodies.find((b) => b.route === "GET /files")!.query.get("username")).toBeNull();
   });
 
+  it("injects brokered secrets with egress rules; the box gets the placeholder", async () => {
+    const api = await e2bMock({ key: "e2b_k" });
+    const { router } = routerFor(e2bProvider, envFor(api.url));
+    const sbx = await router.create({ secrets: { OPENAI_API_KEY: { value: "sk-real-0123456789", preset: "openai" }, HF_TOKEN: { value: "hf-real-0123456789", preset: "huggingface" } } });
+    const create = api.bodies.find((b) => b.route === "POST /v2/sandboxes")!.body as { envVars: Record<string, string>; network: unknown; metadata: Record<string, string> };
+    expect(create.envVars["OPENAI_API_KEY"]).toMatch(/^sbr_ph_/);
+    expect(create.envVars["HF_TOKEN"]).toMatch(/^sbr_ph_/);
+    expect(create.envVars["OPENAI_BASE_URL"]).toBeUndefined();
+    expect(create.network).toEqual({
+      allowOut: ["api.openai.com", "huggingface.co"],
+      rules: {
+        "api.openai.com": [{ transform: { headers: { Authorization: "Bearer sk-real-0123456789" } } }],
+        "huggingface.co": [{ transform: { headers: { Authorization: "Bearer hf-real-0123456789" } } }],
+      },
+    });
+    expect(create.metadata).toMatchObject({ "sandboxrouting.secretProtection": "native", "sandboxrouting.secrets": "OPENAI_API_KEY,HF_TOKEN" });
+    expect(JSON.stringify(create.metadata)).not.toContain("real");
+    await sbx.kill();
+    // Its clones speak the same API but don't say they inject: routing never sends them secrets.
+    for (const clone of builtinProviders().filter((p) => ["novita", "tencent", "volcengine"].includes(p.info.id))) expect(clone.info.secretInjection).toBeUndefined();
+  });
+
   it("sends the command through bash -l with its cwd and env, and streams output", async () => {
     const api = await e2bMock({ key: "e2b_k" });
     const ctx: ProviderContext = { env: envFor(api.url), options: {} };
@@ -400,6 +422,17 @@ describe("vercel over HTTP", () => {
     const write = api.bodies.find((b) => b.route === "POST /v2/sandboxes/sessions/ses_1/fs/write")!;
     expect(write.headers).toMatchObject({ "content-type": "application/gzip", "x-cwd": "/" });
     expect(api.boxes.size).toBe(0);
+  });
+
+  it("injects brokered secrets through its network policy", async () => {
+    const api = await vercelMock();
+    const ctx: ProviderContext = { env: envFor(api.url), options: {} };
+    const secret = { name: "ANTHROPIC_API_KEY", value: "sk-ant-real-0123", hosts: ["api.anthropic.com"], header: "x-api-key", headerValue: "sk-ant-real-0123", placeholder: "sbr_ph_aaaaaaaaaaaa" };
+    await vercelProvider.create({ ...spec, image: "node:22", env: { ANTHROPIC_API_KEY: "sbr_ph_aaaaaaaaaaaa" }, nativeSecrets: [secret] }, ctx);
+    expect(api.bodies.find((b) => b.route === "POST /v3/sandboxes")!.body).toMatchObject({
+      env: { ANTHROPIC_API_KEY: "sbr_ph_aaaaaaaaaaaa" },
+      networkPolicy: { allow: { "api.anthropic.com": [{ transform: [{ headers: { "x-api-key": "sk-ant-real-0123" } }] }], "*": [] } },
+    });
   });
 
   it("creates from an image at /v3 and finds the ids in an OIDC token", async () => {

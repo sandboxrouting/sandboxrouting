@@ -56,6 +56,60 @@ async function must(args: string[], opts: RunOpts = {}) {
 }
 
 const LABEL = "sandboxrouting=1";
+const NET_LABEL = "sandboxrouting.net";
+/** Default relay image: socat on Alpine. `options.relayImage` picks another with sh, timeout and socat. */
+const RELAY_IMAGE = "alpine/socat:latest";
+
+interface Sealed {
+  network: string;
+  /** Broker origin as the router knows it, and as the box reaches it through the relay. */
+  from: string;
+  to: string;
+}
+
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+/**
+ * Sealed egress for brokered secrets: the box joins its own `--internal` network (no route out),
+ * where the only other member is a relay that forwards one port to the broker. The network has
+ * no address on the host, so the box can't reach this machine's services either. A broker on
+ * this machine is reached through the default bridge, so it must listen there (0.0.0.0 or the
+ * docker0 address), not on 127.0.0.1 alone.
+ */
+async function seal(id: string, origin: string, timeoutSec: number, relayImage: string): Promise<Sealed> {
+  const u = new URL(origin);
+  const port = u.port || (u.protocol === "https:" ? "443" : "80");
+  const local = LOOPBACK.has(u.hostname);
+  const alias = local ? "sbr-broker" : u.hostname;
+  const target = local ? "host.docker.internal" : u.hostname;
+  const name = id.replace(/[^A-Za-z0-9_.-]/g, "-");
+  const network = `sbr-net-${name}`;
+  // Networks left by boxes that ended on their own (--rm at the deadline): drop the unused ones.
+  await docker(["network", "prune", "-f", "--filter", `label=${NET_LABEL}=1`]);
+  // No address on the host either, so the box can't reach services listening on this machine.
+  await must(["network", "create", "--internal", "-o", "com.docker.network.bridge.inhibit_ipv4=true", "--label", `${NET_LABEL}=1`, network]);
+  try {
+    // On the default bridge to reach the broker, then on the box's network under the broker's name.
+    // It stops itself a minute after the box's deadline.
+    await must([
+      "run", "-d", "--rm", "--name", relayName(network), "--label", `${NET_LABEL}.relay=1`,
+      "--add-host", "host.docker.internal:host-gateway", "--entrypoint", "sh", relayImage,
+      "-c", `exec timeout ${Math.ceil(timeoutSec) + 60} socat TCP-LISTEN:${port},fork,reuseaddr TCP:${target}:${port}`,
+    ], { timeoutMs: 5 * 60_000 });
+    await must(["network", "connect", "--alias", alias, network, relayName(network)]);
+  } catch (err) {
+    await unseal(network);
+    throw err;
+  }
+  return { network, from: u.origin, to: local ? `${u.protocol}//${alias}:${port}` : u.origin };
+}
+
+const relayName = (network: string) => network.replace(/^sbr-net-/, "sbr-relay-");
+
+async function unseal(network: string): Promise<void> {
+  await docker(["rm", "-f", relayName(network)]);
+  await docker(["network", "rm", network]);
+}
 
 export const dockerProvider = defineProvider({
   info: {
@@ -69,6 +123,8 @@ export const dockerProvider = defineProvider({
     freeTier: { tier: { kind: "unlimited" }, notes: "Runs on this machine; costs nothing but your CPU." },
     pricing: { vcpuSecondUsd: 0, gibSecondUsd: 0, defaultCpu: 1, defaultMemoryMiB: 1024 },
     surfaces: { cli: "docker", rest: "Docker Engine API (unix socket)" },
+    // Brokered secrets: an internal network whose only way out is a relay to the broker.
+    egressLock: true,
   },
 
   isConfigured(ctx) {
@@ -79,13 +135,26 @@ export const dockerProvider = defineProvider({
     const image = spec.nativeTemplate ?? spec.image ?? String(ctx.options["image"] ?? "python:3.12-slim");
     const args = ["run", "-d", "--rm", "--init", "--label", LABEL, "--label", `sandboxrouting.id=${spec.metadata["sandboxrouting.id"]}`];
     args.push("--cpus", String(spec.cpu), "--memory", `${spec.memoryMiB}m`);
+    let env = spec.env;
+    let sealed: Sealed | undefined;
+    if (spec.egressAllow?.length) {
+      sealed = await seal(String(spec.metadata["sandboxrouting.id"]), spec.egressAllow[0]!, spec.timeoutSec, String(ctx.options["relayImage"] ?? RELAY_IMAGE));
+      args.push("--network", sealed.network, "--label", `${NET_LABEL}=${sealed.network}`, "--cap-drop", "NET_RAW", "--cap-drop", "NET_ADMIN", "--security-opt", "no-new-privileges");
+      env = Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.startsWith(sealed!.from) ? sealed!.to + v.slice(sealed!.from.length) : v]));
+    }
     if (ctx.options["runtime"]) args.push("--runtime", String(ctx.options["runtime"]));
     if (spec.needs?.includes("ports") || ctx.options["publishAll"]) args.push("-P");
     for (const p of (ctx.options["ports"] as number[] | undefined) ?? []) args.push("-p", `127.0.0.1::${p}`);
-    for (const [k, v] of Object.entries(spec.env)) args.push("-e", `${k}=${v}`);
+    for (const [k, v] of Object.entries(env)) args.push("-e", `${k}=${v}`);
     // The container stops itself at the deadline, like a cloud sandbox would.
     args.push(image, "sh", "-c", `sleep ${spec.timeoutSec}`);
-    const r = await must(args, { timeoutMs: 10 * 60_000 });
+    let r: Awaited<ReturnType<typeof must>>;
+    try {
+      r = await must(args, { timeoutMs: 10 * 60_000 });
+    } catch (err) {
+      if (sealed) await unseal(sealed.network);
+      throw err;
+    }
     return { providerSandboxId: r.stdout.trim().slice(0, 12), cpu: spec.cpu, memoryMiB: spec.memoryMiB };
   },
 
@@ -132,7 +201,12 @@ export const dockerProvider = defineProvider({
   },
 
   async kill(id) {
-    await must(["rm", "-f", id]);
+    const net = (await docker(["inspect", "-f", `{{index .Config.Labels "${NET_LABEL}"}}`, id])).stdout.trim();
+    try {
+      await must(["rm", "-f", id]);
+    } finally {
+      if (net && net !== "<no value>") await unseal(net);
+    }
   },
 
   async listAlive() {

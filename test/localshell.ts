@@ -10,7 +10,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { defineProvider, type Capability, type ExecResult, type FreeTier, type ProviderAdapter } from "../src/index.js";
+import { defineProvider, type Capability, type ExecResult, type FreeTier, type ProviderAdapter, type ResolvedSpec } from "../src/index.js";
 
 export interface LocalShellOpts {
   id: string;
@@ -29,9 +29,15 @@ export interface LocalShellOpts {
    * of running the command, or undefined to run the command normally.
    */
   execHook?: (sandboxId: string, command: string, n: number) => Error | ExecResult | undefined;
+  /** Give commands the env the sandbox was created with, like a real box (default false). */
+  createEnv?: boolean;
+  /** Extra info fields (secretInjection, egressLock…). */
+  info?: Partial<ProviderAdapter["info"]>;
 }
 
 export interface LocalShell extends ProviderAdapter {
+  /** Sandbox id → the spec its create got. */
+  specs: Map<string, ResolvedSpec>;
   /** Sandbox id → its directory (HOME). */
   dirs: Map<string, string>;
   created: string[];
@@ -70,6 +76,7 @@ function sh(command: string, opts: { cwd: string; env: Record<string, string>; t
 
 export function localShellProvider(o: LocalShellOpts): LocalShell {
   const dirs = new Map<string, string>();
+  const specs = new Map<string, ResolvedSpec>();
   const created: string[] = [];
   const killed: string[] = [];
   const lost = new Set<string>();
@@ -97,13 +104,15 @@ export function localShellProvider(o: LocalShellOpts): LocalShell {
       isolation: "container" as const,
       freeTier: { tier: o.tier ?? { kind: "monthly-credit", usd: 30 }, concurrency: o.concurrency, maxLifetimeSec: o.maxLifetimeSec },
       pricing: { vcpuSecondUsd: o.rate ?? 0.00001, gibSecondUsd: 0, defaultCpu: 1, defaultMemoryMiB: 1024 },
+      ...o.info,
     },
-    async create() {
+    async create(spec) {
       const err = errors.shift();
       if (err) throw err;
       const id = `${o.id}-${++n}`;
       const dir = await mkdtemp(join(tmpdir(), `sbr-local-${o.id}-`));
       dirs.set(id, dir);
+      specs.set(id, spec);
       created.push(id);
       return { providerSandboxId: id };
     },
@@ -115,7 +124,7 @@ export function localShellProvider(o: LocalShellOpts): LocalShell {
       if (hooked) return hooked;
       return sh(command, {
         cwd: opts.cwd ? resolvePath(id, opts.cwd) : home,
-        env: { HOME: home, ...(opts.env ?? {}) },
+        env: { ...(o.createEnv ? specs.get(id)!.env : {}), HOME: home, ...(opts.env ?? {}) },
         timeoutSec: opts.timeoutSec,
         onStdout: opts.onStdout,
         onStderr: opts.onStderr,
@@ -155,6 +164,7 @@ export function localShellProvider(o: LocalShellOpts): LocalShell {
 
   const shell = Object.assign(adapter, {
     dirs,
+    specs,
     created,
     killed,
     execCount: 0,

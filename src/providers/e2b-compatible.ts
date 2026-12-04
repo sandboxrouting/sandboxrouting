@@ -14,7 +14,7 @@
 
 import { connectStream, connectUnary } from "./connect-rpc.js";
 import { defineProvider, http, HttpError, httpJson } from "./util.js";
-import type { ProviderAdapter, ProviderContext, ProviderInfo } from "../core/types.js";
+import type { NativeSecret, ProviderAdapter, ProviderContext, ProviderInfo } from "../core/types.js";
 
 /** What it takes to reach a service: a key, plus its domain or API URL. */
 export interface E2bConnection {
@@ -96,6 +96,19 @@ interface ListDirResponse {
   entries?: { name: string; path: string; type?: string; size?: string | number; isSymlink?: boolean }[];
 }
 
+/**
+ * Brokered secrets as E2B egress rules: a header transform per bound host (HTTPS only, matched by
+ * host). Rules don't open egress by themselves, so the hosts go in `allowOut` too; with no
+ * `denyOut`, everything else stays reachable as before.
+ */
+export function e2bSecretNetwork(secrets: NativeSecret[]): { allowOut: string[]; rules: Record<string, { transform: { headers: Record<string, string> } }[]> } {
+  const byHost = new Map<string, Record<string, string>>();
+  for (const s of secrets) for (const h of s.hosts) byHost.set(h, { ...byHost.get(h), [s.header]: s.headerValue });
+  const rules: Record<string, { transform: { headers: Record<string, string> } }[]> = {};
+  for (const [h, headers] of byHost) rules[h] = [{ transform: { headers } }];
+  return { allowOut: [...byHost.keys()], rules };
+}
+
 export function e2bCompatible(o: E2bCompatibleOptions): ProviderAdapter {
   const id = o.info.id;
   const cache = new Map<string, Handle>();
@@ -156,6 +169,8 @@ export function e2bCompatible(o: E2bCompatibleOptions): ProviderAdapter {
           metadata: spec.metadata,
           envVars: spec.env,
           timeout: Math.ceil(spec.timeoutSec),
+          // Only E2B itself says it injects (info.secretInjection); its clones never get these.
+          ...(o.info.secretInjection && spec.nativeSecrets?.length ? { network: e2bSecretNetwork(spec.nativeSecrets) } : {}),
         },
       });
       if (compareVersions(r.envdVersion, "0.1.0") < 0) {

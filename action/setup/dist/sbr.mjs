@@ -59,10 +59,11 @@ var init_version = __esm({
 });
 
 // ../src/core/types.ts
-var SANDBOX_OS, ISOLATION_STRENGTH;
+var SECRET_PROTECTION_STRENGTH, SANDBOX_OS, ISOLATION_STRENGTH;
 var init_types = __esm({
   "../src/core/types.ts"() {
     "use strict";
+    SECRET_PROTECTION_STRENGTH = { injected: 0, brokered: 1, sealed: 2, native: 3 };
     SANDBOX_OS = ["linux", "macos"];
     ISOLATION_STRENGTH = { container: 0, gvisor: 1, microvm: 2, vm: 2 };
   }
@@ -4426,24 +4427,24 @@ function authorize(rec, ev, now, actor) {
   }
 }
 function move(rec, ev, now) {
-  const invalid = (why) => new InvalidJobTransitionError(rec.state, ev.type, why);
+  const invalid2 = (why) => new InvalidJobTransitionError(rec.state, ev.type, why);
   const steps = rec.spec.steps.length;
   switch (ev.type) {
     case "claim": {
-      if (ms2(ev.lease.until) <= now) throw invalid("the new lease is already over");
+      if (ms2(ev.lease.until) <= now) throw invalid2("the new lease is already over");
       if (rec.state === "queued") return { ...rec, state: "placing", lease: ev.lease };
       if (isActive(rec)) {
         if (!lapsed(rec, now)) throw new ConflictError(`job ${rec.id} is owned by ${rec.lease.owner} until ${rec.lease.until}`);
         return { ...rec, lease: ev.lease };
       }
-      throw invalid();
+      throw invalid2();
     }
     case "renew":
-      if (!isActive(rec)) throw invalid();
-      if (ms2(ev.until) <= now) throw invalid("a lease can only be renewed into the future");
+      if (!isActive(rec)) throw invalid2();
+      if (ms2(ev.until) <= now) throw invalid2("a lease can only be renewed into the future");
       return { ...rec, lease: { ...rec.lease, until: ev.until } };
     case "placed":
-      if (rec.state !== "placing") throw invalid();
+      if (rec.state !== "placing") throw invalid2();
       return {
         ...rec,
         state: "preparing",
@@ -4451,18 +4452,18 @@ function move(rec, ev, now) {
         placements: [...rec.placements, { ...ev.box }]
       };
     case "prepared": {
-      if (rec.state !== "preparing") throw invalid();
+      if (rec.state !== "preparing") throw invalid2();
       const from = (rec.checkpoint?.step ?? -1) + 1;
-      if (ev.cursor !== from) throw invalid(`steps continue after the checkpoint, at ${from}, not ${ev.cursor}`);
-      if (ev.cursor > rec.cursor) throw invalid(`cannot skip ahead from step ${rec.cursor} to ${ev.cursor}`);
+      if (ev.cursor !== from) throw invalid2(`steps continue after the checkpoint, at ${from}, not ${ev.cursor}`);
+      if (ev.cursor > rec.cursor) throw invalid2(`cannot skip ahead from step ${rec.cursor} to ${ev.cursor}`);
       const attempts = { ...rec.attempts };
       for (let i = ev.cursor; i < rec.cursor; i++) delete attempts[String(i)];
       return { ...rec, state: "running", cursor: ev.cursor, results: rec.results.slice(0, ev.cursor), attempts, inFlight: void 0 };
     }
     case "stepStarted": {
-      if (rec.state !== "running" || rec.inFlight) throw invalid(rec.state === "running" ? `step ${rec.inFlight.step} is in flight` : void 0);
-      if (ev.step !== rec.cursor) throw invalid(`the next step is ${rec.cursor}, not ${ev.step}`);
-      if (ev.step >= steps) throw invalid("every step already ran");
+      if (rec.state !== "running" || rec.inFlight) throw invalid2(rec.state === "running" ? `step ${rec.inFlight.step} is in flight` : void 0);
+      if (ev.step !== rec.cursor) throw invalid2(`the next step is ${rec.cursor}, not ${ev.step}`);
+      if (ev.step >= steps) throw invalid2("every step already ran");
       const key4 = String(ev.step);
       const prior = rec.attempts[key4] ?? { total: 0, exitFailures: 0 };
       const attempt = prior.total + 1;
@@ -4473,9 +4474,9 @@ function move(rec, ev, now) {
       };
     }
     case "stepSucceeded": {
-      if (rec.state !== "running" || !rec.inFlight) throw invalid("no step is in flight");
-      if (ev.result.step !== rec.inFlight.step) throw invalid(`step ${rec.inFlight.step} is in flight, not ${ev.result.step}`);
-      if (ev.checkpoint && ev.checkpoint.step !== ev.result.step) throw invalid("the checkpoint must be of the step that succeeded");
+      if (rec.state !== "running" || !rec.inFlight) throw invalid2("no step is in flight");
+      if (ev.result.step !== rec.inFlight.step) throw invalid2(`step ${rec.inFlight.step} is in flight, not ${ev.result.step}`);
+      if (ev.checkpoint && ev.checkpoint.step !== ev.result.step) throw invalid2("the checkpoint must be of the step that succeeded");
       return {
         ...rec,
         cursor: rec.cursor + 1,
@@ -4485,7 +4486,7 @@ function move(rec, ev, now) {
       };
     }
     case "stepRetry": {
-      if (rec.state !== "running" || !rec.inFlight) throw invalid("no step is in flight");
+      if (rec.state !== "running" || !rec.inFlight) throw invalid2("no step is in flight");
       const key4 = String(rec.inFlight.step);
       const prior = rec.attempts[key4] ?? { total: 1, exitFailures: 0 };
       return {
@@ -4495,12 +4496,12 @@ function move(rec, ev, now) {
       };
     }
     case "checkpointed":
-      if (rec.state !== "running" || rec.inFlight) throw invalid(rec.state === "running" ? "a step is in flight" : void 0);
-      if (rec.cursor === 0) throw invalid("no step has run yet, so there is nothing to checkpoint");
-      if (ev.checkpoint.step !== rec.cursor - 1) throw invalid(`a checkpoint now holds step ${rec.cursor - 1}, not ${ev.checkpoint.step}`);
+      if (rec.state !== "running" || rec.inFlight) throw invalid2(rec.state === "running" ? "a step is in flight" : void 0);
+      if (rec.cursor === 0) throw invalid2("no step has run yet, so there is nothing to checkpoint");
+      if (ev.checkpoint.step !== rec.cursor - 1) throw invalid2(`a checkpoint now holds step ${rec.cursor - 1}, not ${ev.checkpoint.step}`);
       return { ...rec, checkpoint: ev.checkpoint };
     case "migrate":
-      if (rec.state !== "preparing" && rec.state !== "running") throw invalid();
+      if (rec.state !== "preparing" && rec.state !== "running") throw invalid2();
       return {
         ...base(rec),
         state: "migrating",
@@ -4511,7 +4512,7 @@ function move(rec, ev, now) {
         memoryMiB: ev.memoryMiB ?? rec.memoryMiB
       };
     case "left":
-      if (rec.state !== "migrating") throw invalid();
+      if (rec.state !== "migrating") throw invalid2();
       return {
         ...base(rec),
         state: "placing",
@@ -4520,11 +4521,11 @@ function move(rec, ev, now) {
         migrations: rec.migrations + 1
       };
     case "succeed":
-      if (rec.state !== "running" || rec.inFlight) throw invalid(rec.state === "running" ? "a step is in flight" : void 0);
-      if (rec.cursor !== steps) throw invalid(`${steps - rec.cursor} step(s) left`);
+      if (rec.state !== "running" || rec.inFlight) throw invalid2(rec.state === "running" ? "a step is in flight" : void 0);
+      if (rec.cursor !== steps) throw invalid2(`${steps - rec.cursor} step(s) left`);
       return { ...base(rec), state: "succeeded", endedAt: iso2(now), placements: close(rec.placements, rec.box.sandboxId, "finished", now) };
     case "fail": {
-      if (isTerminal(rec)) throw invalid();
+      if (isTerminal(rec)) throw invalid2();
       const box47 = currentBox(rec);
       return {
         ...base(rec),
@@ -4536,7 +4537,7 @@ function move(rec, ev, now) {
       };
     }
     case "cancel": {
-      if (isTerminal(rec)) throw invalid();
+      if (isTerminal(rec)) throw invalid2();
       const box47 = currentBox(rec);
       return {
         ...base(rec),
@@ -4829,7 +4830,7 @@ async function loadConfig(env = process.env, cwd = process.cwd()) {
   }
   return config2;
 }
-var freeTierSchema, providerConfigSchema, routingSchema, jobPolicySchema, configSchema, DEFAULT_STRATEGY;
+var freeTierSchema, providerConfigSchema, secretPresetSchema, brokerSchema, routingSchema, jobPolicySchema, configSchema, DEFAULT_STRATEGY;
 var init_config = __esm({
   "../src/core/config.ts"() {
     "use strict";
@@ -4866,8 +4867,41 @@ var init_config = __esm({
       /** Adapter-specific options (e.g. openci `url`, Fly `app`). */
       options: external_exports.record(external_exports.unknown()).optional(),
       /** Isolation override, e.g. `gvisor` for Docker with `runtime: "runsc"`, or your openci workers'. */
-      isolation: external_exports.enum(["container", "gvisor", "microvm", "vm"]).optional()
+      isolation: external_exports.enum(["container", "gvisor", "microvm", "vm"]).optional(),
+      /**
+       * Brokered-secret protection override, e.g. `sealed` for a provider whose egress you locked
+       * to the broker yourself (a VPC rule, a Kubernetes NetworkPolicy). See docs/brokered-secrets.md.
+       */
+      secretProtection: external_exports.enum(["injected", "brokered", "sealed", "native"]).optional()
     }).strict();
+    secretPresetSchema = external_exports.object({
+      hosts: external_exports.array(external_exports.string().min(1)).min(1),
+      header: external_exports.string().min(1).default("Authorization"),
+      format: external_exports.string().min(1).default("Bearer {value}"),
+      baseUrlEnv: external_exports.string().min(1).optional(),
+      baseUrlPath: external_exports.string().optional(),
+      keyEnv: external_exports.array(external_exports.string().min(1)).default([])
+    }).strict();
+    brokerSchema = external_exports.object({
+      /** The broker's URL as sandboxes reach it, e.g. https://broker.example.com. */
+      url: external_exports.string().url().optional(),
+      /** Where the router asks for grants, when it differs from `url` (a private address). */
+      adminUrl: external_exports.string().url().optional(),
+      /** Weakest protection a request with `secrets` accepts, unless it asks otherwise. */
+      minProtection: external_exports.enum(["brokered", "sealed", "native"]).default("brokered"),
+      /**
+       * Let providers that inject secrets themselves carry them (the provider then holds the value
+       * for the sandbox's life). false sends every brokered secret through the broker instead.
+       */
+      nativeInjection: external_exports.boolean().default(true),
+      /**
+       * Who reads a reference: `broker` (default: the value goes 1Password → broker → API) or
+       * `router` (resolved here and sent to the broker over TLS, for a broker with no 1Password sign-in).
+       */
+      resolve: external_exports.enum(["broker", "router"]).default("broker"),
+      /** More presets, or overrides of the built-in ones, by name. */
+      presets: external_exports.record(secretPresetSchema).default({})
+    }).strict().default({});
     routingSchema = external_exports.object({
       /** Strategy name: free-first, cheapest, balanced, fastest, spread, or one you registered. */
       strategy: external_exports.string().optional(),
@@ -4959,8 +4993,19 @@ var init_config = __esm({
            * `allow` is unset. Default false: they are resolved. Provider variables from the
            * environment aren't affected.
            */
-          requireAllow: external_exports.boolean().default(false)
+          requireAllow: external_exports.boolean().default(false),
+          /**
+           * Refuse a caller's references in `env`/`envFrom`, which put the value in the box:
+           * callers must use `secrets` (brokered). Default false.
+           */
+          brokerOnly: external_exports.boolean().default(false),
+          /**
+           * Broker a caller's `env` reference instead of injecting it when its variable is one a
+           * preset reads (OPENAI_API_KEY…). Default false.
+           */
+          autoBroker: external_exports.boolean().default(false)
         }).strict().default({}),
+        broker: brokerSchema,
         /** Replace resolved values with *** in command output. */
         mask: external_exports.boolean().default(true)
       }).strict().default({}),
@@ -5248,6 +5293,153 @@ var init_health = __esm({
   }
 });
 
+// ../src/core/secrets/types.ts
+var SecretError, isSecretRef, hasSecretRefs;
+var init_types4 = __esm({
+  "../src/core/secrets/types.ts"() {
+    "use strict";
+    SecretError = class extends Error {
+      constructor(kind, message, options) {
+        super(message, options);
+        this.kind = kind;
+        this.name = "SecretError";
+      }
+      kind;
+    };
+    isSecretRef = (v) => typeof v === "string" && /^op:\/\/[^/\r\n]+\/[^/\r\n]+\/[^\r\n]*[^/\r\n]$/.test(v);
+    hasSecretRefs = (env) => !!env && Object.values(env).some((v) => isSecretRef(v));
+  }
+});
+
+// ../src/core/secrets/bindings.ts
+import { randomBytes as randomBytes2 } from "node:crypto";
+function newPlaceholder() {
+  return `sbr_ph_${randomBytes2(18).toString("base64url")}`;
+}
+function headerValue(b, value) {
+  return b.format.split("{value}").join(value);
+}
+function normalizeSecrets(secrets, presets = SECRET_PRESETS, opts = {}) {
+  if (secrets === void 0) return [];
+  if (!secrets || typeof secrets !== "object" || Array.isArray(secrets)) throw invalid("secrets must be an object of variable name \u2192 binding");
+  const out2 = [];
+  for (const [name, raw] of Object.entries(secrets)) {
+    if (!ENV_NAME.test(name)) throw invalid(`secrets: ${JSON.stringify(name)} isn't a variable name`);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw invalid(`secrets.${name} must be an object`);
+    const given = raw;
+    const inferred = given.preset === void 0 && given.hosts === void 0 ? Object.entries(presets).find(([, p]) => p.keyEnv.includes(name))?.[0] : void 0;
+    const spec2 = inferred ? { ...given, preset: inferred } : given;
+    const preset = spec2.preset === void 0 ? void 0 : presets[spec2.preset];
+    if (spec2.preset !== void 0 && !preset) throw invalid(`secrets.${name}: unknown preset ${JSON.stringify(spec2.preset)} (known: ${Object.keys(presets).join(", ")})`);
+    const hasRef = typeof spec2.ref === "string" && spec2.ref !== "";
+    const hasValue = typeof spec2.value === "string" && spec2.value !== "";
+    if (hasRef === hasValue) throw invalid(`secrets.${name}: give exactly one of ref (op://\u2026) or value`);
+    if (hasRef && !isSecretRef(spec2.ref)) throw invalid(`secrets.${name}.ref must be a secret reference (op://vault/item/field)`);
+    const hosts = (spec2.hosts ?? preset?.hosts ?? []).map((h) => String(h).toLowerCase());
+    if (!hosts.length) throw invalid(`secrets.${name}: give hosts (where the value may be sent) or a preset (${Object.keys(presets).join(", ")})`);
+    for (const h of hosts) if (!HOST.test(h)) throw invalid(`secrets.${name}: ${JSON.stringify(h)} isn't a host name (exact, or *.example.com)`);
+    const header = spec2.header ?? preset?.header ?? "Authorization";
+    if (!HEADER.test(header)) throw invalid(`secrets.${name}.header isn't a header name`);
+    const format = spec2.format ?? preset?.format ?? "{value}";
+    if (typeof format !== "string" || !format.includes("{value}") || /[\r\n]/.test(format)) throw invalid(`secrets.${name}.format must contain {value} and no line breaks`);
+    const placeholder = spec2.placeholder ?? opts.placeholders?.() ?? newPlaceholder();
+    if (typeof placeholder !== "string" || placeholder.length < 12 || !/^[\x21-\x7e]+$/.test(placeholder)) {
+      throw invalid(`secrets.${name}.placeholder must be at least 12 printable characters with no spaces`);
+    }
+    const baseUrlEnv = spec2.baseUrlEnv ?? preset?.baseUrlEnv;
+    if (baseUrlEnv !== void 0 && !ENV_NAME.test(baseUrlEnv)) throw invalid(`secrets.${name}.baseUrlEnv isn't a variable name`);
+    const baseUrlPath = spec2.baseUrlPath ?? preset?.baseUrlPath ?? "";
+    if (!PATH.test(baseUrlPath)) throw invalid(`secrets.${name}.baseUrlPath must be a path such as /v1`);
+    out2.push({
+      name,
+      ...hasRef ? { ref: spec2.ref } : { value: spec2.value },
+      hosts,
+      header,
+      format,
+      placeholder,
+      ...baseUrlEnv ? { baseUrlEnv } : {},
+      baseUrlPath,
+      ...spec2.preset ? { preset: spec2.preset } : {}
+    });
+  }
+  const seen = /* @__PURE__ */ new Map();
+  for (const b of out2) {
+    if (!b.baseUrlEnv) continue;
+    if (secrets[b.baseUrlEnv]) throw invalid(`secrets.${b.name}: its base-URL variable ${b.baseUrlEnv} is also a secret`);
+    const other = seen.get(b.baseUrlEnv);
+    if (other) throw invalid(`secrets.${b.name} and secrets.${other} both set ${b.baseUrlEnv}`);
+    seen.set(b.baseUrlEnv, b.name);
+  }
+  return out2;
+}
+function autoBrokerEnv(env, secrets, presets = SECRET_PRESETS) {
+  if (!env) return { env, secrets };
+  const byKey = /* @__PURE__ */ new Map();
+  for (const [id2, p] of Object.entries(presets)) for (const k of p.keyEnv) if (!byKey.has(k)) byKey.set(k, id2);
+  const nextEnv = {};
+  const moved = {};
+  for (const [k, v] of Object.entries(env)) {
+    const preset = byKey.get(k);
+    if (preset && isSecretRef(v) && !secrets?.[k]) moved[k] = { ref: v, preset };
+    else nextEnv[k] = v;
+  }
+  if (!Object.keys(moved).length) return { env, secrets };
+  return { env: nextEnv, secrets: { ...secrets, ...moved } };
+}
+function planSecrets(adapter, bindings, caps) {
+  const info = adapter.info;
+  const delivery = {};
+  const levels = {};
+  for (const b of bindings) {
+    if (info.secretInjection && caps.nativeAllowed) {
+      delivery[b.name] = "native";
+      levels[b.name] = "native";
+    } else if (caps.broker && b.baseUrlEnv && !b.hosts[0].startsWith("*.")) {
+      delivery[b.name] = "gateway";
+      levels[b.name] = info.egressLock && caps.seal ? "sealed" : "brokered";
+    } else if (!caps.broker && b.baseUrlEnv) {
+      return { reason: `can't broker ${b.name}: it doesn't inject secrets itself, and ${caps.noBroker ?? "no broker is configured (secrets.broker.url)"}` };
+    } else {
+      return { reason: `can't broker ${b.name}: it doesn't inject secrets itself, and ${b.preset ?? "this service"} has no base-URL variable for the router's gateway` };
+    }
+  }
+  let level = weakest(Object.values(levels));
+  if (caps.override) {
+    level = caps.override;
+    for (const k of Object.keys(levels)) levels[k] = caps.override;
+  }
+  return { delivery, levels, level };
+}
+function weakest(levels) {
+  let out2 = "native";
+  for (const l of levels) if (SECRET_PROTECTION_STRENGTH[l] < SECRET_PROTECTION_STRENGTH[out2]) out2 = l;
+  return out2;
+}
+var SECRET_PRESETS, ENV_NAME, HOST, HEADER, PATH, invalid, SECRET_PROTECTIONS;
+var init_bindings = __esm({
+  "../src/core/secrets/bindings.ts"() {
+    "use strict";
+    init_errors2();
+    init_types();
+    init_types4();
+    SECRET_PRESETS = {
+      openai: { hosts: ["api.openai.com"], header: "Authorization", format: "Bearer {value}", baseUrlEnv: "OPENAI_BASE_URL", baseUrlPath: "/v1", keyEnv: ["OPENAI_API_KEY"] },
+      anthropic: { hosts: ["api.anthropic.com"], header: "x-api-key", format: "{value}", baseUrlEnv: "ANTHROPIC_BASE_URL", keyEnv: ["ANTHROPIC_API_KEY"] },
+      groq: { hosts: ["api.groq.com"], header: "Authorization", format: "Bearer {value}", baseUrlEnv: "GROQ_BASE_URL", keyEnv: ["GROQ_API_KEY"] },
+      huggingface: { hosts: ["huggingface.co"], header: "Authorization", format: "Bearer {value}", baseUrlEnv: "HF_ENDPOINT", keyEnv: ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"] },
+      // No base-URL variable: only a provider that injects natively can carry these for now.
+      gemini: { hosts: ["generativelanguage.googleapis.com"], header: "x-goog-api-key", format: "{value}", keyEnv: ["GEMINI_API_KEY", "GOOGLE_API_KEY"] },
+      github: { hosts: ["api.github.com"], header: "Authorization", format: "Bearer {value}", keyEnv: ["GITHUB_TOKEN", "GH_TOKEN"] }
+    };
+    ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+    HOST = /^(\*\.)?(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+    HEADER = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
+    PATH = /^(\/[A-Za-z0-9._~!$&'()*+,;=:@%-]*)*$/;
+    invalid = (msg) => new SandboxRouterError("invalid", msg);
+    SECRET_PROTECTIONS = Object.keys(SECRET_PROTECTION_STRENGTH);
+  }
+});
+
 // ../src/core/routing/candidates.ts
 function isEnabled(info, cfg) {
   return cfg?.enabled ?? info.offByDefault === void 0;
@@ -5319,6 +5511,16 @@ function assess(input, adapter, budget) {
     }
     if (ISOLATION_STRENGTH[isolation] < ISOLATION_STRENGTH[spec2.minIsolation]) {
       return { reason: `isolation ${isolation} is weaker than ${spec2.minIsolation}` };
+    }
+  }
+  if (spec2.secretBindings?.length) {
+    const caps = input.secretCaps ?? { broker: false, nativeAllowed: true };
+    const min = spec2.minSecretProtection ?? config2.secrets.broker.minProtection;
+    const seal2 = SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed;
+    const sp = planSecrets(adapter, spec2.secretBindings, { ...caps, seal: seal2, ...cfg?.secretProtection ? { override: cfg.secretProtection } : {} });
+    if ("reason" in sp) return { reason: sp.reason };
+    if (SECRET_PROTECTION_STRENGTH[sp.level] < SECRET_PROTECTION_STRENGTH[min]) {
+      return { reason: `secret protection ${sp.level} is weaker than ${min}${sp.level === "brokered" ? " (it can't lock egress to the broker)" : ""}` };
     }
   }
   const avail = availability(data3, id2, now);
@@ -5475,6 +5677,7 @@ var init_candidates = __esm({
     init_metering();
     init_marks();
     init_health();
+    init_bindings();
     HOUR2 = 36e5;
     iso3 = (ms4) => new Date(ms4).toISOString();
     fits = (left, need2) => left >= need2 - 1e-9;
@@ -5486,7 +5689,7 @@ var init_candidates = __esm({
 
 // ../src/core/routing/types.ts
 var LANE_ORDER;
-var init_types4 = __esm({
+var init_types5 = __esm({
   "../src/core/routing/types.ts"() {
     "use strict";
     LANE_ORDER = ["self-hosted-first", "free-recurring", "free-one-time", "self-hosted", "paid"];
@@ -5576,7 +5779,7 @@ var init_strategies = __esm({
   "../src/core/routing/strategies.ts"() {
     "use strict";
     init_candidates();
-    init_types4();
+    init_types5();
     DAY2 = 864e5;
     DEFAULT_CREATE_MS = 1e4;
     freeFirst = {
@@ -5715,7 +5918,7 @@ function plan(input) {
   const result = strategy.rank(candidates, { spec: input.spec, config: input.config, now: input.now, data: input.data });
   const byProvider = new Map(candidates.map((c) => [c.provider, c]));
   const seen = /* @__PURE__ */ new Set();
-  const ordered = [];
+  const ordered2 = [];
   const dropped = [];
   for (const entry of result.ordered) {
     const c = byProvider.get(entry.provider);
@@ -5723,16 +5926,16 @@ function plan(input) {
     seen.add(entry.provider);
     const problem = billingProblem(c, entry.billing);
     if (problem) dropped.push({ provider: entry.provider, reason: `strategy ${strategy.name} billed it as ${entry.billing}: ${problem}` });
-    else ordered.push(entry);
+    else ordered2.push(entry);
   }
-  const kept = new Set(ordered.map((e) => e.provider));
+  const kept = new Set(ordered2.map((e) => e.provider));
   const all2 = [...skipped];
   const add = (provider, reason) => {
     if (byProvider.has(provider) && !kept.has(provider) && !all2.some((s2) => s2.provider === provider)) all2.push({ provider, reason });
   };
   for (const s2 of [...dropped, ...result.skipped ?? []]) add(s2.provider, s2.reason);
   for (const c of candidates) add(c.provider, `left out by strategy ${strategy.name}`);
-  return { strategy: strategy.name, ordered, skipped: all2 };
+  return { strategy: strategy.name, ordered: ordered2, skipped: all2 };
 }
 var builtins;
 var init_policy = __esm({
@@ -5746,27 +5949,9 @@ var init_policy = __esm({
   }
 });
 
-// ../src/core/secrets/types.ts
-var SecretError, isSecretRef, hasSecretRefs;
-var init_types5 = __esm({
-  "../src/core/secrets/types.ts"() {
-    "use strict";
-    SecretError = class extends Error {
-      constructor(kind, message, options) {
-        super(message, options);
-        this.kind = kind;
-        this.name = "SecretError";
-      }
-      kind;
-    };
-    isSecretRef = (v) => typeof v === "string" && /^op:\/\/[^/\r\n]+\/[^/\r\n]+\/[^\r\n]*[^/\r\n]$/.test(v);
-    hasSecretRefs = (env) => !!env && Object.values(env).some((v) => isSecretRef(v));
-  }
-});
-
 // ../src/core/secrets/onepassword-cli.ts
 import { spawn } from "node:child_process";
-import { randomBytes as randomBytes2 } from "node:crypto";
+import { randomBytes as randomBytes3 } from "node:crypto";
 function classifyOpError(text5) {
   if (/rate.?limit|too many requests|\b429\b/i.test(text5)) return "rate_limit";
   if (/invalid secret reference|isn't a valid|invalid character|could not parse|malformed/i.test(text5)) return "invalid";
@@ -5779,7 +5964,7 @@ var firstLine, OpCliResolver;
 var init_onepassword_cli = __esm({
   "../src/core/secrets/onepassword-cli.ts"() {
     "use strict";
-    init_types5();
+    init_types4();
     firstLine = (s2) => s2.split("\n").map((l) => l.replace(/^\[ERROR\]\s*[\d/: ]*\s*/, "").trim()).find(Boolean) ?? "";
     OpCliResolver = class {
       constructor(opts = {}) {
@@ -5852,7 +6037,7 @@ var init_onepassword_cli = __esm({
       }
       /** All of them in one `op inject`; undefined when it failed (then each is read on its own). */
       async inject(refs) {
-        const nonce = randomBytes2(12).toString("hex");
+        const nonce = randomBytes3(12).toString("hex");
         const mark = (i) => `<<sbr-${nonce}-${i}>>`;
         const template = refs.map((ref2, i) => `${mark(i)}{{ ${ref2} }}`).join("") + mark(refs.length);
         let r;
@@ -5961,7 +6146,7 @@ var REF_ERRORS, OpSdkResolver;
 var init_onepassword_sdk = __esm({
   "../src/core/secrets/onepassword-sdk.ts"() {
     "use strict";
-    init_types5();
+    init_types4();
     REF_ERRORS = {
       parsing: "invalid",
       fieldNotFound: "not_found",
@@ -6092,8 +6277,8 @@ var init_secrets = __esm({
     init_errors2();
     init_onepassword_cli();
     init_onepassword_sdk();
-    init_types5();
-    init_types5();
+    init_types4();
+    init_types4();
     init_onepassword_cli();
     init_onepassword_sdk();
     agentCall = new AsyncLocalStorage();
@@ -6255,6 +6440,18 @@ var init_secrets = __esm({
           out2[name] = r.value;
         }
         return out2;
+      }
+      /**
+       * Checks that a caller may use a reference (allow list, `requireAllow`) without reading it: for
+       * brokered secrets the broker may be the one that resolves.
+       */
+      checkRef(name, ref2) {
+        if (!this.allowed(ref2)) throw new SandboxRouterError("invalid", `${name}: ${ref2} isn't allowed here (secrets.onepassword.allow)`);
+        this.guardUnsetAllow(`${name}: ${ref2}`);
+      }
+      /** Adds values the router learned another way (a brokered `value`), so output masks them too. */
+      learn(value) {
+        this.remember(value);
       }
       async environment(src) {
         const id2 = src?.onepassword?.environment;
@@ -6503,7 +6700,7 @@ var init_sandbox = __esm({
 });
 
 // ../src/core/jobs/checkpoint.ts
-import { createHash, randomBytes as randomBytes3 } from "node:crypto";
+import { createHash, randomBytes as randomBytes4 } from "node:crypto";
 import { mkdir as mkdir2, open as open2, readdir, readFile as readFile3, rename as rename2, rm as rm2, rmdir } from "node:fs/promises";
 import { dirname as dirname2, join as join3, posix } from "node:path";
 function safe(what, name) {
@@ -6512,21 +6709,21 @@ function safe(what, name) {
 }
 function refFor(step2, data3, now) {
   if (!Number.isSafeInteger(step2) || step2 < 0) throw new SandboxRouterError("invalid", `checkpoint step must be a non-negative integer, not ${step2}`);
-  const hash = sha256(data3);
-  return { key: `${step2}-${hash.slice(0, 16)}`, sha256: hash, bytes: data3.byteLength, step: step2, at: new Date(now).toISOString() };
+  const hash2 = sha256(data3);
+  return { key: `${step2}-${hash2.slice(0, 16)}`, sha256: hash2, bytes: data3.byteLength, step: step2, at: new Date(now).toISOString() };
 }
 function verified(jobId, ref2, data3) {
-  const hash = sha256(data3);
-  if (hash !== ref2.sha256) {
+  const hash2 = sha256(data3);
+  if (hash2 !== ref2.sha256) {
     throw new SandboxRouterError(
       "invalid",
-      `checkpoint ${ref2.key} of job ${jobId} is corrupt: sha256 ${hash} (${data3.byteLength} bytes), expected ${ref2.sha256} (${ref2.bytes} bytes)`
+      `checkpoint ${ref2.key} of job ${jobId} is corrupt: sha256 ${hash2} (${data3.byteLength} bytes), expected ${ref2.sha256} (${ref2.bytes} bytes)`
     );
   }
   return data3;
 }
 async function writeWhole(path, data3) {
-  const tmp = `${path}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
+  const tmp = `${path}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
   const fh = await open2(tmp, "wx", 384);
   try {
     try {
@@ -6718,7 +6915,7 @@ var init_checkpoint = __esm({
       }
     };
     within = (path, dir) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
-    scratchFile = (tmp, kind) => posix.join(tmp, `${kind}-${randomBytes3(6).toString("hex")}.tgz`);
+    scratchFile = (tmp, kind) => posix.join(tmp, `${kind}-${randomBytes4(6).toString("hex")}.tgz`);
   }
 });
 
@@ -7414,7 +7611,7 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
 });
 
 // ../src/core/jobs/manager.ts
-import { randomBytes as randomBytes4 } from "node:crypto";
+import { randomBytes as randomBytes5 } from "node:crypto";
 import { hostname } from "node:os";
 var JobManager;
 var init_manager = __esm({
@@ -7429,7 +7626,7 @@ var init_manager = __esm({
       constructor(router2, opts) {
         this.router = router2;
         this.opts = opts;
-        this.ownerId = opts.ownerId ?? `${hostname()}:${process.pid}:${randomBytes4(4).toString("hex")}`;
+        this.ownerId = opts.ownerId ?? `${hostname()}:${process.pid}:${randomBytes5(4).toString("hex")}`;
         this.sleep = opts.sleep ?? ((ms4) => new Promise((resolve2) => setTimeout(resolve2, ms4)));
       }
       router;
@@ -7575,6 +7772,61 @@ var init_manager = __esm({
           updatedAt: rec.updatedAt,
           endedAt: "endedAt" in rec ? rec.endedAt : void 0
         };
+      }
+    };
+  }
+});
+
+// ../src/broker/client.ts
+var HttpBrokerClient;
+var init_client = __esm({
+  "../src/broker/client.ts"() {
+    "use strict";
+    init_errors2();
+    HttpBrokerClient = class {
+      constructor(opts) {
+        this.opts = opts;
+        this.url = opts.url.replace(/\/+$/, "");
+        this.admin = (opts.adminUrl ?? opts.url).replace(/\/+$/, "");
+        this.resolves = opts.resolves ?? true;
+        this.f = opts.fetch ?? fetch;
+      }
+      opts;
+      url;
+      resolves;
+      admin;
+      f;
+      async call(method, path, body2) {
+        let res;
+        try {
+          res = await this.f(`${this.admin}${path}`, {
+            method,
+            headers: { authorization: `Bearer ${this.opts.token}`, ...body2 === void 0 ? {} : { "content-type": "application/json" } },
+            ...body2 === void 0 ? {} : { body: JSON.stringify(body2) },
+            signal: AbortSignal.timeout(3e4)
+          });
+        } catch (err) {
+          throw new SandboxRouterError("transient", `broker at ${this.admin}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        const text5 = await res.text();
+        if (res.ok) return text5 ? JSON.parse(text5) : void 0;
+        let msg = text5;
+        try {
+          msg = JSON.parse(text5).error ?? text5;
+        } catch {
+        }
+        const kind = res.status === 429 ? "rate_limit" : res.status === 401 ? "auth" : res.status >= 500 ? "transient" : "invalid";
+        throw new SandboxRouterError(kind, `broker: ${msg || res.status}`);
+      }
+      async grant(req) {
+        const out2 = await this.call("POST", "/v1/grants", req);
+        return { token: out2.token };
+      }
+      async extend(id2, expiresAt) {
+        await this.call("PATCH", `/v1/grants/${encodeURIComponent(id2)}`, { expiresAt });
+      }
+      async revoke(id2) {
+        await this.call("DELETE", `/v1/grants/${encodeURIComponent(id2)}`);
       }
     };
   }
@@ -9742,7 +9994,7 @@ var init_google_auth = __esm({
 });
 
 // ../src/providers/cloudrun.ts
-import { randomBytes as randomBytes5 } from "node:crypto";
+import { randomBytes as randomBytes6 } from "node:crypto";
 function cloudRunSize(cpu, memoryMiB) {
   const c = [1, 2, 4, 8].find((n) => n >= cpu) ?? 8;
   const floor = c >= 8 ? 4096 : c >= 4 ? 2048 : 512;
@@ -9871,7 +10123,7 @@ var init_cloudrun = __esm({
       },
       async create(spec2, ctx) {
         const id2 = sbrName(spec2);
-        const { body: body2, size } = cloudRunInstanceBody(spec2, ctx, randomBytes5(24).toString("hex"));
+        const { body: body2, size } = cloudRunInstanceBody(spec2, ctx, randomBytes6(24).toString("hex"));
         let op;
         try {
           op = await httpJson(`${instances2(ctx)}?instanceId=${encodeURIComponent(id2)}`, { headers: await auth8(ctx), body: body2 });
@@ -10888,13 +11140,55 @@ async function must(args, opts = {}) {
   }
   return r;
 }
-var LABEL3, dockerProvider;
+async function seal(id2, origin, timeoutSec, relayImage) {
+  const u = new URL(origin);
+  const port = u.port || (u.protocol === "https:" ? "443" : "80");
+  const local2 = LOOPBACK.has(u.hostname);
+  const alias = local2 ? "sbr-broker" : u.hostname;
+  const target2 = local2 ? "host.docker.internal" : u.hostname;
+  const name = id2.replace(/[^A-Za-z0-9_.-]/g, "-");
+  const network = `sbr-net-${name}`;
+  await docker(["network", "prune", "-f", "--filter", `label=${NET_LABEL}=1`]);
+  await must(["network", "create", "--internal", "-o", "com.docker.network.bridge.inhibit_ipv4=true", "--label", `${NET_LABEL}=1`, network]);
+  try {
+    await must([
+      "run",
+      "-d",
+      "--rm",
+      "--name",
+      relayName(network),
+      "--label",
+      `${NET_LABEL}.relay=1`,
+      "--add-host",
+      "host.docker.internal:host-gateway",
+      "--entrypoint",
+      "sh",
+      relayImage,
+      "-c",
+      `exec timeout ${Math.ceil(timeoutSec) + 60} socat TCP-LISTEN:${port},fork,reuseaddr TCP:${target2}:${port}`
+    ], { timeoutMs: 5 * 6e4 });
+    await must(["network", "connect", "--alias", alias, network, relayName(network)]);
+  } catch (err) {
+    await unseal(network);
+    throw err;
+  }
+  return { network, from: u.origin, to: local2 ? `${u.protocol}//${alias}:${port}` : u.origin };
+}
+async function unseal(network) {
+  await docker(["rm", "-f", relayName(network)]);
+  await docker(["network", "rm", network]);
+}
+var LABEL3, NET_LABEL, RELAY_IMAGE, LOOPBACK, relayName, dockerProvider;
 var init_docker = __esm({
   "../src/providers/docker.ts"() {
     "use strict";
     init_util2();
     init_errors2();
     LABEL3 = "sandboxrouting=1";
+    NET_LABEL = "sandboxrouting.net";
+    RELAY_IMAGE = "alpine/socat:latest";
+    LOOPBACK = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+    relayName = (network) => network.replace(/^sbr-net-/, "sbr-relay-");
     dockerProvider = defineProvider({
       info: {
         id: "docker",
@@ -10906,7 +11200,9 @@ var init_docker = __esm({
         selfHosted: true,
         freeTier: { tier: { kind: "unlimited" }, notes: "Runs on this machine; costs nothing but your CPU." },
         pricing: { vcpuSecondUsd: 0, gibSecondUsd: 0, defaultCpu: 1, defaultMemoryMiB: 1024 },
-        surfaces: { cli: "docker", rest: "Docker Engine API (unix socket)" }
+        surfaces: { cli: "docker", rest: "Docker Engine API (unix socket)" },
+        // Brokered secrets: an internal network whose only way out is a relay to the broker.
+        egressLock: true
       },
       isConfigured(ctx) {
         return ctx.env["SBR_DOCKER"] !== "0";
@@ -10915,12 +11211,25 @@ var init_docker = __esm({
         const image = spec2.nativeTemplate ?? spec2.image ?? String(ctx.options["image"] ?? "python:3.12-slim");
         const args = ["run", "-d", "--rm", "--init", "--label", LABEL3, "--label", `sandboxrouting.id=${spec2.metadata["sandboxrouting.id"]}`];
         args.push("--cpus", String(spec2.cpu), "--memory", `${spec2.memoryMiB}m`);
+        let env = spec2.env;
+        let sealed;
+        if (spec2.egressAllow?.length) {
+          sealed = await seal(String(spec2.metadata["sandboxrouting.id"]), spec2.egressAllow[0], spec2.timeoutSec, String(ctx.options["relayImage"] ?? RELAY_IMAGE));
+          args.push("--network", sealed.network, "--label", `${NET_LABEL}=${sealed.network}`, "--cap-drop", "NET_RAW", "--cap-drop", "NET_ADMIN", "--security-opt", "no-new-privileges");
+          env = Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.startsWith(sealed.from) ? sealed.to + v.slice(sealed.from.length) : v]));
+        }
         if (ctx.options["runtime"]) args.push("--runtime", String(ctx.options["runtime"]));
         if (spec2.needs?.includes("ports") || ctx.options["publishAll"]) args.push("-P");
         for (const p of ctx.options["ports"] ?? []) args.push("-p", `127.0.0.1::${p}`);
-        for (const [k, v] of Object.entries(spec2.env)) args.push("-e", `${k}=${v}`);
+        for (const [k, v] of Object.entries(env)) args.push("-e", `${k}=${v}`);
         args.push(image, "sh", "-c", `sleep ${spec2.timeoutSec}`);
-        const r = await must(args, { timeoutMs: 10 * 6e4 });
+        let r;
+        try {
+          r = await must(args, { timeoutMs: 10 * 6e4 });
+        } catch (err) {
+          if (sealed) await unseal(sealed.network);
+          throw err;
+        }
         return { providerSandboxId: r.stdout.trim().slice(0, 12), cpu: spec2.cpu, memoryMiB: spec2.memoryMiB };
       },
       async exec(id2, command, opts) {
@@ -10960,7 +11269,12 @@ var init_docker = __esm({
         await must(["unpause", id2]);
       },
       async kill(id2) {
-        await must(["rm", "-f", id2]);
+        const net = (await docker(["inspect", "-f", `{{index .Config.Labels "${NET_LABEL}"}}`, id2])).stdout.trim();
+        try {
+          await must(["rm", "-f", id2]);
+        } finally {
+          if (net && net !== "<no value>") await unseal(net);
+        }
       },
       async listAlive() {
         const r = await must(["ps", "-q", "--no-trunc", "--filter", `label=${LABEL3}`]);
@@ -11112,6 +11426,13 @@ function compareVersions(a, b) {
   for (let i = 0; i < 3; i++) if ((pa[i] ?? 0) !== (pb2[i] ?? 0)) return (pa[i] ?? 0) - (pb2[i] ?? 0);
   return 0;
 }
+function e2bSecretNetwork(secrets) {
+  const byHost = /* @__PURE__ */ new Map();
+  for (const s2 of secrets) for (const h of s2.hosts) byHost.set(h, { ...byHost.get(h), [s2.header]: s2.headerValue });
+  const rules = {};
+  for (const [h, headers9] of byHost) rules[h] = [{ transform: { headers: headers9 } }];
+  return { allowOut: [...byHost.keys()], rules };
+}
 function e2bCompatible(o) {
   const id2 = o.info.id;
   const cache4 = /* @__PURE__ */ new Map();
@@ -11160,7 +11481,9 @@ function e2bCompatible(o) {
           templateID: spec2.nativeTemplate ?? o.template?.(ctx) ?? DEFAULT_TEMPLATE,
           metadata: spec2.metadata,
           envVars: spec2.env,
-          timeout: Math.ceil(spec2.timeoutSec)
+          timeout: Math.ceil(spec2.timeoutSec),
+          // Only E2B itself says it injects (info.secretInjection); its clones never get these.
+          ...o.info.secretInjection && spec2.nativeSecrets?.length ? { network: e2bSecretNetwork(spec2.nativeSecrets) } : {}
         }
       });
       if (compareVersions(r.envdVersion, "0.1.0") < 0) {
@@ -11304,7 +11627,8 @@ var init_e2b = __esm({
           checked: "2026-11-11"
         },
         pricing: { vcpuSecondUsd: 14e-6, gibSecondUsd: 45e-7, defaultCpu: 2, defaultMemoryMiB: 512, source: "https://e2b.dev/pricing" },
-        surfaces: { rest: "https://api.e2b.app", sdk: ["e2b (npm)", "e2b (PyPI)"], cli: "e2b", mcp: "@e2b/mcp-server" }
+        surfaces: { rest: "https://api.e2b.app", sdk: ["e2b (npm)", "e2b (PyPI)"], cli: "e2b", mcp: "@e2b/mcp-server" },
+        secretInjection: { source: "https://e2b.dev/docs/sandbox/internet-access", checked: "2026-12-04" }
       },
       connection: (ctx) => ({ apiKey: ctx.env["E2B_API_KEY"] }),
       ports: true,
@@ -12688,7 +13012,7 @@ var init_isorun = __esm({
 });
 
 // ../src/providers/koyeb.ts
-import { randomBytes as randomBytes6 } from "node:crypto";
+import { randomBytes as randomBytes7 } from "node:crypto";
 function token2(ctx) {
   const t = ctx.env["KOYEB_API_TOKEN"];
   if (!t) throw new SandboxRouterError("auth", "koyeb: API token is required. Set KOYEB_API_TOKEN", "koyeb");
@@ -12710,7 +13034,7 @@ async function executorFor(ctx, appId, secret, deployment) {
 }
 function sandboxSecret() {
   const alphabet = "-_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-  return Array.from(randomBytes6(32), (b) => alphabet[b % 64]).join("");
+  return Array.from(randomBytes7(32), (b) => alphabet[b % 64]).join("");
 }
 async function connect(id2, ctx) {
   const service = await getService(ctx, id2);
@@ -15021,7 +15345,7 @@ var init_nodus = __esm({
 });
 
 // ../src/providers/websocket.ts
-import { createHash as createHash9, randomBytes as randomBytes7 } from "node:crypto";
+import { createHash as createHash9, randomBytes as randomBytes8 } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 function clientFrame(opcode, payload) {
@@ -15037,7 +15361,7 @@ function clientFrame(opcode, payload) {
     out2[1] = 128 | 127;
     out2.writeBigUInt64BE(BigInt(len), 2);
   }
-  const mask = randomBytes7(4);
+  const mask = randomBytes8(4);
   mask.copy(out2, head);
   for (let i = 0; i < len; i++) out2[head + 4 + i] = payload[i] ^ mask[i & 3];
   return out2;
@@ -15107,7 +15431,7 @@ var init_websocket = __esm({
       static connect(url6, opts = {}) {
         const u = new URL(url6);
         if (u.protocol !== "ws:" && u.protocol !== "wss:") throw new Error(`websocket: not a ws:// or wss:// URL: ${url6}`);
-        const key4 = randomBytes7(16).toString("base64");
+        const key4 = randomBytes8(16).toString("base64");
         const headers9 = {
           ...opts.headers,
           Connection: "Upgrade",
@@ -15116,7 +15440,7 @@ var init_websocket = __esm({
           "Sec-WebSocket-Key": key4
         };
         if (opts.protocols?.length) headers9["Sec-WebSocket-Protocol"] = opts.protocols.join(", ");
-        const send3 = u.protocol === "wss:" ? httpsRequest : httpRequest;
+        const send4 = u.protocol === "wss:" ? httpsRequest : httpRequest;
         const max = opts.maxMessageBytes ?? 16 * 1024 * 1024;
         return new Promise((resolve2, reject) => {
           let settled = false;
@@ -15130,7 +15454,7 @@ var init_websocket = __esm({
               reject(err);
             } else resolve2(ws);
           };
-          const req = send3(u.toString().replace(/^ws/, "http"), { method: "GET", headers: headers9 });
+          const req = send4(u.toString().replace(/^ws/, "http"), { method: "GET", headers: headers9 });
           const timeoutMs = opts.timeoutMs ?? 3e4;
           const timer = setTimeout(() => done(new WebSocketError(`websocket: no handshake from ${u.host} within ${timeoutMs} ms`)), timeoutMs);
           const onAbort = () => done(new WebSocketError("websocket: aborted before the handshake finished"));
@@ -16803,7 +17127,7 @@ var init_render = __esm({
 });
 
 // ../src/providers/runloop.ts
-import { randomBytes as randomBytes8, randomUUID as randomUUID21 } from "node:crypto";
+import { randomBytes as randomBytes9, randomUUID as randomUUID21 } from "node:crypto";
 function customHeaders(ctx) {
   const out2 = {};
   for (const line of (ctx.env["RUNLOOP_CUSTOM_HEADERS"] ?? "").split("\n")) {
@@ -16869,7 +17193,7 @@ async function json(ctx, method, path, c = {}) {
   return text5 ? JSON.parse(text5) : void 0;
 }
 function uuidv7() {
-  const b = randomBytes8(16);
+  const b = randomBytes9(16);
   b.writeUIntBE(Date.now(), 0, 6);
   b[6] = b[6] & 15 | 112;
   b[8] = b[8] & 63 | 128;
@@ -18530,6 +18854,14 @@ function tarGz(name, data3, mode = 420) {
   parts.push(header(name, data3.length, "0"), Buffer.from(data3), pad(data3.length), Buffer.alloc(1024));
   return gzipSync(Buffer.concat(parts));
 }
+function vercelSecretPolicy(secrets) {
+  const byHost = /* @__PURE__ */ new Map();
+  for (const s2 of secrets) for (const h of s2.hosts) byHost.set(h, { ...byHost.get(h), [s2.header]: s2.headerValue });
+  const allow = {};
+  for (const [h, headers9] of byHost) allow[h] = [{ transform: [{ headers: headers9 }] }];
+  allow["*"] ??= [];
+  return { allow };
+}
 var API2, NO_EXEC_TIMEOUT_MS3, cache3, needsResume, HOBBY_USD, vercelProvider;
 var init_vercel = __esm({
   "../src/providers/vercel.ts"() {
@@ -18568,7 +18900,8 @@ var init_vercel = __esm({
           // Active CPU only; provisioned memory for every second
           source: "https://vercel.com/docs/sandbox/pricing"
         },
-        surfaces: { rest: "https://api.vercel.com (/v2/sandboxes)", sdk: ["@vercel/sandbox (npm)", "vercel (PyPI)"], cli: "sandbox" }
+        surfaces: { rest: "https://api.vercel.com (/v2/sandboxes)", sdk: ["@vercel/sandbox (npm)", "vercel (PyPI)"], cli: "sandbox" },
+        secretInjection: { source: "https://vercel.com/docs/sandbox/concepts/firewall", checked: "2026-12-04" }
       },
       isConfigured(ctx) {
         return Boolean(ctx.env["VERCEL_OIDC_TOKEN"] || ctx.env["VERCEL_TOKEN"] && ctx.env["VERCEL_TEAM_ID"] && ctx.env["VERCEL_PROJECT_ID"]);
@@ -18587,7 +18920,8 @@ var init_vercel = __esm({
             ...image ? { image } : { runtime: String(ctx.options["runtime"] ?? "node22") },
             env: spec2.env,
             tags: spec2.metadata,
-            persistent: false
+            persistent: false,
+            ...spec2.nativeSecrets?.length ? { networkPolicy: vercelSecretPolicy(spec2.nativeSecrets) } : {}
           }
         });
         remember4(r.sandbox.name, r);
@@ -19455,11 +19789,11 @@ async function execStream(ctx, id2, command, args, env, timeoutMs) {
     await ws.close().catch(() => void 0);
   }
 }
-async function guarded(ctx, id2, send3) {
+async function guarded(ctx, id2, send4) {
   for (let attempt = 0; ; attempt++) {
     const cur = await read(ctx, id2);
     try {
-      await send3(cur.revision);
+      await send4(cur.revision);
       return;
     } catch (err) {
       if (!(err instanceof HttpError && err.status === 409) || attempt >= 4) throw err;
@@ -20950,12 +21284,12 @@ async function execProcess(ctx, id2, command, o) {
     await ws.close();
     throw new Error(`archil: the sandbox runtime does not support the ${PROTOCOL} process protocol`);
   }
-  const send3 = (body2) => ws.send(new Uint8Array([...pb.uint(1, CHANNEL), ...body2]));
+  const send4 = (body2) => ws.send(new Uint8Array([...pb.uint(1, CHANNEL), ...body2]));
   const out2 = { stdout: [], stderr: [] };
   let credit = INITIAL_WINDOW;
   let consumed = 0;
   try {
-    send3(pb.msg(2, [...pb.str(1, command), ...pb.str(2, o.cwd), ...pb.map(4, o.env), ...pb.uint(5, o.timeoutSeconds)]));
+    send4(pb.msg(2, [...pb.str(1, command), ...pb.str(2, o.cwd), ...pb.map(4, o.env), ...pb.uint(5, o.timeoutSeconds)]));
     for await (const m4 of ws.messages()) {
       const f = decode(m4.data);
       if (Number(field(f, 1) ?? 0n) !== CHANNEL) continue;
@@ -20970,7 +21304,7 @@ async function execProcess(ctx, id2, command, o) {
         consumed += cost;
         if (consumed >= INITIAL_WINDOW / 2) {
           credit += consumed;
-          send3(pb.msg(9, pb.uint(1, consumed)));
+          send4(pb.msg(9, pb.uint(1, consumed)));
           consumed = 0;
         }
       } else if (f.has(7)) {
@@ -20987,7 +21321,7 @@ async function execProcess(ctx, id2, command, o) {
     }
     throw new Error("archil: process connection closed before exit");
   } finally {
-    if (ws.state === "open") send3(pb.msg(8, []));
+    if (ws.state === "open") send4(pb.msg(8, []));
     await ws.close().catch(() => void 0);
   }
 }
@@ -23141,14 +23475,14 @@ async function waitRunning(ctx, routerId) {
   throw new Error(`cyqle desktop ${routerId} did not start`);
 }
 async function run7(ctx, routerId, body2, timeoutMs) {
-  const send3 = () => httpJson(session3(ctx, routerId, "/exec"), { headers: auth68(ctx), body: body2, timeoutMs: timeoutMs + 3e4 });
+  const send4 = () => httpJson(session3(ctx, routerId, "/exec"), { headers: auth68(ctx), body: body2, timeoutMs: timeoutMs + 3e4 });
   try {
-    return (await send3()).data;
+    return (await send4()).data;
   } catch (err) {
     if (!(err instanceof HttpError && err.status === 409 && /SESSION_PAUSED|not running/i.test(err.message))) throw err;
     if (/SESSION_PAUSED/.test(err.message)) await http(session3(ctx, routerId, "/resume"), { method: "PUT", headers: auth68(ctx) });
     await waitRunning(ctx, routerId);
-    return (await send3()).data;
+    return (await send4()).data;
   }
 }
 var CYQLE_PLANS, override, regionBase, auth68, session3, routerIdOf, refused11, cyqleProvider;
@@ -23822,7 +24156,7 @@ function relPath(path) {
   }
   return path;
 }
-var base73, auth72, sbx, refused13, ENV_NAME, offstageProvider;
+var base73, auth72, sbx, refused13, ENV_NAME2, offstageProvider;
 var init_offstage = __esm({
   "../src/providers/offstage.ts"() {
     "use strict";
@@ -23833,7 +24167,7 @@ var init_offstage = __esm({
     auth72 = (ctx) => ({ authorization: `Bearer ${ctx.env["OFFSTAGE_API_KEY"]}` });
     sbx = (ctx, id2, path = "") => `${base73(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
     refused13 = refusals("offstage", [{ status: 409, body: /no-capacity|gui-paused/, kind: "rate_limit", why: "no Mac slot free" }]);
-    ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
+    ENV_NAME2 = /^[A-Z_][A-Z0-9_]*$/;
     offstageProvider = defineProvider({
       info: {
         id: "offstage",
@@ -23889,7 +24223,7 @@ ${envFileBody(spec2.env)}SBR_ENV`, {}, ctx);
       async exec(id2, command, o, ctx) {
         const relCwd = o.cwd && !o.cwd.startsWith("/") && !o.cwd.startsWith("~") ? o.cwd : void 0;
         const env = o.env ?? {};
-        const envsOk = Object.keys(env).length <= 64 && Object.keys(env).every((k) => ENV_NAME.test(k));
+        const envsOk = Object.keys(env).length <= 64 && Object.keys(env).every((k) => ENV_NAME2.test(k));
         const cmd = inline(command, { cwd: relCwd ? void 0 : o.cwd, env: envsOk ? void 0 : env });
         const timeoutMs = Math.min(1800, Math.max(1, Math.ceil(o.timeoutSec ?? 600))) * 1e3;
         let r = await httpJson(sbx(ctx, id2, "/commands"), {
@@ -24292,7 +24626,7 @@ var init_providers = __esm({
 // ../src/report/outbox.ts
 import { mkdir as mkdir3, open as open3, readFile as readFile8, rename as rename3, rm as rm4, stat as stat2, writeFile as writeFile4 } from "node:fs/promises";
 import { dirname as dirname4 } from "node:path";
-import { randomBytes as randomBytes9 } from "node:crypto";
+import { randomBytes as randomBytes10 } from "node:crypto";
 function parse(raw) {
   try {
     const d = JSON.parse(raw);
@@ -24314,7 +24648,7 @@ var init_outbox = __esm({
     "use strict";
     newOutbox = () => ({
       version: 1,
-      installId: `ins_${randomBytes9(12).toString("base64url")}`,
+      installId: `ins_${randomBytes10(12).toString("base64url")}`,
       seq: 0,
       observedAt: 0,
       seen: {},
@@ -24361,7 +24695,7 @@ var init_outbox = __esm({
         }
       }
       async writeWhole(content) {
-        const tmp = `${this.path}.${process.pid}.${randomBytes9(4).toString("hex")}.tmp`;
+        const tmp = `${this.path}.${process.pid}.${randomBytes10(4).toString("hex")}.tmp`;
         try {
           const fh = await open3(tmp, "w", 384);
           try {
@@ -24388,7 +24722,7 @@ var init_outbox = __esm({
           try {
             const st = await stat2(this.lockPath);
             if (Date.now() - st.mtimeMs > LOCK_STALE_MS2) {
-              const stolen = `${this.lockPath}.stale.${randomBytes9(4).toString("hex")}`;
+              const stolen = `${this.lockPath}.stale.${randomBytes10(4).toString("hex")}`;
               await rename3(this.lockPath, stolen).then(() => rm4(stolen, { force: true }), () => void 0);
               continue;
             }
@@ -24676,7 +25010,7 @@ __export(reporter_exports, {
   settle: () => settle7
 });
 import { join as join8 } from "node:path";
-import { randomBytes as randomBytes10 } from "node:crypto";
+import { randomBytes as randomBytes11 } from "node:crypto";
 function reportSettings(config2) {
   const r = config2.report;
   if (!r || r.enabled === false || !r.url || !r.token) return void 0;
@@ -24845,7 +25179,7 @@ var init_reporter = __esm({
       opts;
       now;
       fetch;
-      owner = `${process.pid}:${randomBytes10(4).toString("hex")}`;
+      owner = `${process.pid}:${randomBytes11(4).toString("hex")}`;
       running;
       again = false;
       retryTimer;
@@ -24971,6 +25305,12 @@ var init_reporter = __esm({
 import { join as join9 } from "node:path";
 function checkCallerSpec(spec2) {
   if (!spec2 || typeof spec2 !== "object") return;
+  const secrets = spec2.secrets;
+  if (secrets && typeof secrets === "object") {
+    for (const [k, v] of Object.entries(secrets)) {
+      if (v && typeof v === "object" && "value" in v) throw new SandboxRouterError("invalid", `secrets.${k}: give a reference (ref: "op://\u2026"), not a value`);
+    }
+  }
   const metadata3 = spec2.metadata;
   if (metadata3 === void 0) return;
   if (!metadata3 || typeof metadata3 !== "object" || Array.isArray(metadata3)) throw new SandboxRouterError("invalid", "metadata must be an object of strings");
@@ -25012,7 +25352,7 @@ async function createRouter(opts = {}) {
   });
   return router2;
 }
-var ROUTER_METADATA_PREFIX, OWNER_KEY, IDEMPOTENCY_KEY, IDEMPOTENCY_WINDOW_MS, IDEMPOTENCY_KEY_SHAPE, DAY3, until, SandboxRouter;
+var ROUTER_METADATA_PREFIX, OWNER_KEY, IDEMPOTENCY_KEY, SECRETS_KEY, SECRET_PROTECTION_KEY, BROKER_KEY, GRANT_SLACK_MS, IDEMPOTENCY_WINDOW_MS, IDEMPOTENCY_KEY_SHAPE, DAY3, until, SandboxRouter;
 var init_router = __esm({
   "../src/core/router.ts"() {
     "use strict";
@@ -25032,10 +25372,16 @@ var init_router = __esm({
     init_move();
     init_manager();
     init_secrets();
+    init_bindings();
+    init_client();
     init_version();
     ROUTER_METADATA_PREFIX = "sandboxrouting.";
     OWNER_KEY = "sandboxrouting.owner";
     IDEMPOTENCY_KEY = "sandboxrouting.idempotency";
+    SECRETS_KEY = "sandboxrouting.secrets";
+    SECRET_PROTECTION_KEY = "sandboxrouting.secretProtection";
+    BROKER_KEY = "sandboxrouting.broker";
+    GRANT_SLACK_MS = 6e4;
     IDEMPOTENCY_WINDOW_MS = 24 * 36e5;
     IDEMPOTENCY_KEY_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
     DAY3 = 864e5;
@@ -25056,6 +25402,11 @@ var init_router = __esm({
       compactAfterMs;
       /** Secret references: resolved at the last moment, masked in command output. */
       secrets;
+      /** Carries brokered secrets for providers that don't inject them. */
+      broker;
+      /** Why there is no broker, when config asked for one. */
+      brokerProblem;
+      presets;
       constructor(opts = {}) {
         this.config = parseConfig(opts.config ?? {});
         this.ledger = opts.ledger ?? new MemoryLedger();
@@ -25078,6 +25429,19 @@ var init_router = __esm({
           cacheTtlMs: sc.onepassword.cacheTtlSec * 1e3,
           now: this.now
         });
+        this.presets = { ...SECRET_PRESETS, ...sc.broker.presets };
+        if (opts.broker) this.broker = opts.broker;
+        else if (sc.broker.url) {
+          const token5 = this.env["SBR_BROKER_TOKEN"];
+          if (token5) {
+            this.broker = new HttpBrokerClient({
+              url: sc.broker.url,
+              ...sc.broker.adminUrl ? { adminUrl: sc.broker.adminUrl } : {},
+              token: token5,
+              resolves: sc.broker.resolve === "broker"
+            });
+          } else this.brokerProblem = "secrets.broker.url is set, but SBR_BROKER_TOKEN (its admin token) isn't";
+        }
         this.registry = new StrategyRegistry();
         for (const s2 of opts.strategies ?? []) this.registry.register(s2);
         for (const p of opts.providers ?? []) this.register(p);
@@ -25147,27 +25511,136 @@ var init_router = __esm({
         if (spec2.os !== void 0 && !SANDBOX_OS.includes(spec2.os)) {
           throw new SandboxRouterError("invalid", `os "${spec2.os}" is not one of ${SANDBOX_OS.join(", ")}`);
         }
+        if (spec2.minSecretProtection !== void 0 && !SECRET_PROTECTIONS.includes(spec2.minSecretProtection)) {
+          throw new SandboxRouterError("invalid", `minSecretProtection "${spec2.minSecretProtection}" is not one of ${SECRET_PROTECTIONS.join(", ")}`);
+        }
+        const op = this.config.secrets.onepassword;
+        let { env, secrets } = spec2;
+        if (op.autoBroker) ({ env, secrets } = autoBrokerEnv(env, secrets, this.presets));
+        if (op.brokerOnly) {
+          const injected = Object.entries(env ?? {}).find(([, v]) => isSecretRef(v));
+          if (injected) throw new SandboxRouterError("invalid", `${injected[0]}: references go in secrets here, not env (secrets.onepassword.brokerOnly)`);
+          if (spec2.envFrom?.length) throw new SandboxRouterError("invalid", "envFrom puts values in the box; it is off here (secrets.onepassword.brokerOnly)");
+        }
+        const bindings = normalizeSecrets(secrets, this.presets);
+        for (const b of bindings) {
+          if (env && Object.hasOwn(env, b.name)) throw new SandboxRouterError("invalid", `${b.name} is in both env and secrets; give it once`);
+          if (b.baseUrlEnv && env && Object.hasOwn(env, b.baseUrlEnv)) throw new SandboxRouterError("invalid", `secrets.${b.name} sets ${b.baseUrlEnv}, which env also sets`);
+        }
         const d = this.config.defaults;
-        return {
+        const out2 = {
           ...spec2,
           cpu: spec2.cpu ?? d.cpu ?? 0,
           memoryMiB: spec2.memoryMiB ?? d.memoryMiB ?? 0,
           timeoutSec: spec2.timeoutSec ?? d.timeoutSec,
-          env: spec2.env ?? {},
+          env: env ?? {},
           metadata: spec2.metadata ?? {}
         };
+        delete out2.secrets;
+        if (bindings.length) out2.secretBindings = bindings;
+        return out2;
+      }
+      /** What brokered secrets can use on this router, for routing. */
+      secretCaps() {
+        return {
+          broker: this.broker !== void 0,
+          nativeAllowed: this.config.secrets.broker.nativeInjection,
+          ...this.brokerProblem ? { noBroker: this.brokerProblem } : {}
+        };
+      }
+      /** How `adapter` would carry `spec`'s brokered secrets (routing already checked it can). */
+      secretPlan(spec2, adapter) {
+        const bindings = spec2.secretBindings;
+        if (!bindings?.length) return void 0;
+        const min = spec2.minSecretProtection ?? this.config.secrets.broker.minProtection;
+        const override2 = this.config.providers[adapter.info.id]?.secretProtection;
+        const sp = planSecrets(adapter, bindings, {
+          ...this.secretCaps(),
+          seal: SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed,
+          ...override2 ? { override: override2 } : {}
+        });
+        if ("reason" in sp) throw new SandboxRouterError("invalid", `${adapter.info.id}: ${sp.reason}`);
+        return sp;
       }
       /** Per-provider resolution: fills the provider's default size and native template. */
-      resolveFor(spec2, adapter, id2) {
+      resolveFor(spec2, adapter, id2, sp) {
         const pricing = adapter.info.pricing;
-        return {
+        const secretMeta = sp ? {
+          [SECRETS_KEY]: Object.keys(sp.levels).join(","),
+          [SECRET_PROTECTION_KEY]: sp.level,
+          ...Object.values(sp.delivery).includes("gateway") ? { [BROKER_KEY]: "1" } : {}
+        } : {};
+        const out2 = {
           ...spec2,
           cpu: spec2.cpu || pricing.defaultCpu,
           memoryMiB: spec2.memoryMiB || pricing.defaultMemoryMiB,
           nativeTemplate: spec2.template?.[adapter.info.id],
           // The router's own keys and the stamp go last: a request can't set them.
-          metadata: { ...spec2.metadata, ...this.stamp, ...this.owner ? { [OWNER_KEY]: this.owner.tag } : {}, "sandboxrouting.id": id2 }
+          metadata: { ...spec2.metadata, ...this.stamp, ...this.owner ? { [OWNER_KEY]: this.owner.tag } : {}, ...secretMeta, "sandboxrouting.id": id2 }
         };
+        delete out2.secretBindings;
+        return out2;
+      }
+      /**
+       * Puts brokered secrets in a provider's spec: each variable holds its placeholder; native ones
+       * go to the adapter resolved, gateway ones get a grant on the broker and their base-URL
+       * variable pointing at it. Returns whether a grant was made (so a failed create revokes it).
+       */
+      async applySecrets(spec2, bindings, sp, id2, values2) {
+        const env = { ...spec2.env };
+        const native = [];
+        const gateway3 = [];
+        for (const b of bindings) {
+          env[b.name] = b.placeholder;
+          if (sp.delivery[b.name] === "native") {
+            const value = (await values2()).get(b.name);
+            native.push({ name: b.name, value, hosts: b.hosts, header: b.header, headerValue: b.format.split("{value}").join(value), placeholder: b.placeholder });
+          } else gateway3.push(b);
+        }
+        if (native.length) spec2.nativeSecrets = native;
+        let granted = false;
+        if (gateway3.length) {
+          const broker = this.broker;
+          const byRouter = !broker.resolves || this.config.secrets.broker.resolve === "router";
+          const vals = byRouter || gateway3.some((b) => b.value !== void 0) ? await values2() : void 0;
+          const secrets = gateway3.map((b) => ({
+            name: b.name,
+            ...b.ref !== void 0 && !byRouter ? { ref: b.ref } : { value: vals.get(b.name) },
+            hosts: b.hosts,
+            header: b.header,
+            format: b.format,
+            placeholder: b.placeholder
+          }));
+          const { token: token5 } = await broker.grant({ id: id2, expiresAt: this.now() + spec2.timeoutSec * 1e3 + GRANT_SLACK_MS, secrets });
+          granted = true;
+          for (const b of gateway3) env[b.baseUrlEnv] = `${broker.url}/g/${token5}/${b.name}${b.baseUrlPath}`;
+          if (sp.level === "sealed") spec2.egressAllow = [new URL(broker.url).origin];
+        }
+        spec2.env = env;
+        return granted;
+      }
+      /** Brokered secrets' values by variable: references resolved (allow list checked), given values as they are. */
+      async bindingValues(bindings) {
+        const refs = Object.fromEntries(bindings.filter((b) => b.ref !== void 0).map((b) => [b.name, b.ref]));
+        const got = Object.keys(refs).length ? await this.secrets.callerEnv(refs) : {};
+        const out2 = /* @__PURE__ */ new Map();
+        for (const b of bindings) {
+          if (b.value !== void 0) {
+            this.secrets.learn(b.value);
+            out2.set(b.name, b.value);
+          } else out2.set(b.name, got[b.name]);
+        }
+        return out2;
+      }
+      /** Revokes a sandbox's grant, if it has one. Best effort: a grant also lapses at its deadline. */
+      async revokeGrant(rec) {
+        if (!rec || rec.metadata[BROKER_KEY] !== "1" || !this.broker) return;
+        await this.broker.revoke(rec.id).catch((err) => process.emitWarning(`sandboxrouting: revoking ${rec.id}'s broker grant failed: ${err instanceof Error ? err.message : String(err)}`));
+      }
+      /** Moves a sandbox's grant to its new deadline, if it has one. */
+      async extendGrant(rec) {
+        if (!rec || rec.metadata[BROKER_KEY] !== "1" || !this.broker || !("expiresAt" in rec) || !rec.expiresAt) return;
+        await this.broker.extend(rec.id, Date.parse(rec.expiresAt) + GRANT_SLACK_MS).catch((err) => process.emitWarning(`sandboxrouting: extending ${rec.id}'s broker grant failed: ${err instanceof Error ? err.message : String(err)}`));
       }
       /** Whether this router may see a sandbox (its `owner` option). */
       visible(rec) {
@@ -25188,7 +25661,8 @@ var init_router = __esm({
           requested: { cpu: spec2.cpu, memoryMiB: spec2.memoryMiB },
           now: this.now(),
           ctxFor: (a) => this.ctxFor(a),
-          reported: Object.fromEntries([...this.usageCache].map(([k, v]) => [k, v.usage]))
+          reported: Object.fromEntries([...this.usageCache].map(([k, v]) => [k, v.usage])),
+          secretCaps: this.secretCaps()
         };
       }
       planWith(data3, spec2) {
@@ -25213,10 +25687,17 @@ var init_router = __esm({
           resolved.env = await this.secrets.callerEnv(resolved.env, resolved.envFrom);
         }
         delete resolved.envFrom;
+        const bindings = resolved.secretBindings ?? [];
+        if (first.ordered.length) {
+          for (const b of bindings) if (b.ref !== void 0) this.secrets.checkRef(b.name, b.ref);
+        }
+        let valuesP;
+        const values2 = () => valuesP ??= this.bindingValues(bindings);
         for (const entry of first.ordered) {
           const adapter = this.adapter(entry.provider);
           const id2 = newSandboxId();
-          const forProvider = this.resolveFor(resolved, adapter, id2);
+          const sp = this.secretPlan(resolved, adapter);
+          const forProvider = this.resolveFor(resolved, adapter, id2, sp);
           const reserved = await this.ledger.update((data3) => {
             if (key4 !== void 0) {
               const reused = this.reuse(data3, key4);
@@ -25249,11 +25730,24 @@ var init_router = __esm({
             attempts.push({ provider: entry.provider, outcome: "skipped", detail: reserved.reason, ...until(reserved.until) });
             continue;
           }
+          let granted = false;
+          if (sp) {
+            try {
+              granted = await this.applySecrets(forProvider, bindings, sp, id2, values2);
+            } catch (err) {
+              await this.ledger.update((data3) => {
+                const rec = data3.sandboxes[id2];
+                if (rec?.state === "creating") data3.sandboxes[id2] = transition(rec, { type: "createFailed", error: `brokered secrets: ${err instanceof Error ? err.message : String(err)}` }, this.now());
+              });
+              throw err;
+            }
+          }
           const started = this.now();
           let made;
           try {
             made = await adapter.create(forProvider, await this.contextFor(adapter));
           } catch (raw) {
+            if (granted) await this.broker.revoke(id2).catch(() => void 0);
             const err = classify(raw, entry.provider);
             const marked = await this.ledger.update((data3) => {
               const now = this.now();
@@ -25290,6 +25784,7 @@ var init_router = __esm({
           }
           const error2 = `created ${made.providerSandboxId}, but ${problem}`;
           await this.discard(adapter, id2, made.providerSandboxId, error2);
+          if (granted) await this.broker.revoke(id2).catch(() => void 0);
           attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: error2.slice(0, 300), until: this.now() });
         }
         throw new NoProviderAvailableError(attempts);
@@ -25435,10 +25930,12 @@ var init_router = __esm({
       }
       /** Records a kill: a running or paused sandbox becomes stopped ("killed"); any other stays as it is. */
       async recordKill(id2) {
-        await this.ledger.update((data3) => {
-          const rec = data3.sandboxes[id2];
-          if (rec?.state === "running" || rec?.state === "paused") data3.sandboxes[id2] = transition(rec, { type: "stopped", reason: "killed" }, this.now());
+        const rec = await this.ledger.update((data3) => {
+          const rec2 = data3.sandboxes[id2];
+          if (rec2?.state === "running" || rec2?.state === "paused") data3.sandboxes[id2] = transition(rec2, { type: "stopped", reason: "killed" }, this.now());
+          return rec2;
         });
+        await this.revokeGrant(rec);
       }
       /**
        * Moves a running sandbox's deadline to `timeoutSec` from now, in the same write as the check
@@ -25457,6 +25954,9 @@ var init_router = __esm({
           if (problem) throw new SandboxRouterError("quota", `can't keep ${id2} for ${timeoutSec} s: ${problem}`, rec.provider);
           data3.sandboxes[id2] = transition(rec, { type: "timeoutSet", timeoutSec }, now);
           return Date.parse(rec.expiresAt);
+        }).then(async (old) => {
+          await this.extendGrant((await this.ledger.read()).sandboxes[id2]);
+          return old;
         });
       }
       /** Puts back a deadline `reserveDeadline` moved, when the provider didn't move it. */
@@ -25482,6 +25982,7 @@ var init_router = __esm({
           if (problem) throw new SandboxRouterError("quota", `can't resume ${id2} for ${timeoutSec} s: ${problem}`, rec.provider);
           data3.sandboxes[id2] = transition(rec, { type: "resumed", timeoutSec }, now);
         });
+        await this.extendGrant((await this.ledger.read()).sandboxes[id2]);
       }
       /** Undoes `reserveResume` when the provider didn't resume the sandbox. */
       async pauseAgain(id2) {
@@ -25913,6 +26414,358 @@ var init_http = __esm({
     };
     EXEC_STREAM_TYPE = "application/x-ndjson";
     HEARTBEAT_MS = 15e3;
+  }
+});
+
+// ../src/broker/scrub.ts
+import { Transform } from "node:stream";
+function scrubText(text5, swaps) {
+  let out2 = text5;
+  for (const s2 of ordered(swaps)) if (s2.from && out2.includes(s2.from)) out2 = out2.split(s2.from).join(s2.to);
+  return out2;
+}
+function ordered(swaps) {
+  return swaps.filter((s2) => s2.from.length > 0).sort((a, b) => b.from.length - a.from.length);
+}
+function scrubStream(swaps) {
+  const list = ordered(swaps).map((s2) => ({ from: Buffer.from(s2.from), to: Buffer.from(s2.to) }));
+  const keep = Math.max(0, ...list.map((s2) => s2.from.length)) - 1;
+  let tail2 = Buffer.alloc(0);
+  const swapAll = (buf) => {
+    let out2 = buf;
+    for (const s2 of list) out2 = replaceAll(out2, s2.from, s2.to);
+    return out2;
+  };
+  return new Transform({
+    transform(chunk, _enc, cb) {
+      if (!list.length) return cb(null, chunk);
+      const all2 = Buffer.concat([tail2, chunk]);
+      const swapped = swapAll(all2);
+      if (swapped.length <= keep) {
+        tail2 = swapped;
+        return cb();
+      }
+      tail2 = swapped.subarray(swapped.length - keep);
+      cb(null, swapped.subarray(0, swapped.length - keep));
+    },
+    flush(cb) {
+      cb(null, tail2.length ? swapAll(tail2) : void 0);
+    }
+  });
+}
+function replaceAll(buf, from, to) {
+  let at3 = buf.indexOf(from);
+  if (at3 < 0) return buf;
+  const parts = [];
+  let start2 = 0;
+  while (at3 >= 0) {
+    parts.push(buf.subarray(start2, at3), to);
+    start2 = at3 + from.length;
+    at3 = buf.indexOf(from, start2);
+  }
+  parts.push(buf.subarray(start2));
+  return Buffer.concat(parts);
+}
+var init_scrub = __esm({
+  "../src/broker/scrub.ts"() {
+    "use strict";
+  }
+});
+
+// ../src/broker/server.ts
+var server_exports = {};
+__export(server_exports, {
+  Broker: () => Broker,
+  LocalBrokerClient: () => LocalBrokerClient
+});
+import { createHash as createHash18, randomBytes as randomBytes13, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+import { createServer as createServer2, request as httpRequest2 } from "node:http";
+import { request as httpsRequest2 } from "node:https";
+function checkGrant(req) {
+  if (!req || typeof req !== "object") throw new BrokerError(400, "a grant is an object");
+  if (typeof req.id !== "string" || !ID9.test(req.id)) throw new BrokerError(400, "id must be 1 to 200 letters, digits, '.', '_', ':' or '-'");
+  if (typeof req.expiresAt !== "number" || !Number.isFinite(req.expiresAt)) throw new BrokerError(400, "expiresAt must be a time in ms");
+  if (!Array.isArray(req.secrets) || !req.secrets.length) throw new BrokerError(400, "secrets must be a non-empty list");
+  for (const s2 of req.secrets) {
+    if (!s2 || typeof s2.name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(s2.name)) throw new BrokerError(400, "each secret needs a variable name");
+    if (s2.ref === void 0 === (s2.value === void 0)) throw new BrokerError(400, `${s2.name}: give exactly one of ref or value`);
+    if (s2.ref !== void 0 && !isSecretRef(s2.ref)) throw new BrokerError(400, `${s2.name}: ref must be op://\u2026`);
+    if (!Array.isArray(s2.hosts) || !s2.hosts.length || s2.hosts.some((h) => typeof h !== "string" || !/^[a-z0-9.-]+$/.test(h))) throw new BrokerError(400, `${s2.name}: hosts must be host names`);
+    if (typeof s2.header !== "string" || !/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/.test(s2.header)) throw new BrokerError(400, `${s2.name}: header must be a header name`);
+    if (typeof s2.format !== "string" || !s2.format.includes("{value}") || /[\r\n]/.test(s2.format)) throw new BrokerError(400, `${s2.name}: format must contain {value}`);
+    if (typeof s2.placeholder !== "string" || s2.placeholder.length < 12) throw new BrokerError(400, `${s2.name}: placeholder must be at least 12 characters`);
+  }
+}
+function redact(path) {
+  return path.replace(/^\/g\/[^/]+/, "/g/\u2026").split("?")[0];
+}
+function send3(res, status2, body2) {
+  sendJson(res, status2, body2);
+}
+function sendJson(res, status2, body2) {
+  const text5 = JSON.stringify(body2);
+  res.writeHead(status2, { "content-type": "application/json", "content-length": Buffer.byteLength(text5) }).end(text5);
+}
+async function readJson(req) {
+  const parts = [];
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > MAX_ADMIN_BODY) throw new BrokerError(413, "body too large");
+    parts.push(c);
+  }
+  try {
+    return JSON.parse(Buffer.concat(parts).toString("utf8"));
+  } catch {
+    throw new BrokerError(400, "body must be JSON");
+  }
+}
+var HOP, MAX_ADMIN_BODY, KEEP_EXPIRED_MS, ID9, hash, Broker, BrokerError, LocalBrokerClient;
+var init_server = __esm({
+  "../src/broker/server.ts"() {
+    "use strict";
+    init_bindings();
+    init_types4();
+    init_scrub();
+    HOP = /* @__PURE__ */ new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "host"]);
+    MAX_ADMIN_BODY = 1 << 20;
+    KEEP_EXPIRED_MS = 7 * 24 * 36e5;
+    ID9 = /^[A-Za-z0-9._:-]{1,200}$/;
+    hash = (token5) => createHash18("sha256").update(token5).digest("hex");
+    Broker = class {
+      constructor(opts) {
+        this.opts = opts;
+        if (!opts.adminToken || opts.adminToken.length < 16) throw new Error("the broker's admin token must be at least 16 characters");
+        this.adminHash = Buffer.from(hash(opts.adminToken), "hex");
+        this.now = opts.now ?? Date.now;
+      }
+      opts;
+      grants = /* @__PURE__ */ new Map();
+      byToken = /* @__PURE__ */ new Map();
+      now;
+      server;
+      sweepTimer;
+      adminHash;
+      url = "";
+      /** Starts listening. Default 127.0.0.1 on a free port; the URL is in `url`. */
+      async listen(port = 0, host = "127.0.0.1") {
+        const server2 = createServer2((req, res) => {
+          this.handle(req, res).catch((err) => {
+            if (!res.headersSent) send3(res, 502, { error: "broker error", detail: err instanceof Error ? err.message : String(err) });
+            else res.destroy();
+          });
+        });
+        await new Promise((resolve2, reject) => {
+          server2.once("error", reject);
+          server2.listen(port, host, () => resolve2());
+        });
+        this.server = server2;
+        const addr = server2.address();
+        const shown = addr.family === "IPv6" ? `[${addr.address}]` : addr.address;
+        this.url = (this.opts.publicUrl ?? `http://${shown === "0.0.0.0" ? "127.0.0.1" : shown}:${addr.port}`).replace(/\/+$/, "");
+        this.sweepTimer = setInterval(() => this.sweep(), 6e4);
+        this.sweepTimer.unref();
+        return this.url;
+      }
+      async close() {
+        if (this.sweepTimer) clearInterval(this.sweepTimer);
+        const s2 = this.server;
+        if (!s2) return;
+        s2.closeAllConnections?.();
+        await new Promise((resolve2) => s2.close(() => resolve2()));
+      }
+      /** Whether it can read references itself (it has a secret resolver). */
+      get resolves() {
+        return this.opts.secrets !== void 0;
+      }
+      /** How many grants are live. */
+      get size() {
+        return this.grants.size;
+      }
+      // ------------------------------------------------------------------ grants
+      /** Grants a sandbox its secrets. Resolves references now, so a bad one fails the create. */
+      async grant(req) {
+        checkGrant(req);
+        await this.values(req.secrets);
+        this.revoke(req.id, true);
+        const token5 = `sbr_gt_${randomBytes13(24).toString("base64url")}`;
+        const g = { id: req.id, tokenHash: hash(token5), expiresAt: req.expiresAt, secrets: new Map(req.secrets.map((s2) => [s2.name, s2])) };
+        this.grants.set(g.id, g);
+        this.byToken.set(g.tokenHash, g.id);
+        this.opts.audit?.({ type: "grant", id: g.id, names: [...g.secrets.keys()], expiresAt: g.expiresAt });
+        return { id: g.id, token: token5, expiresAt: g.expiresAt };
+      }
+      extend(id2, expiresAt) {
+        const g = this.grants.get(id2);
+        if (!g) return false;
+        g.expiresAt = expiresAt;
+        this.opts.audit?.({ type: "extend", id: id2, expiresAt });
+        return true;
+      }
+      revoke(id2, quiet = false) {
+        const g = this.grants.get(id2);
+        if (!g) return false;
+        this.grants.delete(id2);
+        this.byToken.delete(g.tokenHash);
+        if (!quiet) this.opts.audit?.({ type: "revoke", id: id2 });
+        return true;
+      }
+      /**
+       * Forgets grants a week past their deadline. An expired grant already refuses requests; it is
+       * kept that long so a paused sandbox that resumes (the router extends it) still has it.
+       */
+      sweep() {
+        const cutoff = this.now() - KEEP_EXPIRED_MS;
+        for (const g of [...this.grants.values()]) if (g.expiresAt <= cutoff) this.revoke(g.id, true);
+      }
+      /** Values for a grant's secrets: given ones as they are, references through `secrets`. */
+      async values(list) {
+        const out2 = /* @__PURE__ */ new Map();
+        const refs = list.filter((s2) => s2.value === void 0);
+        if (refs.length) {
+          if (!this.opts.secrets) throw new BrokerError(400, "this broker can't resolve references (no secret resolver); send values");
+          for (const s2 of refs) {
+            try {
+              this.opts.secrets.checkRef(s2.name, s2.ref);
+            } catch (err) {
+              throw new BrokerError(403, err instanceof Error ? err.message : String(err));
+            }
+          }
+          const got = await this.opts.secrets.resolve(refs.map((s2) => s2.ref));
+          for (const s2 of refs) {
+            const r = got.get(s2.ref);
+            if ("error" in r) throw new BrokerError(r.error.kind === "rate_limit" ? 429 : 424, `${s2.name} from 1Password (${s2.ref}): ${r.error.message}`);
+            out2.set(s2.name, r.value);
+          }
+        }
+        for (const s2 of list) if (s2.value !== void 0) out2.set(s2.name, s2.value);
+        return out2;
+      }
+      // ------------------------------------------------------------------ http
+      async handle(req, res) {
+        const path = req.url ?? "/";
+        if (path.startsWith("/g/")) return this.gateway(req, res, path);
+        if (path === "/healthz") return send3(res, 200, { ok: true });
+        if (!path.startsWith("/v1/")) return send3(res, 404, { error: "not found" });
+        if (!this.admin(req)) return send3(res, 401, { error: "admin token required" });
+        try {
+          if (req.method === "POST" && path === "/v1/grants") {
+            const body2 = await readJson(req);
+            return send3(res, 201, await this.grant(body2));
+          }
+          const m4 = /^\/v1\/grants\/([^/?]+)$/.exec(path);
+          if (m4) {
+            const id2 = decodeURIComponent(m4[1]);
+            if (req.method === "DELETE") {
+              this.revoke(id2);
+              res.writeHead(204).end();
+              return;
+            }
+            if (req.method === "PATCH") {
+              const body2 = await readJson(req);
+              if (typeof body2.expiresAt !== "number" || !Number.isFinite(body2.expiresAt)) throw new BrokerError(400, "expiresAt must be a time in ms");
+              if (!this.extend(id2, body2.expiresAt)) throw new BrokerError(404, `no grant ${id2}`);
+              return send3(res, 200, { id: id2, expiresAt: body2.expiresAt });
+            }
+          }
+          return send3(res, 404, { error: "not found" });
+        } catch (err) {
+          if (err instanceof BrokerError) return send3(res, err.status, { error: err.message });
+          throw err;
+        }
+      }
+      admin(req) {
+        const m4 = /^Bearer (.+)$/.exec(req.headers.authorization ?? "");
+        if (!m4) return false;
+        return timingSafeEqual2(Buffer.from(hash(m4[1]), "hex"), this.adminHash);
+      }
+      async gateway(req, res, path) {
+        const m4 = /^\/g\/([^/]+)\/([A-Za-z_][A-Za-z0-9_]*)(\/[^]*)?$/.exec(path);
+        const refuse = (status2, reason) => {
+          this.opts.audit?.({ type: "refused", reason, path: redact(path) });
+          req.resume();
+          send3(res, status2, { error: reason });
+        };
+        if (!m4) return refuse(404, "not a gateway path (/g/<grant>/<NAME>/\u2026)");
+        const id2 = this.byToken.get(hash(m4[1]));
+        const g = id2 === void 0 ? void 0 : this.grants.get(id2);
+        if (!g || g.expiresAt <= this.now()) return refuse(403, "unknown or expired grant");
+        const name = m4[2];
+        const s2 = g.secrets.get(name);
+        if (!s2) return refuse(404, `${name} isn't brokered for this sandbox`);
+        const value = (await this.values([s2])).get(name);
+        const rest = m4[3] ?? "/";
+        const host = s2.hosts[0];
+        const target2 = new URL(this.opts.upstream?.(host) ?? `https://${host}`);
+        const headers9 = {};
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (v === void 0 || HOP.has(k) || k.startsWith("x-forwarded-")) continue;
+          headers9[k] = v;
+        }
+        headers9["host"] = host;
+        headers9["accept-encoding"] = "identity";
+        headers9[s2.header.toLowerCase()] = headerValue(s2, value);
+        const swaps = [{ from: value, to: s2.placeholder }];
+        const open4 = target2.protocol === "http:" ? httpRequest2 : httpsRequest2;
+        const upstream = open4({
+          protocol: target2.protocol,
+          hostname: target2.hostname,
+          port: target2.port || void 0,
+          // `rest` is only ever a path on the fixed host: the URL above decides where it goes.
+          path: rest,
+          method: req.method,
+          headers: headers9,
+          servername: host
+        });
+        await new Promise((resolve2) => {
+          upstream.on("response", (up3) => {
+            const out2 = {};
+            for (const [k, v] of Object.entries(up3.headers)) {
+              if (v === void 0 || HOP.has(k) || k === "content-length") continue;
+              out2[k] = Array.isArray(v) ? v.map((x) => scrubText(x, swaps)) : scrubText(v, swaps);
+            }
+            res.writeHead(up3.statusCode ?? 502, up3.statusMessage, out2);
+            up3.pipe(scrubStream(swaps)).pipe(res);
+            res.on("close", resolve2);
+            this.opts.audit?.({ type: "request", id: g.id, name, host, method: req.method ?? "GET", path: rest.split("?")[0], status: up3.statusCode ?? 0 });
+          });
+          upstream.on("error", (err) => {
+            if (!res.headersSent) sendJson(res, 502, { error: `upstream ${host}: ${err.message}` });
+            else res.destroy();
+            resolve2();
+          });
+          req.pipe(upstream);
+        });
+      }
+    };
+    BrokerError = class extends Error {
+      constructor(status2, message) {
+        super(message);
+        this.status = status2;
+      }
+      status;
+    };
+    LocalBrokerClient = class {
+      constructor(broker) {
+        this.broker = broker;
+      }
+      broker;
+      get url() {
+        return this.broker.url;
+      }
+      get resolves() {
+        return this.broker.resolves;
+      }
+      grant(req) {
+        return this.broker.grant(req).then(({ token: token5 }) => ({ token: token5 }));
+      }
+      async extend(id2, expiresAt) {
+        this.broker.extend(id2, expiresAt);
+      }
+      async revoke(id2) {
+        this.broker.revoke(id2);
+      }
+    };
   }
 });
 
@@ -36078,10 +36931,10 @@ var require_util = __commonJS({
     var codegen_1 = require_codegen();
     var code_1 = require_code();
     function toHash(arr) {
-      const hash = {};
+      const hash2 = {};
       for (const item of arr)
-        hash[item] = true;
-      return hash;
+        hash2[item] = true;
+      return hash2;
     }
     exports.toHash = toHash;
     function alwaysValidSchema(it, schema) {
@@ -40127,8 +40980,8 @@ var require_multipleOf = __commonJS({
         const { gen, data: data3, schemaCode, it } = cxt;
         const prec = it.opts.multipleOfPrecision;
         const res = gen.let("res");
-        const invalid = prec ? (0, codegen_1._)`Math.abs(Math.round(${res}) - ${res}) > 1e-${prec}` : (0, codegen_1._)`${res} !== parseInt(${res})`;
-        cxt.fail$data((0, codegen_1._)`(${schemaCode} === 0 || (${res} = ${data3}/${schemaCode}, ${invalid}))`);
+        const invalid2 = prec ? (0, codegen_1._)`Math.abs(Math.round(${res}) - ${res}) > 1e-${prec}` : (0, codegen_1._)`${res} !== parseInt(${res})`;
+        cxt.fail$data((0, codegen_1._)`(${schemaCode} === 0 || (${res} = ${data3}/${schemaCode}, ${invalid2}))`);
       }
     };
     exports.default = def;
@@ -42347,7 +43200,7 @@ var init_ajv_provider = __esm({
 
 // ../node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/server.js
 var ExperimentalServerTasks;
-var init_server = __esm({
+var init_server2 = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/server.js"() {
     init_types6();
     ExperimentalServerTasks = class {
@@ -42605,13 +43458,13 @@ var init_helpers = __esm({
 
 // ../node_modules/@modelcontextprotocol/sdk/dist/esm/server/index.js
 var Server;
-var init_server2 = __esm({
+var init_server3 = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/server/index.js"() {
     init_protocol();
     init_types6();
     init_ajv_provider();
     init_zod_compat();
-    init_server();
+    init_server2();
     init_helpers();
     Server = class extends Protocol {
       /**
@@ -43197,7 +44050,7 @@ function createCompletionResult(suggestions) {
 var McpServer, EMPTY_OBJECT_JSON_SCHEMA, EMPTY_COMPLETION_RESULT;
 var init_mcp = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js"() {
-    init_server2();
+    init_server3();
     init_zod_compat();
     init_zod_json_schema_compat();
     init_types6();
@@ -44069,8 +44922,8 @@ var init_stdio2 = __esm({
 });
 
 // ../src/mcp/server.ts
-var server_exports = {};
-__export(server_exports, {
+var server_exports2 = {};
+__export(server_exports2, {
   createMcpServer: () => createMcpServer,
   serveMcpStdio: () => serveMcpStdio
 });
@@ -44341,7 +45194,7 @@ async function serveMcpStdio(router2) {
   await createMcpServer(router2).connect(new StdioServerTransport2());
 }
 var text4, failure, envSchema, sandboxSpec, step, DEFAULT_WAIT_SEC, waitSec;
-var init_server3 = __esm({
+var init_server4 = __esm({
   "../src/mcp/server.ts"() {
     "use strict";
     init_version();
@@ -44367,6 +45220,20 @@ var init_server3 = __esm({
       memoryMiB: external_exports.number().int().positive().optional(),
       env: envSchema,
       envFrom: external_exports.array(external_exports.object({ onepassword: external_exports.object({ environment: external_exports.string().min(1).describe("1Password Environment id") }) })).optional().describe("Start from every variable of these 1Password Environments; env overrides them"),
+      secrets: external_exports.record(
+        external_exports.object({
+          ref: external_exports.string().describe("1Password reference, op://vault/item/field"),
+          preset: external_exports.string().optional().describe("A known service: openai, anthropic, groq, huggingface, gemini, github"),
+          hosts: external_exports.array(external_exports.string()).optional().describe("Hosts the value may be sent to, without a preset"),
+          header: external_exports.string().optional(),
+          format: external_exports.string().optional().describe("Header value with {value} where the secret goes, e.g. Bearer {value}"),
+          baseUrlEnv: external_exports.string().optional().describe("Variable that points the service's SDK at another base URL"),
+          baseUrlPath: external_exports.string().optional()
+        }).strict()
+      ).optional().describe(
+        "Brokered secrets, by variable name: the sandbox gets a placeholder and the value is added on the way out to the bound hosts only, so code in the box never sees it. References only. Keys in env are injected as before; one sandbox can use both"
+      ),
+      minSecretProtection: external_exports.enum(["brokered", "sealed", "native"]).optional().describe("Weakest protection for secrets: brokered (placeholder in the box) < sealed (box can reach only the broker) < native (provider adds it)"),
       needs: external_exports.array(external_exports.enum(["ports", "pause", "customImage", "gpu", "snapshot", "fileList", "extendTimeout"])).optional(),
       providers: external_exports.array(external_exports.string()).optional().describe("Only these provider ids"),
       strategy: external_exports.string().optional().describe("Routing strategy from list_strategies (default: the configured one)"),
@@ -44697,7 +45564,7 @@ async function connectRouter(opts = {}) {
 init_errors2();
 init_sandbox();
 import { spawn as spawn4 } from "node:child_process";
-import { createHash as createHash17, randomBytes as randomBytes11 } from "node:crypto";
+import { createHash as createHash17, randomBytes as randomBytes12 } from "node:crypto";
 import { mkdir as mkdir4 } from "node:fs/promises";
 var sha2563 = (b) => createHash17("sha256").update(b).digest("hex");
 function local(cmd, args, opts = {}) {
@@ -44732,7 +45599,7 @@ async function pushDir(sbx2, dir, opts = {}) {
   const max = opts.maxBytes ?? 512 * 1024 * 1024;
   if (archive.byteLength > max) throw new SandboxRouterError("invalid", `${dir} packs to ${archive.byteLength} bytes, over the ${max}-byte limit`);
   const size = opts.partBytes ?? MAX_BODY_BYTES;
-  const scratch = `/tmp/sbr-xfer/${randomBytes11(6).toString("hex")}`;
+  const scratch = `/tmp/sbr-xfer/${randomBytes12(6).toString("hex")}`;
   const parts = Math.max(1, Math.ceil(archive.byteLength / size));
   try {
     for (let i = 0; i < parts; i++) {
@@ -44754,7 +45621,7 @@ async function pullPaths(sbx2, paths, outDir, opts = {}) {
   if (!paths.length) throw new SandboxRouterError("invalid", "name at least one path to pull");
   const size = opts.partBytes ?? MAX_BODY_BYTES;
   const max = opts.maxBytes ?? 512 * 1024 * 1024;
-  const scratch = `/tmp/sbr-xfer/${randomBytes11(6).toString("hex")}`;
+  const scratch = `/tmp/sbr-xfer/${randomBytes12(6).toString("hex")}`;
   const patterns = paths.map((p) => p.replace(/[^A-Za-z0-9_.\-/*?[\]]/g, (c) => `\\${c}`)).join(" ");
   try {
     const listing = await must3(
@@ -44828,6 +45695,9 @@ Usage:
                                      their op:// references (never values); needs
                                      secrets.onepassword.allow in config
   sbr serve [--port 8787]            REST API; every 5 minutes it also resumes orphaned jobs
+  sbr broker [--port 7788] [--host 127.0.0.1] [--public-url <url>]
+                                     the brokered-secrets broker (docs/brokered-secrets.md); its
+                                     admin token is SBR_BROKER_TOKEN
   sbr mcp                            MCP server over stdio
   sbr --version                      the installed version
 
@@ -44844,6 +45714,10 @@ Spec flags:
   --env-from <id>   (repeatable) every variable of a 1Password Environment (--env overrides)
                     A value may be a 1Password reference: --env OPENAI_API_KEY=op://Dev/OpenAI/credential
                     An agent or MCP client needs secrets.onepassword.allow (docs/1password.md)
+  --secret NAME[:preset]=op://\u2026  (repeatable) brokered: the box gets a placeholder, the value is
+                    added on the way out to the preset's hosts only. The preset is optional for
+                    variables it knows (OPENAI_API_KEY \u2192 openai). docs/brokered-secrets.md
+  --min-protection <level>  brokered|sealed|native: weakest protection for --secret keys
   --needs <cap>     ports|pause|customImage|gpu|snapshot|fileList|extendTimeout
   --strategy <name> how to rank providers (see sbr strategies)
   --min-isolation <level>  container|gvisor|microvm|vm; weaker or unknown is skipped
@@ -44887,6 +45761,10 @@ var { values, positionals } = parseOrExit(() => parseArgs({
     timeout: { type: "string" },
     env: { type: "string", multiple: true },
     "env-from": { type: "string", multiple: true },
+    secret: { type: "string", multiple: true },
+    "min-protection": { type: "string" },
+    host: { type: "string" },
+    "public-url": { type: "string" },
     needs: { type: "string", multiple: true },
     strategy: { type: "string" },
     "min-isolation": { type: "string" },
@@ -44920,6 +45798,17 @@ var kv = (list) => Object.fromEntries(
     return [s2.slice(0, i), s2.slice(i + 1)];
   })
 );
+function secretFlags(list) {
+  if (!list?.length) return void 0;
+  const out2 = {};
+  for (const s2 of list) {
+    const i = s2.indexOf("=");
+    if (i < 1) throw new Error(`expected --secret NAME[:preset]=op://\u2026, got "${s2}"`);
+    const [name, preset] = s2.slice(0, i).split(":", 2);
+    out2[name] = { ref: s2.slice(i + 1), ...preset ? { preset } : {} };
+  }
+  return out2;
+}
 function spec() {
   return {
     providers: values.provider,
@@ -44931,6 +45820,9 @@ function spec() {
     timeoutSec: values.timeout ? Number(values.timeout) : void 0,
     env: values.env ? kv(values.env) : void 0,
     envFrom: values["env-from"]?.map((environment) => ({ onepassword: { environment } })),
+    secrets: secretFlags(values.secret),
+    // The router refuses a level it doesn't know.
+    minSecretProtection: values["min-protection"],
     needs: values.needs,
     strategy: values.strategy,
     avoid: values.avoid,
@@ -45203,9 +46095,9 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
       return 0;
     case "serve": {
       const local2 = localOnly(router2, "serve");
-      const { createServer: createServer2 } = await Promise.resolve().then(() => (init_http(), http_exports));
+      const { createServer: createServer3 } = await Promise.resolve().then(() => (init_http(), http_exports));
       const port = Number(values.port ?? process.env["PORT"] ?? 8787);
-      const server2 = createServer2(local2);
+      const server2 = createServer3(local2);
       server2.listen(port, "127.0.0.1", () => console.error(`sbr REST API on http://127.0.0.1:${port}/v1`));
       const sweep = async () => {
         await local2.sweep({ remote: true }).catch((e) => console.error(`[sbr] sweep: ${e.message}`));
@@ -45216,9 +46108,26 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
       await new Promise(() => void 0);
       return 0;
     }
+    case "broker": {
+      const local2 = localOnly(router2, "broker");
+      const token5 = process.env["SBR_BROKER_TOKEN"];
+      if (!token5) throw new SandboxRouterError("invalid", "set SBR_BROKER_TOKEN (at least 16 characters): the router sends it to ask for grants");
+      const { Broker: Broker2 } = await Promise.resolve().then(() => (init_server(), server_exports));
+      const broker = new Broker2({
+        adminToken: token5,
+        // References are read here, with this machine's 1Password sign-in and allow list.
+        secrets: local2.secrets,
+        ...values["public-url"] ? { publicUrl: values["public-url"] } : {},
+        audit: (e) => console.error(JSON.stringify({ at: (/* @__PURE__ */ new Date()).toISOString(), ...e }))
+      });
+      const url6 = await broker.listen(Number(values.port ?? process.env["PORT"] ?? 7788), values.host ?? "127.0.0.1");
+      console.error(`sbr broker on ${url6} (gateway /g/\u2026, admin /v1/grants)`);
+      await new Promise(() => void 0);
+      return 0;
+    }
     case "mcp": {
       const local2 = localOnly(router2, "mcp");
-      const { serveMcpStdio: serveMcpStdio2 } = await Promise.resolve().then(() => (init_server3(), server_exports));
+      const { serveMcpStdio: serveMcpStdio2 } = await Promise.resolve().then(() => (init_server4(), server_exports2));
       await serveMcpStdio2(local2);
       await new Promise(() => void 0);
       return 0;

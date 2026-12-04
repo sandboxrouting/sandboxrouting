@@ -722,6 +722,18 @@ whether output is masked. With `allow` unset, an MCP client is warned once and t
 resolved: any reference the sign-in can read. `secrets.onepassword.requireAllow: true` refuses
 those requests until `allow` is set. See [docs/1password.md](docs/1password.md#security).
 
+**Brokered secrets** keep a key out of the sandbox altogether: the box gets a placeholder, and the
+provider (E2B, Vercel) or the router's broker adds the value to requests to the bound hosts only.
+Opt-in per key, so one sandbox can mix brokered and injected keys:
+
+```bash
+sbr broker --host 0.0.0.0 &                      # SBR_BROKER_TOKEN set; config secrets.broker.url
+sbr run --secret OPENAI_API_KEY=op://Sandbox/OpenAI/credential --min-protection sealed -- python3 agent.py
+```
+
+`minSecretProtection` (`brokered`, `sealed`, `native`) skips providers that can't keep a key
+that well. See [docs/brokered-secrets.md](docs/brokered-secrets.md).
+
 `activeCpuShare`, the expected busy share of the vCPUs used to rank providers that bill only
 active CPU (default 0.3). A provider's `pricing` override takes `vcpuSecondUsd`,
 `gibSecondUsd`, `sandboxSecondUsd`, `billing` (`"wall"` or `"active-cpu"`) and

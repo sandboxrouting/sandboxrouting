@@ -160,4 +160,9 @@ export interface PolicyInput {
   ctxFor(adapter: ProviderAdapter): ProviderContext;
   /** Remaining free credit the providers reported themselves, when they can. */
   reported?: Record<string, { remainingFreeUsd?: number }>;
+  /**
+   * What brokered secrets (`spec.secretBindings`) can use here: a broker for the gateway, and
+   * whether providers may inject natively. Absent: no broker, native allowed.
+   */
+  secretCaps?: { broker: boolean; nativeAllowed: boolean; noBroker?: string };
 }

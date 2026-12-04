@@ -12,7 +12,7 @@
 //   // Work that survives a box dying or running out: see docs/routing.md.
 //   await router.jobs.run({ steps: [{ run: "make" }, { run: "make test" }] });
 
-export { SandboxRouter, createRouter, checkCallerSpec, type RouterOptions, type CreateOptions, type ProviderStatus, type SandboxView, type StrategyInfo } from "./core/router.js";
+export { SandboxRouter, createRouter, checkCallerSpec, SECRETS_KEY, SECRET_PROTECTION_KEY, type RouterOptions, type CreateOptions, type ProviderStatus, type SandboxView, type StrategyInfo } from "./core/router.js";
 export { Sandbox } from "./core/sandbox.js";
 export type { RouterApi, SandboxHandle } from "./core/api.js";
 export { connectRouter, RemoteRouter, RemoteSandbox, type ConnectOptions } from "./client/remote.js";
@@ -48,7 +48,10 @@ export { FileCheckpointStore, MemoryCheckpointStore } from "./core/jobs/checkpoi
 export { moveSandbox } from "./core/jobs/move.js";
 export type * from "./core/jobs/types.js";
 export type * from "./core/types.js";
-export { ISOLATION_STRENGTH, SANDBOX_OS } from "./core/types.js";
+export { ISOLATION_STRENGTH, SANDBOX_OS, SECRET_PROTECTION_STRENGTH } from "./core/types.js";
+export { SECRET_PRESETS, SECRET_PROTECTIONS, normalizeSecrets, planSecrets, type Binding, type SecretPreset, type SecretPlan, type Delivery } from "./core/secrets/bindings.js";
+export { Broker, LocalBrokerClient, type BrokerOptions, type AuditEvent } from "./broker/server.js";
+export { HttpBrokerClient, type BrokerClient, type GrantRequest, type GrantSecret, type HttpBrokerOptions } from "./broker/client.js";
 export { defineProvider } from "./providers/util.js";
 export * from "./providers/index.js";
 export { createServer } from "./server/http.js";

@@ -33,6 +33,9 @@ before the provider call and puts that plaintext in the sandbox's environment (o
 or a job step's). Anything running in the box, including the agent, can read it: `printenv`, a
 file, an outbound request. Keys in that vault should be able to do only what the sandbox must do.
 A key that can spend money, read your mail, or administer a cloud account does not belong there.
+To keep a key out of the box, broker it instead: `secrets` in place of `env` (`--secret` in
+place of `--env`) gives the box a placeholder, and the value is added to requests to the bound
+hosts outside it. See [brokered-secrets.md](brokered-secrets.md).
 
 **Without `allow`, an agent can ask for anything the sign-in can read.** `secrets.onepassword.allow`
 is a list of patterns, for example `["op://Sandbox/*"]`. `*` matches anything and the match

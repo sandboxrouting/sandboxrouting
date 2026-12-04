@@ -4,7 +4,7 @@
 // back to the provider that owns it. Jobs (router.jobs) build on it to move work between boxes.
 
 import { join } from "node:path";
-import { ISOLATION_STRENGTH, SANDBOX_OS, type CreatedSandbox, type ProviderAdapter, type ProviderContext, type ProviderUsage, type ResolvedSpec, type SandboxSpec } from "./types.js";
+import { ISOLATION_STRENGTH, SANDBOX_OS, SECRET_PROTECTION_STRENGTH, type CreatedSandbox, type NativeSecret, type ProviderAdapter, type ProviderContext, type ProviderUsage, type ResolvedSpec, type SandboxSpec } from "./types.js";
 import { parseConfig, strategyNameFor, type RouterConfig } from "./config.js";
 import { defaultHome, FileLedger, MemoryLedger, newSandboxId, type HealthSample, type Ledger, type LedgerData, type MarkKind } from "./ledger.js";
 import { classify, NoProviderAvailableError, SandboxRouterError, type RouteAttempt } from "./errors.js";
@@ -22,7 +22,9 @@ import { FileCheckpointStore, MemoryCheckpointStore } from "./jobs/checkpoint.js
 import { moveSandbox } from "./jobs/move.js";
 import type { RouterApi } from "./api.js";
 import { JobManager } from "./jobs/manager.js";
-import { hasSecretRefs, onePasswordResolver, Secrets } from "./secrets/index.js";
+import { hasSecretRefs, isSecretRef, onePasswordResolver, Secrets } from "./secrets/index.js";
+import { autoBrokerEnv, normalizeSecrets, planSecrets, SECRET_PRESETS, SECRET_PROTECTIONS, type Binding, type SecretPreset, type SecretPlan } from "./secrets/bindings.js";
+import { HttpBrokerClient, type BrokerClient, type GrantSecret } from "../broker/client.js";
 import { packageVersion } from "../version.js";
 
 export interface RouterOptions {
@@ -62,12 +64,23 @@ export interface RouterOptions {
    * environment (the 1Password CLI, or its SDK with OP_SERVICE_ACCOUNT_TOKEN).
    */
   secrets?: Secrets;
+  /**
+   * The broker that carries brokered secrets (`spec.secrets`) for providers that don't inject them
+   * natively. Default: from config `secrets.broker.url` with the admin token in SBR_BROKER_TOKEN.
+   */
+  broker?: BrokerClient;
 }
 
 /** The router's own metadata namespace: keys it sets. A caller's request may not use it (`checkCallerSpec`). */
 export const ROUTER_METADATA_PREFIX = "sandboxrouting.";
 export const OWNER_KEY = "sandboxrouting.owner";
 export const IDEMPOTENCY_KEY = "sandboxrouting.idempotency";
+/** Brokered secrets on a sandbox: their names, how well they are kept, and whether the broker holds a grant. */
+export const SECRETS_KEY = "sandboxrouting.secrets";
+export const SECRET_PROTECTION_KEY = "sandboxrouting.secretProtection";
+export const BROKER_KEY = "sandboxrouting.broker";
+/** A grant outlives its sandbox's deadline by this much, for clocks that disagree. */
+const GRANT_SLACK_MS = 60_000;
 /** How long an idempotency key keeps answering with the sandbox it made. */
 export const IDEMPOTENCY_WINDOW_MS = 24 * 3600_000;
 const IDEMPOTENCY_KEY_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
@@ -88,6 +101,13 @@ export interface CreateOptions {
  */
 export function checkCallerSpec(spec: unknown): void {
   if (!spec || typeof spec !== "object") return;
+  const secrets = (spec as { secrets?: unknown }).secrets;
+  if (secrets && typeof secrets === "object") {
+    for (const [k, v] of Object.entries(secrets)) {
+      // A value sent over the wire is a value someone typed into a request: references only.
+      if (v && typeof v === "object" && "value" in v) throw new SandboxRouterError("invalid", `secrets.${k}: give a reference (ref: "op://…"), not a value`);
+    }
+  }
   const metadata = (spec as { metadata?: unknown }).metadata;
   if (metadata === undefined) return;
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) throw new SandboxRouterError("invalid", "metadata must be an object of strings");
@@ -168,6 +188,11 @@ export class SandboxRouter implements RouterApi {
   private readonly compactAfterMs: number;
   /** Secret references: resolved at the last moment, masked in command output. */
   readonly secrets: Secrets;
+  /** Carries brokered secrets for providers that don't inject them. */
+  readonly broker?: BrokerClient;
+  /** Why there is no broker, when config asked for one. */
+  private readonly brokerProblem?: string;
+  private readonly presets: Record<string, SecretPreset>;
 
   constructor(opts: RouterOptions = {}) {
     this.config = parseConfig(opts.config ?? {});
@@ -193,6 +218,19 @@ export class SandboxRouter implements RouterApi {
         cacheTtlMs: sc.onepassword.cacheTtlSec * 1000,
         now: this.now,
       });
+    this.presets = { ...SECRET_PRESETS, ...(sc.broker.presets as Record<string, SecretPreset>) };
+    if (opts.broker) this.broker = opts.broker;
+    else if (sc.broker.url) {
+      const token = this.env["SBR_BROKER_TOKEN"];
+      if (token) {
+        this.broker = new HttpBrokerClient({
+          url: sc.broker.url,
+          ...(sc.broker.adminUrl ? { adminUrl: sc.broker.adminUrl } : {}),
+          token,
+          resolves: sc.broker.resolve === "broker",
+        });
+      } else this.brokerProblem = "secrets.broker.url is set, but SBR_BROKER_TOKEN (its admin token) isn't";
+    }
     this.registry = new StrategyRegistry();
     for (const s of opts.strategies ?? []) this.registry.register(s);
     for (const p of opts.providers ?? []) this.register(p);
@@ -277,28 +315,147 @@ export class SandboxRouter implements RouterApi {
     if (spec.os !== undefined && !SANDBOX_OS.includes(spec.os)) {
       throw new SandboxRouterError("invalid", `os "${spec.os}" is not one of ${SANDBOX_OS.join(", ")}`);
     }
+    if (spec.minSecretProtection !== undefined && !SECRET_PROTECTIONS.includes(spec.minSecretProtection)) {
+      throw new SandboxRouterError("invalid", `minSecretProtection "${spec.minSecretProtection}" is not one of ${SECRET_PROTECTIONS.join(", ")}`);
+    }
+    const op = this.config.secrets.onepassword;
+    let { env, secrets } = spec;
+    if (op.autoBroker) ({ env, secrets } = autoBrokerEnv(env, secrets, this.presets));
+    if (op.brokerOnly) {
+      const injected = Object.entries(env ?? {}).find(([, v]) => isSecretRef(v));
+      if (injected) throw new SandboxRouterError("invalid", `${injected[0]}: references go in secrets here, not env (secrets.onepassword.brokerOnly)`);
+      if (spec.envFrom?.length) throw new SandboxRouterError("invalid", "envFrom puts values in the box; it is off here (secrets.onepassword.brokerOnly)");
+    }
+    const bindings = normalizeSecrets(secrets, this.presets);
+    for (const b of bindings) {
+      if (env && Object.hasOwn(env, b.name)) throw new SandboxRouterError("invalid", `${b.name} is in both env and secrets; give it once`);
+      if (b.baseUrlEnv && env && Object.hasOwn(env, b.baseUrlEnv)) throw new SandboxRouterError("invalid", `secrets.${b.name} sets ${b.baseUrlEnv}, which env also sets`);
+    }
     const d = this.config.defaults;
-    return {
+    const out: ResolvedSpec = {
       ...spec,
       cpu: spec.cpu ?? d.cpu ?? 0,
       memoryMiB: spec.memoryMiB ?? d.memoryMiB ?? 0,
       timeoutSec: spec.timeoutSec ?? d.timeoutSec,
-      env: spec.env ?? {},
+      env: env ?? {},
       metadata: spec.metadata ?? {},
+    };
+    delete out.secrets;
+    if (bindings.length) out.secretBindings = bindings;
+    return out;
+  }
+
+  /** What brokered secrets can use on this router, for routing. */
+  private secretCaps(): { broker: boolean; nativeAllowed: boolean; noBroker?: string } {
+    return {
+      broker: this.broker !== undefined,
+      nativeAllowed: this.config.secrets.broker.nativeInjection,
+      ...(this.brokerProblem ? { noBroker: this.brokerProblem } : {}),
     };
   }
 
+  /** How `adapter` would carry `spec`'s brokered secrets (routing already checked it can). */
+  private secretPlan(spec: ResolvedSpec, adapter: ProviderAdapter): SecretPlan | undefined {
+    const bindings = spec.secretBindings;
+    if (!bindings?.length) return undefined;
+    const min = spec.minSecretProtection ?? this.config.secrets.broker.minProtection;
+    const override = this.config.providers[adapter.info.id]?.secretProtection;
+    const sp = planSecrets(adapter, bindings, {
+      ...this.secretCaps(),
+      seal: SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed,
+      ...(override ? { override } : {}),
+    });
+    if ("reason" in sp) throw new SandboxRouterError("invalid", `${adapter.info.id}: ${sp.reason}`);
+    return sp;
+  }
+
   /** Per-provider resolution: fills the provider's default size and native template. */
-  private resolveFor(spec: ResolvedSpec, adapter: ProviderAdapter, id: string): ResolvedSpec {
+  private resolveFor(spec: ResolvedSpec, adapter: ProviderAdapter, id: string, sp?: SecretPlan): ResolvedSpec {
     const pricing = adapter.info.pricing;
-    return {
+    const secretMeta: Record<string, string> = sp
+      ? {
+          [SECRETS_KEY]: Object.keys(sp.levels).join(","),
+          [SECRET_PROTECTION_KEY]: sp.level,
+          ...(Object.values(sp.delivery).includes("gateway") ? { [BROKER_KEY]: "1" } : {}),
+        }
+      : {};
+    const out: ResolvedSpec = {
       ...spec,
       cpu: spec.cpu || pricing.defaultCpu,
       memoryMiB: spec.memoryMiB || pricing.defaultMemoryMiB,
       nativeTemplate: spec.template?.[adapter.info.id],
       // The router's own keys and the stamp go last: a request can't set them.
-      metadata: { ...spec.metadata, ...this.stamp, ...(this.owner ? { [OWNER_KEY]: this.owner.tag } : {}), "sandboxrouting.id": id },
+      metadata: { ...spec.metadata, ...this.stamp, ...(this.owner ? { [OWNER_KEY]: this.owner.tag } : {}), ...secretMeta, "sandboxrouting.id": id },
     };
+    delete out.secretBindings;
+    return out;
+  }
+
+  /**
+   * Puts brokered secrets in a provider's spec: each variable holds its placeholder; native ones
+   * go to the adapter resolved, gateway ones get a grant on the broker and their base-URL
+   * variable pointing at it. Returns whether a grant was made (so a failed create revokes it).
+   */
+  private async applySecrets(spec: ResolvedSpec, bindings: Binding[], sp: SecretPlan, id: string, values: () => Promise<Map<string, string>>): Promise<boolean> {
+    const env = { ...spec.env };
+    const native: NativeSecret[] = [];
+    const gateway: Binding[] = [];
+    for (const b of bindings) {
+      env[b.name] = b.placeholder;
+      if (sp.delivery[b.name] === "native") {
+        const value = (await values()).get(b.name)!;
+        native.push({ name: b.name, value, hosts: b.hosts, header: b.header, headerValue: b.format.split("{value}").join(value), placeholder: b.placeholder });
+      } else gateway.push(b);
+    }
+    if (native.length) spec.nativeSecrets = native;
+    let granted = false;
+    if (gateway.length) {
+      const broker = this.broker!;
+      const byRouter = !broker.resolves || this.config.secrets.broker.resolve === "router";
+      const vals = byRouter || gateway.some((b) => b.value !== undefined) ? await values() : undefined;
+      const secrets: GrantSecret[] = gateway.map((b) => ({
+        name: b.name,
+        ...(b.ref !== undefined && !byRouter ? { ref: b.ref } : { value: vals!.get(b.name)! }),
+        hosts: b.hosts,
+        header: b.header,
+        format: b.format,
+        placeholder: b.placeholder,
+      }));
+      const { token } = await broker.grant({ id, expiresAt: this.now() + spec.timeoutSec * 1000 + GRANT_SLACK_MS, secrets });
+      granted = true;
+      for (const b of gateway) env[b.baseUrlEnv!] = `${broker.url}/g/${token}/${b.name}${b.baseUrlPath}`;
+      if (sp.level === "sealed") spec.egressAllow = [new URL(broker.url).origin];
+    }
+    spec.env = env;
+    return granted;
+  }
+
+  /** Brokered secrets' values by variable: references resolved (allow list checked), given values as they are. */
+  private async bindingValues(bindings: Binding[]): Promise<Map<string, string>> {
+    const refs = Object.fromEntries(bindings.filter((b) => b.ref !== undefined).map((b) => [b.name, b.ref!]));
+    const got = Object.keys(refs).length ? await this.secrets.callerEnv(refs) : {};
+    const out = new Map<string, string>();
+    for (const b of bindings) {
+      if (b.value !== undefined) {
+        this.secrets.learn(b.value);
+        out.set(b.name, b.value);
+      } else out.set(b.name, got[b.name]!);
+    }
+    return out;
+  }
+
+  /** Revokes a sandbox's grant, if it has one. Best effort: a grant also lapses at its deadline. */
+  private async revokeGrant(rec: SandboxRecord | undefined): Promise<void> {
+    if (!rec || rec.metadata[BROKER_KEY] !== "1" || !this.broker) return;
+    await this.broker.revoke(rec.id).catch((err) => process.emitWarning(`sandboxrouting: revoking ${rec.id}'s broker grant failed: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
+  /** Moves a sandbox's grant to its new deadline, if it has one. */
+  private async extendGrant(rec: SandboxRecord | undefined): Promise<void> {
+    if (!rec || rec.metadata[BROKER_KEY] !== "1" || !this.broker || !("expiresAt" in rec) || !rec.expiresAt) return;
+    await this.broker
+      .extend(rec.id, Date.parse(rec.expiresAt) + GRANT_SLACK_MS)
+      .catch((err) => process.emitWarning(`sandboxrouting: extending ${rec.id}'s broker grant failed: ${err instanceof Error ? err.message : String(err)}`));
   }
 
   /** Whether this router may see a sandbox (its `owner` option). */
@@ -324,6 +481,7 @@ export class SandboxRouter implements RouterApi {
       now: this.now(),
       ctxFor: (a) => this.ctxFor(a),
       reported: Object.fromEntries([...this.usageCache].map(([k, v]) => [k, v.usage])),
+      secretCaps: this.secretCaps(),
     };
   }
 
@@ -353,11 +511,18 @@ export class SandboxRouter implements RouterApi {
       resolved.env = await this.secrets.callerEnv(resolved.env, resolved.envFrom);
     }
     delete resolved.envFrom;
+    // Brokered secrets: references are checked against the allow list now, even where the broker
+    // will be the one to read them; values are read once, and only if a provider needs them here.
+    const bindings = resolved.secretBindings ?? [];
+    if (first.ordered.length) for (const b of bindings) if (b.ref !== undefined) this.secrets.checkRef(b.name, b.ref);
+    let valuesP: Promise<Map<string, string>> | undefined;
+    const values = () => (valuesP ??= this.bindingValues(bindings));
 
     for (const entry of first.ordered) {
       const adapter = this.adapter(entry.provider);
       const id = newSandboxId();
-      const forProvider = this.resolveFor(resolved, adapter, id);
+      const sp = this.secretPlan(resolved, adapter);
+      const forProvider = this.resolveFor(resolved, adapter, id, sp);
 
       // Reserve under the lock: re-check this provider on fresh data so two callers can't both
       // take the last free slot or the last of a budget. A request planned as free never
@@ -398,11 +563,26 @@ export class SandboxRouter implements RouterApi {
         continue;
       }
 
+      let granted = false;
+      if (sp) {
+        try {
+          granted = await this.applySecrets(forProvider, bindings, sp, id, values);
+        } catch (err) {
+          // Not this provider's failure: a reference that can't be read, or the broker refusing.
+          await this.ledger.update((data) => {
+            const rec = data.sandboxes[id];
+            if (rec?.state === "creating") data.sandboxes[id] = transition(rec, { type: "createFailed", error: `brokered secrets: ${err instanceof Error ? err.message : String(err)}` }, this.now());
+          });
+          throw err;
+        }
+      }
+
       const started = this.now();
       let made: CreatedSandbox;
       try {
         made = await adapter.create(forProvider, await this.contextFor(adapter));
       } catch (raw) {
+        if (granted) await this.broker!.revoke(id).catch(() => undefined);
         const err = classify(raw, entry.provider);
         // One write for the failed record and its sample or mark: a refused probe of a half-open
         // free tier and the mark that renews it land together, so no plan sees the tier half-open
@@ -451,6 +631,7 @@ export class SandboxRouter implements RouterApi {
       }
       const error = `created ${made.providerSandboxId}, but ${problem}`;
       await this.discard(adapter, id, made.providerSandboxId, error);
+      if (granted) await this.broker!.revoke(id).catch(() => undefined);
       // Nothing to wait for: the next candidate, or a retry, may work at once.
       attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: error.slice(0, 300), until: this.now() });
     }
@@ -621,10 +802,12 @@ export class SandboxRouter implements RouterApi {
 
   /** Records a kill: a running or paused sandbox becomes stopped ("killed"); any other stays as it is. */
   async recordKill(id: string): Promise<void> {
-    await this.ledger.update((data) => {
+    const rec = await this.ledger.update((data) => {
       const rec = data.sandboxes[id];
       if (rec?.state === "running" || rec?.state === "paused") data.sandboxes[id] = transition(rec, { type: "stopped", reason: "killed" }, this.now());
+      return rec;
     });
+    await this.revokeGrant(rec);
   }
 
   /**
@@ -644,6 +827,9 @@ export class SandboxRouter implements RouterApi {
       if (problem) throw new SandboxRouterError("quota", `can't keep ${id} for ${timeoutSec} s: ${problem}`, rec.provider);
       data.sandboxes[id] = transition(rec, { type: "timeoutSet", timeoutSec }, now);
       return Date.parse(rec.expiresAt);
+    }).then(async (old) => {
+      await this.extendGrant((await this.ledger.read()).sandboxes[id]);
+      return old;
     });
   }
 
@@ -671,6 +857,7 @@ export class SandboxRouter implements RouterApi {
       if (problem) throw new SandboxRouterError("quota", `can't resume ${id} for ${timeoutSec} s: ${problem}`, rec.provider);
       data.sandboxes[id] = transition(rec, { type: "resumed", timeoutSec }, now);
     });
+    await this.extendGrant((await this.ledger.read()).sandboxes[id]);
   }
 
   /** Undoes `reserveResume` when the provider didn't resume the sandbox. */

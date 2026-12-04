@@ -1,6 +1,7 @@
 # Brokered secrets: keeping keys out of the sandbox
 
-Status: plan (2026-12-04). Nothing is built. The provider research behind it is in
+Status: first slice built (2026-12-04), see [Built so far](#built-so-far); the rest is plan. User
+docs: [brokered-secrets.md](brokered-secrets.md). The provider research behind it is in
 [brokered-secrets-providers.md](brokered-secrets-providers.md) (one section per provider) and
 [brokered-secrets-providers.json](brokered-secrets-providers.json) (the same data, for code).
 
@@ -477,6 +478,32 @@ lockdown, InstaVM's "in-VM transparent proxy" and every low-confidence verdict g
 ## 5. Phases
 
 Sizes are rough: S is days, M is one to two weeks, L is several weeks.
+
+### Built so far
+
+A first slice across phases 1 to 3, enough to use end to end:
+
+- **Model and routing** (phase 1): `secrets` and `minSecretProtection` on `SandboxSpec`; bindings,
+  presets and the per-provider plan in `src/core/secrets/bindings.ts` (not `presets.ts`);
+  `secretInjection` and `egressLock` on `ProviderInfo` (in place of `broker` and `egress`); the
+  filter in `assess()` with its skip reasons; config `secrets.broker.*` (`nativeInjection` and
+  `resolve` are the names used for "allow native" and "who resolves"), `brokerOnly`,
+  `autoBroker`, `providers.<id>.secretProtection`; `checkCallerSpec` refuses values; `allow`
+  applies to bindings. Sealing happens only when a request asks for `sealed`.
+- **Native** (phase 2, two providers): E2B (`network.rules`, gated on `info.secretInjection` so its
+  clones never send it) and Vercel (`networkPolicy.allow` with header transforms). Request bodies
+  are tested against local servers; neither has been run against the live service yet.
+- **Broker, gateway mode** (phase 3): `src/broker/` (grants in memory, admin API, gateway with
+  header injection and response scrubbing, audit lines), `sbr broker`, and the router's grant on
+  create, extend on `setTimeout`/`resume`, revoke on kill and on a failed create.
+- **Docker sealed** (phase 3): an internal network with no host address and a socat relay to the
+  broker. The canary (`test/docker-sealed.test.ts`) runs on real containers: the key is absent
+  from the box, requests reach the service with it, responses come back scrubbed, and the
+  internet and the host's services are unreachable.
+
+Not built yet: the forward proxy, CA and SOCKS5 (phase 4); the hosted broker deployment and the
+`sbr://` store; egress locks for the other B adapters; native injection for the rest of wave 1;
+the provider-secret lifecycle of section 3.3; `sbr route` showing levels beyond skip reasons.
 
 ### Phase 0: confirm the ground (S–M)
 

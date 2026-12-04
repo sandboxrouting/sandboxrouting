@@ -9,7 +9,7 @@
 import { posix } from "node:path";
 import { gzipSync } from "node:zlib";
 import { defineProvider, http, httpJson, HttpError } from "./util.js";
-import type { ExecOptions, ExecResult, ProviderContext } from "../core/types.js";
+import type { ExecOptions, ExecResult, NativeSecret, ProviderContext } from "../core/types.js";
 
 const API = "https://vercel.com/api";
 /** A command with no timeout of its own still needs a deadline: the longest sandbox lifetime. */
@@ -208,6 +208,20 @@ export function tarGz(name: string, data: Uint8Array, mode = 0o644): Buffer {
 // conservative: Vercel bills CPU only while active.
 const HOBBY_USD = 5 * 0.128 + 420 * 0.0212;
 
+/**
+ * Brokered secrets as a network policy: each bound domain gets a rule that sets the header on the
+ * way out (Vercel's firewall terminates TLS, so the box only ever sees its placeholder). A custom
+ * policy denies domains it doesn't list, so `*` keeps everything else reachable as before.
+ */
+export function vercelSecretPolicy(secrets: NativeSecret[]): { allow: Record<string, { transform: { headers: Record<string, string> }[] }[]> } {
+  const byHost = new Map<string, Record<string, string>>();
+  for (const s of secrets) for (const h of s.hosts) byHost.set(h, { ...byHost.get(h), [s.header]: s.headerValue });
+  const allow: Record<string, { transform: { headers: Record<string, string> }[] }[]> = {};
+  for (const [h, headers] of byHost) allow[h] = [{ transform: [{ headers }] }];
+  allow["*"] ??= [];
+  return { allow };
+}
+
 export const vercelProvider = defineProvider({
   info: {
     id: "vercel",
@@ -235,6 +249,7 @@ export const vercelProvider = defineProvider({
       source: "https://vercel.com/docs/sandbox/pricing",
     },
     surfaces: { rest: "https://api.vercel.com (/v2/sandboxes)", sdk: ["@vercel/sandbox (npm)", "vercel (PyPI)"], cli: "sandbox" },
+    secretInjection: { source: "https://vercel.com/docs/sandbox/concepts/firewall", checked: "2026-12-04" },
   },
 
   isConfigured(ctx) {
@@ -257,6 +272,7 @@ export const vercelProvider = defineProvider({
         env: spec.env,
         tags: spec.metadata,
         persistent: false,
+        ...(spec.nativeSecrets?.length ? { networkPolicy: vercelSecretPolicy(spec.nativeSecrets) } : {}),
       },
     });
     remember(r.sandbox.name, r);

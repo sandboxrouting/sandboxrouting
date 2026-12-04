@@ -15,7 +15,7 @@ import { checkJobSpec } from "./core/jobs/state.js";
 import type { JobManagerApi, JobRunOptions, JobSpec, JobView, RunnerEvent, StepSpec } from "./core/jobs/types.js";
 import type { FreeStatus } from "./core/metering.js";
 import type { ProviderHealth } from "./core/routing/types.js";
-import type { Capability, Isolation, SandboxOS, SandboxSpec } from "./core/types.js";
+import type { Capability, Isolation, SandboxOS, SandboxSpec, SecretBindingSpec, SecretProtection } from "./core/types.js";
 
 const HELP = `sbr: one router for every sandbox provider, free tiers first
 
@@ -62,6 +62,9 @@ Usage:
                                      their op:// references (never values); needs
                                      secrets.onepassword.allow in config
   sbr serve [--port 8787]            REST API; every 5 minutes it also resumes orphaned jobs
+  sbr broker [--port 7788] [--host 127.0.0.1] [--public-url <url>]
+                                     the brokered-secrets broker (docs/brokered-secrets.md); its
+                                     admin token is SBR_BROKER_TOKEN
   sbr mcp                            MCP server over stdio
   sbr --version                      the installed version
 
@@ -78,6 +81,10 @@ Spec flags:
   --env-from <id>   (repeatable) every variable of a 1Password Environment (--env overrides)
                     A value may be a 1Password reference: --env OPENAI_API_KEY=op://Dev/OpenAI/credential
                     An agent or MCP client needs secrets.onepassword.allow (docs/1password.md)
+  --secret NAME[:preset]=op://…  (repeatable) brokered: the box gets a placeholder, the value is
+                    added on the way out to the preset's hosts only. The preset is optional for
+                    variables it knows (OPENAI_API_KEY → openai). docs/brokered-secrets.md
+  --min-protection <level>  brokered|sealed|native: weakest protection for --secret keys
   --needs <cap>     ports|pause|customImage|gpu|snapshot|fileList|extendTimeout
   --strategy <name> how to rank providers (see sbr strategies)
   --min-isolation <level>  container|gvisor|microvm|vm; weaker or unknown is skipped
@@ -125,6 +132,10 @@ const { values, positionals } = parseOrExit(() => parseArgs({
     timeout: { type: "string" },
     env: { type: "string", multiple: true },
     "env-from": { type: "string", multiple: true },
+    secret: { type: "string", multiple: true },
+    "min-protection": { type: "string" },
+    host: { type: "string" },
+    "public-url": { type: "string" },
     needs: { type: "string", multiple: true },
     strategy: { type: "string" },
     "min-isolation": { type: "string" },
@@ -162,6 +173,20 @@ const kv = (list: string[] | undefined) =>
     }),
   );
 
+/** `--secret NAME[:preset]=ref`. */
+function secretFlags(list: string[] | undefined): Record<string, SecretBindingSpec> | undefined {
+  if (!list?.length) return undefined;
+  const out: Record<string, SecretBindingSpec> = {};
+  for (const s of list) {
+    const i = s.indexOf("=");
+    if (i < 1) throw new Error(`expected --secret NAME[:preset]=op://…, got "${s}"`);
+    // Without a preset, the router picks the one whose SDKs read NAME.
+    const [name, preset] = s.slice(0, i).split(":", 2) as [string, string | undefined];
+    out[name] = { ref: s.slice(i + 1), ...(preset ? { preset } : {}) };
+  }
+  return out;
+}
+
 function spec(): SandboxSpec {
   return {
     providers: values.provider,
@@ -173,6 +198,9 @@ function spec(): SandboxSpec {
     timeoutSec: values.timeout ? Number(values.timeout) : undefined,
     env: values.env ? kv(values.env) : undefined,
     envFrom: values["env-from"]?.map((environment) => ({ onepassword: { environment } })),
+    secrets: secretFlags(values.secret),
+    // The router refuses a level it doesn't know.
+    minSecretProtection: values["min-protection"] as SecretProtection | undefined,
     needs: values.needs as Capability[] | undefined,
     strategy: values.strategy,
     avoid: values.avoid,
@@ -472,6 +500,23 @@ async function main(router: RouterApi): Promise<number> {
       };
       const timer = setInterval(() => void sweep(), 5 * 60_000);
       timer.unref();
+      await new Promise(() => undefined);
+      return 0;
+    }
+    case "broker": {
+      const local = localOnly(router, "broker");
+      const token = process.env["SBR_BROKER_TOKEN"];
+      if (!token) throw new SandboxRouterError("invalid", "set SBR_BROKER_TOKEN (at least 16 characters): the router sends it to ask for grants");
+      const { Broker } = await import("./broker/server.js");
+      const broker = new Broker({
+        adminToken: token,
+        // References are read here, with this machine's 1Password sign-in and allow list.
+        secrets: local.secrets,
+        ...(values["public-url"] ? { publicUrl: values["public-url"] } : {}),
+        audit: (e) => console.error(JSON.stringify({ at: new Date().toISOString(), ...e })),
+      });
+      const url = await broker.listen(Number(values.port ?? process.env["PORT"] ?? 7788), values.host ?? "127.0.0.1");
+      console.error(`sbr broker on ${url} (gateway /g/…, admin /v1/grants)`);
       await new Promise(() => undefined);
       return 0;
     }

@@ -47,6 +47,28 @@ const sandboxSpec = {
     .array(z.object({ onepassword: z.object({ environment: z.string().min(1).describe("1Password Environment id") }) }))
     .optional()
     .describe("Start from every variable of these 1Password Environments; env overrides them"),
+  secrets: z
+    .record(
+      z
+        .object({
+          ref: z.string().describe("1Password reference, op://vault/item/field"),
+          preset: z.string().optional().describe("A known service: openai, anthropic, groq, huggingface, gemini, github"),
+          hosts: z.array(z.string()).optional().describe("Hosts the value may be sent to, without a preset"),
+          header: z.string().optional(),
+          format: z.string().optional().describe("Header value with {value} where the secret goes, e.g. Bearer {value}"),
+          baseUrlEnv: z.string().optional().describe("Variable that points the service's SDK at another base URL"),
+          baseUrlPath: z.string().optional(),
+        })
+        .strict(),
+    )
+    .optional()
+    .describe(
+      "Brokered secrets, by variable name: the sandbox gets a placeholder and the value is added on the way out to the bound hosts only, so code in the box never sees it. References only. Keys in env are injected as before; one sandbox can use both",
+    ),
+  minSecretProtection: z
+    .enum(["brokered", "sealed", "native"])
+    .optional()
+    .describe("Weakest protection for secrets: brokered (placeholder in the box) < sealed (box can reach only the broker) < native (provider adds it)"),
   needs: z.array(z.enum(["ports", "pause", "customImage", "gpu", "snapshot", "fileList", "extendTimeout"])).optional(),
   providers: z.array(z.string()).optional().describe("Only these provider ids"),
   strategy: z.string().optional().describe("Routing strategy from list_strategies (default: the configured one)"),

@@ -1,6 +1,8 @@
 // The common contract every provider adapter implements, and the shapes the router,
 // SDK, REST API, CLI and MCP server all share. One definition; nothing else redefines these.
 
+import type { Binding } from "./secrets/bindings.js";
+
 /** What the caller asks for. Everything is optional; adapters map it to their own API. */
 export interface SandboxSpec {
   /**
@@ -23,6 +25,17 @@ export interface SandboxSpec {
   env?: Record<string, string>;
   /** Whole sets of variables to start from, e.g. a 1Password Environment. `env` overrides them. */
   envFrom?: EnvSource[];
+  /**
+   * Brokered secrets, by variable name: the sandbox gets a placeholder, and the provider (or the
+   * router's broker) puts the real value into requests to the bound hosts only. Opt-in, per key:
+   * a key here is brokered, a key in `env` is injected as before. See docs/brokered-secrets.md.
+   */
+  secrets?: Record<string, SecretBindingSpec>;
+  /**
+   * Weakest protection acceptable for `secrets` (default config `secrets.broker.minProtection`,
+   * else `brokered`). Providers that can't give it are skipped.
+   */
+  minSecretProtection?: SecretProtection;
   /** Free-form labels. The router adds `sandboxrouting.id`. */
   metadata?: Record<string, string>;
   /** Capabilities the sandbox must have; providers lacking one are skipped. */
@@ -55,6 +68,52 @@ export interface SandboxSpec {
 
 /** A set of variables kept elsewhere: a 1Password Environment, by its id. */
 export type EnvSource = { onepassword: { environment: string } };
+
+/**
+ * One brokered secret. Give a `preset` (openai, anthropic, …) and a `ref`, or spell out `hosts`
+ * and, for the router's gateway, `baseUrlEnv`.
+ */
+export interface SecretBindingSpec {
+  /** A secret reference (`op://vault/item/field`). */
+  ref?: string;
+  /** A literal value instead of `ref`. Accepted from the SDK only, never from REST or MCP. */
+  value?: string;
+  /** A known service: fills in hosts, header and base-URL variable. */
+  preset?: string;
+  /** Hosts the value may be sent to (exact names, or `*.example.com`). Required without a preset. */
+  hosts?: string[];
+  /** Header a provider that injects natively sets, e.g. `Authorization`. */
+  header?: string;
+  /** That header's value, with `{value}` where the secret goes. Default `{value}`. */
+  format?: string;
+  /** What the sandbox's variable holds. Default a random `sbr_ph_…`. */
+  placeholder?: string;
+  /** For the router's gateway: the variable that points the SDK at it, e.g. OPENAI_BASE_URL. */
+  baseUrlEnv?: string;
+  /** Path appended to the gateway URL in `baseUrlEnv`, e.g. `/v1`. */
+  baseUrlPath?: string;
+}
+
+/**
+ * How well a brokered secret is kept from the code in the sandbox, weakest first.
+ * `injected`: the value is in the box (plain `env`). `brokered`: only a placeholder is in the box,
+ * but the box's grant on the broker could be used from outside while it lives. `sealed`: the box
+ * can reach nothing but the broker. `native`: the provider's own egress adds the value.
+ */
+export type SecretProtection = "injected" | "brokered" | "sealed" | "native";
+export const SECRET_PROTECTION_STRENGTH: Record<SecretProtection, number> = { injected: 0, brokered: 1, sealed: 2, native: 3 };
+
+/** A brokered secret a provider injects itself, as the adapter gets it: the value is resolved. */
+export interface NativeSecret {
+  /** The sandbox's variable, which holds `placeholder`. */
+  name: string;
+  value: string;
+  hosts: string[];
+  /** The header to set on requests to `hosts`, and its full value (e.g. `Bearer sk-…`). */
+  header: string;
+  headerValue: string;
+  placeholder: string;
+}
 
 /** Operating systems a provider can run. Providers are `linux` unless their info says otherwise. */
 export type SandboxOS = "linux" | "macos";
@@ -188,6 +247,16 @@ export interface ProviderInfo {
   maxExecSec?: number;
   /** The operating system its sandboxes run. Default `linux`. */
   os?: SandboxOS;
+  /**
+   * The provider adds a secret to outbound HTTPS requests itself (header rules by host), so a
+   * brokered secret never enters the box: the adapter maps `ResolvedSpec.nativeSecrets`.
+   */
+  secretInjection?: { source?: string; checked?: string };
+  /**
+   * The adapter can confine a sandbox's outbound traffic to the hosts in `ResolvedSpec.egressAllow`
+   * (enforced outside the box), which makes the router's broker `sealed` there.
+   */
+  egressLock?: boolean;
 }
 
 /** Usage the provider itself reports, when it has an API for it. */
@@ -246,4 +315,15 @@ export interface ResolvedSpec extends SandboxSpec {
   metadata: Record<string, string>;
   /** The provider-native template for this adapter, if the caller gave one. */
   nativeTemplate?: string;
+  /** Brokered secrets this provider injects itself (`info.secretInjection`). Never logged or stored. */
+  nativeSecrets?: NativeSecret[];
+  /**
+   * Set when the sandbox may reach only these origins (`scheme://host:port`, the router's broker),
+   * for adapters with `info.egressLock`. An adapter without it never gets this. Variables that
+   * point at one of these origins start with it, so an adapter that reaches the broker another way
+   * (Docker's relay) can rewrite them.
+   */
+  egressAllow?: string[];
+  /** The request's brokered secrets, normalized. Router-internal: adapters never get it. */
+  secretBindings?: Binding[];
 }

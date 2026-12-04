@@ -42,8 +42,49 @@ const providerConfigSchema = z
     options: z.record(z.unknown()).optional(),
     /** Isolation override, e.g. `gvisor` for Docker with `runtime: "runsc"`, or your openci workers'. */
     isolation: z.enum(["container", "gvisor", "microvm", "vm"]).optional(),
+    /**
+     * Brokered-secret protection override, e.g. `sealed` for a provider whose egress you locked
+     * to the broker yourself (a VPC rule, a Kubernetes NetworkPolicy). See docs/brokered-secrets.md.
+     */
+    secretProtection: z.enum(["injected", "brokered", "sealed", "native"]).optional(),
   })
   .strict();
+
+const secretPresetSchema = z
+  .object({
+    hosts: z.array(z.string().min(1)).min(1),
+    header: z.string().min(1).default("Authorization"),
+    format: z.string().min(1).default("Bearer {value}"),
+    baseUrlEnv: z.string().min(1).optional(),
+    baseUrlPath: z.string().optional(),
+    keyEnv: z.array(z.string().min(1)).default([]),
+  })
+  .strict();
+
+/** The router's secret broker (docs/brokered-secrets.md). Off until `url` is set. */
+const brokerSchema = z
+  .object({
+    /** The broker's URL as sandboxes reach it, e.g. https://broker.example.com. */
+    url: z.string().url().optional(),
+    /** Where the router asks for grants, when it differs from `url` (a private address). */
+    adminUrl: z.string().url().optional(),
+    /** Weakest protection a request with `secrets` accepts, unless it asks otherwise. */
+    minProtection: z.enum(["brokered", "sealed", "native"]).default("brokered"),
+    /**
+     * Let providers that inject secrets themselves carry them (the provider then holds the value
+     * for the sandbox's life). false sends every brokered secret through the broker instead.
+     */
+    nativeInjection: z.boolean().default(true),
+    /**
+     * Who reads a reference: `broker` (default: the value goes 1Password → broker → API) or
+     * `router` (resolved here and sent to the broker over TLS, for a broker with no 1Password sign-in).
+     */
+    resolve: z.enum(["broker", "router"]).default("broker"),
+    /** More presets, or overrides of the built-in ones, by name. */
+    presets: z.record(secretPresetSchema).default({}),
+  })
+  .strict()
+  .default({});
 
 /** How providers are ranked and when a failing one is benched. See docs/routing.md. */
 const routingSchema = z
@@ -157,9 +198,20 @@ export const configSchema = z
              * environment aren't affected.
              */
             requireAllow: z.boolean().default(false),
+            /**
+             * Refuse a caller's references in `env`/`envFrom`, which put the value in the box:
+             * callers must use `secrets` (brokered). Default false.
+             */
+            brokerOnly: z.boolean().default(false),
+            /**
+             * Broker a caller's `env` reference instead of injecting it when its variable is one a
+             * preset reads (OPENAI_API_KEY…). Default false.
+             */
+            autoBroker: z.boolean().default(false),
           })
           .strict()
           .default({}),
+        broker: brokerSchema,
         /** Replace resolved values with *** in command output. */
         mask: z.boolean().default(true),
       })

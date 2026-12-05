@@ -181,6 +181,34 @@ describe("broker", () => {
     expect(up.seen.at(-1)!.body).toBe("send sbr_ph_placeholder_1 back");
   });
 
+  it("drops the upstream request when the sandbox hangs up before the answer", async () => {
+    // An API that never answers, and says when its caller goes away.
+    let arrived!: () => void;
+    let gone!: () => void;
+    const reached = new Promise<void>((r) => (arrived = r));
+    const dropped = new Promise<void>((r) => (gone = r));
+    const slow = createServer((req) => {
+      req.socket.on("close", gone);
+      arrived();
+    });
+    await new Promise<void>((r) => slow.listen(0, "127.0.0.1", r));
+    const b = new Broker({ adminToken: ADMIN, upstream: () => `http://127.0.0.1:${(slow.address() as AddressInfo).port}` });
+    await b.listen();
+    try {
+      const { token } = await b.grant({ id: "sbx_slow", expiresAt: Date.now() + 60_000, secrets: [secret] });
+      const ac = new AbortController();
+      const call = fetch(`${b.url}/g/${token}/OPENAI_API_KEY/v1/chat`, { signal: ac.signal }).catch(() => undefined);
+      await reached;
+      ac.abort();
+      await call;
+      await dropped;
+    } finally {
+      await b.close();
+      slow.closeAllConnections();
+      await new Promise((r) => slow.close(r));
+    }
+  });
+
   it("refuses unknown grants, unbound names, expired and revoked grants", async () => {
     const { token } = await broker.grant({ id: "sbx_2", expiresAt: now + 60_000, secrets: [secret] });
     const before = up.seen.length;

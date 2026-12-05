@@ -10,6 +10,7 @@ import { applyBatch } from "../ingest.js";
 import type { AccountCredentials } from "./credentials.js";
 import type { AccountSecrets } from "./onepassword.js";
 import { PostgresLedger } from "./ledger.js";
+import { HostedBrokerClient } from "./broker.js";
 import { hostedAdapters, observeInto, OWNER_KEY, providerSnapshots, SandboxRouter, toRouterConfig, type ProviderAdapter } from "./from-router.js";
 
 export interface AccountRouterDeps {
@@ -22,6 +23,8 @@ export interface AccountRouterDeps {
   adapters?: () => ProviderAdapter[];
   /** Live sandboxes an account may have at once. */
   maxLive: number;
+  /** The hosted broker's public URL. Without it, brokered secrets need a provider that injects them itself. */
+  brokerUrl?: string;
   /** The router's version, recorded on the account's "hosted" install. */
   version: string;
   now?: () => number;
@@ -84,7 +87,28 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
   });
 
   const owner = "principal" in acting ? { owner: ownerFor(acting.principal) } : {};
-  return new SandboxRouter({ config, providers: adapters, ledger, env, maxLive: deps.maxLive, now, compactAfterDays: HOSTED_COMPACT_AFTER_DAYS, secrets, ...owner });
+  const broker = deps.brokerUrl
+    ? new HostedBrokerClient({
+        db,
+        accountId,
+        url: deps.brokerUrl,
+        // The broker reads with the saved connection, never the request's header token.
+        savedSecrets: () => deps.accountSecrets.for(db, accountId, config),
+        ...("principal" in acting ? { principal: acting.principal, authorized: (q) => plugins.auth.stillAuthorized(acting.principal, q) } : {}),
+      })
+    : undefined;
+  return new SandboxRouter({
+    config,
+    providers: adapters,
+    ledger,
+    env,
+    maxLive: deps.maxLive,
+    now,
+    compactAfterDays: HOSTED_COMPACT_AFTER_DAYS,
+    secrets,
+    ...owner,
+    ...(broker ? { broker } : {}),
+  });
 }
 
 /**

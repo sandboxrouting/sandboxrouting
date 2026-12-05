@@ -45,7 +45,7 @@ var __toESM = (mod, isNodeMode, target2) => (target2 = mod != null ? __create(__
 // ../src/version.ts
 import { readFileSync } from "node:fs";
 function packageVersion() {
-  if (true) return "0.4.1";
+  if (true) return "0.5.0";
   cached ??= JSON.parse(
     readFileSync(new URL("../package.json", import.meta.url), "utf8")
   ).version;
@@ -26481,15 +26481,84 @@ var init_scrub = __esm({
   }
 });
 
+// ../src/broker/gateway.ts
+import { request as httpRequest2 } from "node:http";
+import { request as httpsRequest2 } from "node:https";
+function parseGatewayPath(path) {
+  const m4 = /^\/g\/([^/]+)\/([A-Za-z_][A-Za-z0-9_]*)(\/[^]*)?$/.exec(path);
+  return m4 ? { token: m4[1], name: m4[2], rest: m4[3] ?? "/" } : void 0;
+}
+function redactGatewayPath(path) {
+  return path.replace(/^\/g\/[^/]+/, "/g/\u2026").split("?")[0];
+}
+async function forwardGateway(req, res, s2, value, rest, opts = {}) {
+  const host = s2.hosts[0];
+  const target2 = new URL(opts.upstream?.(host) ?? `https://${host}`);
+  const headers9 = {};
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (v === void 0 || HOP.has(k) || k.startsWith("x-forwarded-")) continue;
+    headers9[k] = v;
+  }
+  headers9["host"] = host;
+  headers9["accept-encoding"] = "identity";
+  headers9[s2.header.toLowerCase()] = headerValue(s2, value);
+  const swaps = [{ from: value, to: s2.placeholder }];
+  const open4 = target2.protocol === "http:" ? httpRequest2 : httpsRequest2;
+  const upstream = open4({
+    protocol: target2.protocol,
+    hostname: target2.hostname,
+    port: target2.port || void 0,
+    // `rest` is only ever a path on the fixed host: the URL above decides where it goes.
+    path: rest,
+    method: req.method,
+    headers: headers9,
+    servername: host,
+    ...opts.lookup ? { lookup: opts.lookup } : {}
+  });
+  return new Promise((resolve2) => {
+    res.on("close", () => upstream.destroy());
+    upstream.on("response", (up3) => {
+      const out2 = {};
+      for (const [k, v] of Object.entries(up3.headers)) {
+        if (v === void 0 || HOP.has(k) || k === "content-length") continue;
+        out2[k] = Array.isArray(v) ? v.map((x) => scrubText(x, swaps)) : scrubText(v, swaps);
+      }
+      res.writeHead(up3.statusCode ?? 502, up3.statusMessage, out2);
+      up3.pipe(scrubStream(swaps)).pipe(res);
+      res.on("close", () => resolve2(up3.statusCode ?? 0));
+    });
+    upstream.on("error", (err) => {
+      if (!res.headersSent) sendJson(res, 502, { error: `upstream ${host}: ${err.message}` });
+      else res.destroy();
+      resolve2(0);
+    });
+    req.pipe(upstream);
+  });
+}
+function sendJson(res, status2, body2) {
+  const text5 = JSON.stringify(body2);
+  res.writeHead(status2, { "content-type": "application/json", "content-length": Buffer.byteLength(text5) }).end(text5);
+}
+var HOP;
+var init_gateway = __esm({
+  "../src/broker/gateway.ts"() {
+    "use strict";
+    init_bindings();
+    init_scrub();
+    HOP = /* @__PURE__ */ new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "host"]);
+  }
+});
+
 // ../src/broker/server.ts
 var server_exports = {};
 __export(server_exports, {
   Broker: () => Broker,
-  LocalBrokerClient: () => LocalBrokerClient
+  BrokerError: () => BrokerError,
+  LocalBrokerClient: () => LocalBrokerClient,
+  checkGrant: () => checkGrant
 });
 import { createHash as createHash18, randomBytes as randomBytes13, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
-import { createServer as createServer2, request as httpRequest2 } from "node:http";
-import { request as httpsRequest2 } from "node:https";
+import { createServer as createServer2 } from "node:http";
 function checkGrant(req) {
   if (!req || typeof req !== "object") throw new BrokerError(400, "a grant is an object");
   if (typeof req.id !== "string" || !ID9.test(req.id)) throw new BrokerError(400, "id must be 1 to 200 letters, digits, '.', '_', ':' or '-'");
@@ -26505,15 +26574,8 @@ function checkGrant(req) {
     if (typeof s2.placeholder !== "string" || s2.placeholder.length < 12) throw new BrokerError(400, `${s2.name}: placeholder must be at least 12 characters`);
   }
 }
-function redact(path) {
-  return path.replace(/^\/g\/[^/]+/, "/g/\u2026").split("?")[0];
-}
 function send3(res, status2, body2) {
   sendJson(res, status2, body2);
-}
-function sendJson(res, status2, body2) {
-  const text5 = JSON.stringify(body2);
-  res.writeHead(status2, { "content-type": "application/json", "content-length": Buffer.byteLength(text5) }).end(text5);
 }
 async function readJson(req) {
   const parts = [];
@@ -26529,14 +26591,12 @@ async function readJson(req) {
     throw new BrokerError(400, "body must be JSON");
   }
 }
-var HOP, MAX_ADMIN_BODY, KEEP_EXPIRED_MS, ID9, hash, Broker, BrokerError, LocalBrokerClient;
+var MAX_ADMIN_BODY, KEEP_EXPIRED_MS, ID9, hash, Broker, BrokerError, LocalBrokerClient;
 var init_server = __esm({
   "../src/broker/server.ts"() {
     "use strict";
-    init_bindings();
     init_types4();
-    init_scrub();
-    HOP = /* @__PURE__ */ new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "host"]);
+    init_gateway();
     MAX_ADMIN_BODY = 1 << 20;
     KEEP_EXPIRED_MS = 7 * 24 * 36e5;
     ID9 = /^[A-Za-z0-9._:-]{1,200}$/;
@@ -26689,62 +26749,21 @@ var init_server = __esm({
         return timingSafeEqual2(Buffer.from(hash(m4[1]), "hex"), this.adminHash);
       }
       async gateway(req, res, path) {
-        const m4 = /^\/g\/([^/]+)\/([A-Za-z_][A-Za-z0-9_]*)(\/[^]*)?$/.exec(path);
-        const refuse = (status2, reason) => {
-          this.opts.audit?.({ type: "refused", reason, path: redact(path) });
+        const refuse = (status3, reason) => {
+          this.opts.audit?.({ type: "refused", reason, path: redactGatewayPath(path) });
           req.resume();
-          send3(res, status2, { error: reason });
+          send3(res, status3, { error: reason });
         };
-        if (!m4) return refuse(404, "not a gateway path (/g/<grant>/<NAME>/\u2026)");
-        const id2 = this.byToken.get(hash(m4[1]));
+        const p = parseGatewayPath(path);
+        if (!p) return refuse(404, "not a gateway path (/g/<grant>/<NAME>/\u2026)");
+        const id2 = this.byToken.get(hash(p.token));
         const g = id2 === void 0 ? void 0 : this.grants.get(id2);
         if (!g || g.expiresAt <= this.now()) return refuse(403, "unknown or expired grant");
-        const name = m4[2];
-        const s2 = g.secrets.get(name);
-        if (!s2) return refuse(404, `${name} isn't brokered for this sandbox`);
-        const value = (await this.values([s2])).get(name);
-        const rest = m4[3] ?? "/";
-        const host = s2.hosts[0];
-        const target2 = new URL(this.opts.upstream?.(host) ?? `https://${host}`);
-        const headers9 = {};
-        for (const [k, v] of Object.entries(req.headers)) {
-          if (v === void 0 || HOP.has(k) || k.startsWith("x-forwarded-")) continue;
-          headers9[k] = v;
-        }
-        headers9["host"] = host;
-        headers9["accept-encoding"] = "identity";
-        headers9[s2.header.toLowerCase()] = headerValue(s2, value);
-        const swaps = [{ from: value, to: s2.placeholder }];
-        const open4 = target2.protocol === "http:" ? httpRequest2 : httpsRequest2;
-        const upstream = open4({
-          protocol: target2.protocol,
-          hostname: target2.hostname,
-          port: target2.port || void 0,
-          // `rest` is only ever a path on the fixed host: the URL above decides where it goes.
-          path: rest,
-          method: req.method,
-          headers: headers9,
-          servername: host
-        });
-        await new Promise((resolve2) => {
-          upstream.on("response", (up3) => {
-            const out2 = {};
-            for (const [k, v] of Object.entries(up3.headers)) {
-              if (v === void 0 || HOP.has(k) || k === "content-length") continue;
-              out2[k] = Array.isArray(v) ? v.map((x) => scrubText(x, swaps)) : scrubText(v, swaps);
-            }
-            res.writeHead(up3.statusCode ?? 502, up3.statusMessage, out2);
-            up3.pipe(scrubStream(swaps)).pipe(res);
-            res.on("close", resolve2);
-            this.opts.audit?.({ type: "request", id: g.id, name, host, method: req.method ?? "GET", path: rest.split("?")[0], status: up3.statusCode ?? 0 });
-          });
-          upstream.on("error", (err) => {
-            if (!res.headersSent) sendJson(res, 502, { error: `upstream ${host}: ${err.message}` });
-            else res.destroy();
-            resolve2();
-          });
-          req.pipe(upstream);
-        });
+        const s2 = g.secrets.get(p.name);
+        if (!s2) return refuse(404, `${p.name} isn't brokered for this sandbox`);
+        const value = (await this.values([s2])).get(p.name);
+        const status2 = await forwardGateway(req, res, s2, value, p.rest, this.opts.upstream ? { upstream: this.opts.upstream } : {});
+        this.opts.audit?.({ type: "request", id: g.id, name: p.name, host: s2.hosts[0], method: req.method ?? "GET", path: p.rest.split("?")[0], status: status2 });
       }
     };
     BrokerError = class extends Error {

@@ -1,4 +1,4 @@
-// Bundles back into dist/: the server (main.js), the account CLI (cli.js) and the hosted router (hosted.js). The router's own
+// Bundles back into dist/: the server (main.js), the account CLI (cli.js), the hosted router (hosted.js) and the hosted broker (broker.js). The router's own
 // definitions it imports from ../src are bundled in; npm packages stay external, so the image
 // installs them with `npm ci --omit=dev`.
 import { build } from "esbuild";
@@ -10,7 +10,8 @@ const external = [...Object.keys(pkg.dependencies ?? {}), "@electric-sql/pglite"
 
 await build({
   // hosted.js: the hosted router, a second service from the same image (src/hosted-router/).
-  entryPoints: { main: "src/main.ts", cli: "src/cli.ts", hosted: "src/hosted-router/main.ts" },
+  // broker.js: the hosted broker, a third (src/hosted-broker/).
+  entryPoints: { main: "src/main.ts", cli: "src/cli.ts", hosted: "src/hosted-router/main.ts", broker: "src/hosted-broker/main.ts" },
   define: { __SBR_ROUTER_VERSION__: JSON.stringify(router.version) },
   outdir: "dist",
   bundle: true,

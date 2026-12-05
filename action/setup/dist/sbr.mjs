@@ -26181,9 +26181,9 @@ async function json2(req) {
     throw Object.assign(new Error("body is not JSON"), { status: 400 });
   }
 }
-function send2(res, status2, payload) {
+function send2(res, status2, payload, headers9 = {}) {
   const text5 = JSON.stringify(payload);
-  res.writeHead(status2, { "content-type": "application/json", "content-length": Buffer.byteLength(text5) });
+  res.writeHead(status2, { ...headers9, "content-type": "application/json", "content-length": Buffer.byteLength(text5) });
   res.end(text5);
 }
 function authorized(req, token5) {
@@ -26281,7 +26281,15 @@ async function handleRequest(router2, req, res, opts = {}) {
       if (!id2) {
         if (method === "POST") {
           const key4 = idempotencyKey(req);
-          const sbx2 = await router2.create(callerSpec(await json2(req)), key4 === void 0 ? {} : { idempotencyKey: key4 });
+          const spec2 = callerSpec(await json2(req));
+          let sbx2;
+          try {
+            sbx2 = await router2.create(spec2, key4 === void 0 ? {} : { idempotencyKey: key4 });
+          } catch (raw) {
+            const err = classify(raw);
+            if (err.kind !== "conflict") throw raw;
+            return send2(res, 409, { error: err.message, kind: err.kind, provider: err.provider }, { "retry-after": String(CREATE_RETRY_AFTER_SEC) });
+          }
           return send2(res, sbx2.reused ? 200 : 201, { ...await sbx2.info(), route: sbx2.route });
         }
         if (method === "GET") return send2(res, 200, await router2.list({ all: url6.searchParams.get("all") === "1" }));
@@ -26395,7 +26403,7 @@ async function handleRequest(router2, req, res, opts = {}) {
     send2(res, STATUS3[err.kind], { error: err.message, kind: err.kind, provider: err.provider });
   }
 }
-var STATUS3, EXEC_STREAM_TYPE, HEARTBEAT_MS;
+var STATUS3, CREATE_RETRY_AFTER_SEC, EXEC_STREAM_TYPE, HEARTBEAT_MS;
 var init_http = __esm({
   "../src/server/http.ts"() {
     "use strict";
@@ -26412,6 +26420,7 @@ var init_http = __esm({
       conflict: 409,
       transient: 502
     };
+    CREATE_RETRY_AFTER_SEC = 2;
     EXEC_STREAM_TYPE = "application/x-ndjson";
     HEARTBEAT_MS = 15e3;
   }

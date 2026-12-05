@@ -501,9 +501,19 @@ A first slice across phases 1 to 3, enough to use end to end:
   from the box, requests reach the service with it, responses come back scrubbed, and the
   internet and the host's services are unreachable.
 
-Not built yet: the forward proxy, CA and SOCKS5 (phase 4); the hosted broker deployment and the
-`sbr://` store; egress locks for the other B adapters; native injection for the rest of wave 1;
-the provider-secret lifecycle of section 3.3; `sbr route` showing levels beyond skip reasons.
+- **Hosted broker** (phase 3): grants in Postgres (migration `0006_broker_grants`, references
+  only, a CHECK refuses a value), written by the hosted router (`back/src/hosted-router/broker.ts`,
+  `grants.ts`) and read by a separate service from back's image (`back/src/hosted-broker/`,
+  `node back/dist/broker.js`), behind the egress guard. Each request re-checks the grant, its
+  deadline by the database's clock, the account, the key that made the sandbox, the allow list and
+  the saved 1Password connection. The hosted sweep revokes grants of ended sandboxes. Self-host:
+  the `broker` profile in `deploy/docker-compose.yml`. A grant needs the account's saved 1Password
+  connection (a header token isn't kept).
+
+Not built yet: the forward proxy, CA and SOCKS5 (phase 4); the `sbr://` store, a dashboard view
+of grants and audit entries, and per-grant and per-account limits for the hosted broker; egress
+locks for the other B adapters; native injection for the rest of wave 1; the provider-secret
+lifecycle of section 3.3; `sbr route` showing levels beyond skip reasons.
 
 ### Phase 0: confirm the ground (S–M)
 

@@ -5,6 +5,8 @@
 #
 # Configured only by environment variables: DATABASE_URL (required), PORT, SBR_ADMIN_TOKEN,
 # SBR_INGEST_TOKEN, SBR_SWEEP_TOKEN, SBR_MIGRATE_ON_START, DATABASE_POOL_MAX. See back/src/main.ts.
+# The same image runs the hosted router (node back/dist/hosted.js) and the hosted broker
+# (node back/dist/broker.js); see their main.ts files.
 # With SBR_MIGRATE_ON_START=0 (a role that can't change the schema), run the migrations first with
 #   docker run ... node back/dist/cli.js migrate      (as the database's owner)
 

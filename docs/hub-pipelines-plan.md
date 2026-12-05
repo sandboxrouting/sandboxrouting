@@ -243,5 +243,10 @@ Decisions the plan did not cover:
   `metadata.` parameter with no key is `400 {error, kind: "invalid"}`; it combines with `all=1`. It is marked stable
   as part of the list call. `RouterApi.list({metadata})` and `connectRouter` take it too; `sbr ls` and the MCP
   tool don't.
+- SR2: with the Docker daemon this session started, `test/checkpoint.test.ts`'s Docker test "captures in one
+  container and restores in another" fails: restored modes come out 777/666 where it expects 755/644. It fails the
+  same way at 0e8c1b6, before any SR2 change, so it is this machine's Docker (its containers' umask), not this
+  milestone. The hushrun `test` check that counts was run with the daemon stopped (Docker tests skipped); the Docker
+  tests of `test/docker.test.ts`, the audit's included, passed 4 of 4 against the daemon before that.
 - SR2 and the filter: commits carry the co-author trailer this session's attribution instructions give, as the
   session that built them was told to.

@@ -1,6 +1,6 @@
 # The router as the place a code hub runs its pipeline jobs
 
-Status (2026-12-05): **draft for review. Nothing here is built, and the owner has not confirmed it.**
+Status (2026-12-05): **the owner confirmed this plan on Dec 5, 2026. Progress is in the Status section at the end.**
 
 The lignun hub (the private repo Jccorzo/cgs) is getting pipelines: workflow files in a repo, in the format
 GitHub Actions uses, run by the hub on a push or a pull request. The hub never runs a repo's code itself. For
@@ -187,3 +187,14 @@ Nothing to build here either; these are the settings the hub's deployment needs,
    `docs/github-actions.md` are written for GitHub's issuer only.
 3. A callback when a sandbox ends, so the hub need not poll for orphans.
 4. A `runnerHost` field on `ProviderInfo`, with dates, once SR2's results have held.
+
+## Status
+
+| Milestone | State | Commit | Date | Notes |
+| --- | --- | --- | --- | --- |
+| SR1 | in progress | | 2026-12-05 | |
+| SR2 | not started | | | |
+
+Decisions the plan did not cover:
+
+- (none yet)

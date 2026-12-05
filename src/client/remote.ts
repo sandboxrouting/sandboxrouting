@@ -197,8 +197,12 @@ export class RemoteRouter implements RouterApi {
     }
   }
 
-  list(opts: { all?: boolean } = {}): Promise<SandboxView[]> {
-    return this.json({ method: "GET", path: `/sandboxes${opts.all ? "?all=1" : ""}`, retry: "safe" });
+  list(opts: { all?: boolean; metadata?: Record<string, string> } = {}): Promise<SandboxView[]> {
+    const q = new URLSearchParams();
+    if (opts.all) q.set("all", "1");
+    for (const [k, v] of Object.entries(opts.metadata ?? {})) q.append(`metadata.${k}`, v);
+    const query = q.toString();
+    return this.json({ method: "GET", path: `/sandboxes${query ? `?${query}` : ""}`, retry: "safe" });
   }
 
   async kill(id: string): Promise<void> {

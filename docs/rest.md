@@ -22,7 +22,7 @@ to agree first (`AGENTS.md`), and the test fails until this page and the server 
 - the error body and the table of statuses;
 - `POST /v1/sandboxes` with `Idempotency-Key`: the request fields marked stable, and every answer listed for it;
 - `PUT /v1/sandboxes/{id}/files`, `POST /v1/sandboxes/{id}/exec` (plain JSON), `DELETE /v1/sandboxes/{id}` and
-  `GET /v1/sandboxes`, with the answers listed for them;
+  `GET /v1/sandboxes` with its `all=1` and `metadata.<key>=<value>` filters, with the answers listed for them;
 - the sandbox object's keys marked stable.
 
 Anything this page does not mark stable may change: new keys may appear in any response, so a client must ignore
@@ -510,12 +510,18 @@ Content-Type: application/json
 ### GET /v1/sandboxes: list
 
 The sandboxes that are `creating`, `running` or `paused` and not past their deadline, newest first. With
-`?all=1`, every sandbox the router still has a record of, ended ones included. There is no filter: a client looking
-for its own filters on `metadata`.
+`?all=1`, every sandbox the router still has a record of, ended ones included.
+
+**Filtering on metadata.** `metadata.<key>=<value>` keeps only the sandboxes whose `metadata` has `<key>` with
+exactly `<value>` (case and all; an empty value matches only an empty value). It is repeatable, and every one
+must match. `<key>` is everything after the first `metadata.`, so `metadata.lignun.job=…` filters on the key
+`lignun.job`; percent-encode a key or value as any query parameter. The same key given twice with two different
+values matches nothing (`200` with `[]`). It combines with `all=1`. Other query parameters are ignored.
 
 | Status | Body |
 | --- | --- |
-| 200 | An array of sandbox objects. |
+| 200 | An array of sandbox objects; `[]` when none matches. |
+| 400 | `{error, kind: "invalid"}`: a `metadata.` parameter with no key. |
 
 ```http
 GET /v1/sandboxes
@@ -540,6 +546,57 @@ Content-Type: application/json
     "metadata": {"lignun.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"}
   }
 ]
+```
+
+A hub's sweep asks for the sandboxes of one job, or of every job it made (`lignun.repo` here):
+
+```http
+GET /v1/sandboxes?metadata.lignun.job=3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e&metadata.lignun.run=run-42
+Authorization: Bearer <token>
+```
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+[
+  {
+    "id": "sbr_Xq3pT9vL2mN8",
+    "provider": "fake",
+    "providerSandboxId": "fake-1",
+    "state": "running",
+    "cpu": 2,
+    "memoryMiB": 4096,
+    "createdAt": "2026-12-05T15:27:37.704Z",
+    "expiresAt": "2026-12-05T21:42:37.704Z",
+    "costUsd": 0.00000032,
+    "metadata": {"lignun.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "lignun.run": "run-42", "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"}
+  }
+]
+```
+
+```http
+GET /v1/sandboxes?all=1&metadata.lignun.repo=acme%2Fother
+Authorization: Bearer <token>
+```
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+[]
+```
+
+```http
+GET /v1/sandboxes?metadata.=x
+Authorization: Bearer <token>
+```
+
+```http
+HTTP/1.1 400 Bad Request
+Content-Type: application/json
+
+{"error": "a metadata filter needs a key: metadata.<key>=<value>", "kind": "invalid"}
 ```
 
 ### GET /v1/sandboxes/{id}: one sandbox (not stable)

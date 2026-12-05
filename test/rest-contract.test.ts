@@ -322,6 +322,45 @@ describe("REST contract: the hub's calls (docs/rest.md, stable)", () => {
     expectShape(all.body.find((s: { id: string }) => s.id === c.id), STOPPED);
   });
 
+  it("7. list, filtered: metadata.<key>=<value>, repeatable, every one must match", async () => {
+    const { base } = await serve();
+    const a = (await call(base, "POST", "/v1/sandboxes", { json: hubSpec })).body;
+    const b = (await call(base, "POST", "/v1/sandboxes", { json: { ...hubSpec, metadata: { ...hubSpec.metadata, "lignun.job": "other" } } })).body;
+    const c = (await call(base, "POST", "/v1/sandboxes", { json: { ...hubSpec, metadata: { "lignun.job": "x" } } })).body;
+    const ids = async (query: string) => {
+      const r = await call(base, "GET", `/v1/sandboxes?${query}`);
+      expect(r.status, r.text).toBe(200);
+      expect(kindOf(r.body)).toBe("array");
+      for (const s of r.body) expectShape(s, LIVE);
+      return r.body.map((s: { id: string }) => s.id).sort();
+    };
+    expect(await ids("metadata.lignun.repo=acme%2Fweb")).toEqual([a.id, b.id].sort());
+    expect(await ids(`metadata.lignun.repo=acme%2Fweb&metadata.lignun.job=${JOB}`)).toEqual([a.id]);
+    // The same key twice: both values must match, so with two different values nothing does.
+    expect(await ids(`metadata.lignun.job=${JOB}&metadata.lignun.job=${JOB}`)).toEqual([a.id]);
+    expect(await ids(`metadata.lignun.job=${JOB}&metadata.lignun.job=other`)).toEqual([]);
+    expect(await ids("metadata.lignun.repo=ACME%2Fweb")).toEqual([]);
+    expect(await ids("metadata.lignun.repo=")).toEqual([]);
+    expect(await ids("metadata.nobody=x")).toEqual([]);
+    // Keys that name an object's own machinery are keys like any other.
+    expect(await ids("metadata.__proto__=p")).toEqual([]);
+    expect(await ids("metadata.constructor=x")).toEqual([]);
+    expect(await ids("metadata.lignun.job=x")).toEqual([c.id]);
+    expect(await ids("unknown=1")).toEqual([a.id, b.id, c.id].sort());
+
+    // It combines with all=1.
+    await call(base, "DELETE", `/v1/sandboxes/${b.id}`);
+    expect(await ids("metadata.lignun.job=other")).toEqual([]);
+    const all = await call(base, "GET", "/v1/sandboxes?all=1&metadata.lignun.job=other");
+    expect(all.body.map((s: { id: string }) => s.id)).toEqual([b.id]);
+    expectShape(all.body[0], STOPPED);
+
+    const bad = await call(base, "GET", "/v1/sandboxes?metadata.=x");
+    expect(bad.status).toBe(400);
+    expectShape(bad.body, KINDED);
+    expect(bad.body.kind).toBe("invalid");
+  });
+
   it("bearer: a missing or wrong token is 401 {error}, on every route", async () => {
     const { base, p } = await serve();
     for (const token of [null, "wrong", `${TOKEN}x`]) {

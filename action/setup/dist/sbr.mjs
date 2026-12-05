@@ -25863,7 +25863,8 @@ var init_router = __esm({
       async list(opts = {}) {
         const data3 = await this.ledger.read();
         const now = this.now();
-        return Object.values(data3.sandboxes).filter((r) => this.visible(r) && (opts.all || isLive(r, now) || r.state === "paused")).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((r) => this.view(r, now));
+        const want = Object.entries(opts.metadata ?? {});
+        return Object.values(data3.sandboxes).filter((r) => this.visible(r) && (opts.all || isLive(r, now) || r.state === "paused")).filter((r) => want.every(([k, v]) => Object.hasOwn(r.metadata, k) && r.metadata[k] === v)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((r) => this.view(r, now));
       }
       async kill(id2) {
         const sbx2 = await this.connect(id2);
@@ -26433,6 +26434,17 @@ async function execStream2(res, run8, heartbeatMs = HEARTBEAT_MS) {
     res.end();
   }
 }
+function metadataFilter(params) {
+  const filter = /* @__PURE__ */ new Map();
+  for (const [name, value] of params) {
+    if (!name.startsWith("metadata.")) continue;
+    const key4 = name.slice("metadata.".length);
+    if (!key4) throw new SandboxRouterError("invalid", "a metadata filter needs a key: metadata.<key>=<value>");
+    if (filter.has(key4) && filter.get(key4) !== value) return "none";
+    filter.set(key4, value);
+  }
+  return filter.size ? Object.fromEntries(filter) : void 0;
+}
 function idempotencyKey(req) {
   const raw = req.headers["idempotency-key"];
   const v = Array.isArray(raw) ? raw[0] : raw;
@@ -26511,7 +26523,11 @@ async function handleRequest(router2, req, res, opts = {}) {
           }
           return send2(res, sbx2.reused ? 200 : 201, { ...await sbx2.info(), route: sbx2.route });
         }
-        if (method === "GET") return send2(res, 200, await router2.list({ all: url6.searchParams.get("all") === "1" }));
+        if (method === "GET") {
+          const metadata3 = metadataFilter(url6.searchParams);
+          if (metadata3 === "none") return send2(res, 200, []);
+          return send2(res, 200, await router2.list({ all: url6.searchParams.get("all") === "1", ...metadata3 ? { metadata: metadata3 } : {} }));
+        }
       } else {
         if (!sub && method === "GET") {
           const view = await router2.get(id2);
@@ -45673,7 +45689,11 @@ var RemoteRouter = class {
     }
   }
   list(opts = {}) {
-    return this.json({ method: "GET", path: `/sandboxes${opts.all ? "?all=1" : ""}`, retry: "safe" });
+    const q = new URLSearchParams();
+    if (opts.all) q.set("all", "1");
+    for (const [k, v] of Object.entries(opts.metadata ?? {})) q.append(`metadata.${k}`, v);
+    const query = q.toString();
+    return this.json({ method: "GET", path: `/sandboxes${query ? `?${query}` : ""}`, retry: "safe" });
   }
   async kill(id2) {
     await this.request({ method: "DELETE", path: `/sandboxes/${encodeURIComponent(id2)}`, retry: "safe" });

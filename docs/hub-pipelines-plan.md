@@ -193,7 +193,7 @@ Nothing to build here either; these are the settings the hub's deployment needs,
 | Milestone | State | Commit | Date | Notes |
 | --- | --- | --- | --- | --- |
 | SR1 | done | 4f93281 | 2026-12-05 | `docs/rest.md`, `test/rest-contract.test.ts` (28 tests), `retry-after: 2` on the create's 409. Checked by hand: renaming a `SandboxView` field, dropping the 503's `attempts`, answering a repeat create with 201 and removing the 409's header each fail the test. |
-| SR2 | in progress | | 2026-12-05 | Started after merging main (0.5.0, the hosted broker) into this branch at 0e8c1b6. |
+| SR2 | done | b46cec1 | 2026-12-05 | `sbr check --runner-host` (`src/core/runner-host.ts`), `docs/runner-hosts.md`, `test/runner-host.test.ts` (22 tests) and an audit test in `test/docker.test.ts`. The Docker test ran here (a Docker daemon started in this session): every step `ok`. One measured row, Docker on this session's container, which has no direct internet access, so its `reach` failed; every other provider is "not measured" (no keys here). Also the small item, the list's metadata filter, in 433d02c (`docs/rest.md`, contract test now 32 tests). |
 
 Decisions the plan did not cover:
 
@@ -211,3 +211,37 @@ Decisions the plan did not cover:
 - SR1: the AGENTS.md rule names the hub's repository (Jccorzo/cgs) as the owner to ask, and says that adding a
   response key doesn't break the hub but still means updating the document and the test, which pin exact keys.
 - Commits leave out the co-author trailer that names a model, per the rule of no model name in a commit.
+- SR2: the default image stays `debian:stable-slim`, as the plan says, though it has neither `curl` nor `wget`, so
+  its `reach` fails by construction ("the image has neither curl nor wget"). `docs/runner-hosts.md` has owners run
+  the audit with `--image buildpack-deps:stable-curl` (Debian stable with curl) until the hub's runner image exists.
+  Changing the default is the plan owner's call.
+- SR2: `image` compares os-release's `ID` (or `ID_LIKE`) only for a distribution's own image (`debian`, `ubuntu`,
+  `alpine`, ... by the image's name); for any other image it reports what it saw and passes. The core function takes
+  an `expectOs` to force a comparison; the CLI has no flag for it.
+- SR2: `life` asks for 22,500 s, but where the adapter declares a lower `maxTimeoutSec` it asks for that (the router
+  would refuse the longer one), and where a free tier's lifetime cap keeps the long box off the free lane it retries
+  once at that cap, so the other steps still run; `life` then fails with the number. "Granted" is the record's
+  `expiresAt` minus `createdAt`, floored: adapters don't report a provider's own grant, so it is what the router
+  asked for.
+- SR2: the JSON adds `outcome` (`ok`, `fail`, `skip`) to the plan's keys, and each step is `{status, detail?,
+  error?}` with `status` `ok`, `fail`, `skip` or `not run` (a failed create is `image`'s error; nothing else runs).
+  With `--json` the per-provider lines go to stderr.
+- SR2: the exit code is 1 only when a provider named with `--provider` failed, as the plan says; a survey of every
+  configured provider exits 0 with its failures printed. "No configured provider" still exits 1, as `sbr check` does.
+- SR2: the detached process starts as `setsid sh -c 'echo $$ > <dir>/pid; exec sleep 600' ... &` with all three
+  streams closed, and its process id is read from that file: `setsid -f` (what the AgentRun launch uses) is not in
+  busybox. `reach` reports wget's final status after redirects; curl doesn't follow them, so its 3xx counts.
+- SR2: the fake provider's switches are `killLeftovers` and `offline`, as asked, plus `osRelease`, `hideFiles` and
+  `throwOn`, so `image`, `files` and a throwing step are each tested failing alone too; `life` fails alone through
+  `maxTimeoutSec`.
+- SR2: the Docker test uses `alpine:3.20` (busybox wget) and reaches an HTTP server on this machine at the bridge
+  network's gateway, so it needs no internet; `https://example.com` is the CLI's default, not the test's.
+- SR2: `docs/runner-hosts.md` lists all 108 built-in providers, split by `customImage`, with each adapter's declared
+  isolation and lifetime limits; a test fails when a built-in provider has no row. `README.md` links it.
+- Metadata filter: `GET /v1/sandboxes?metadata.<key>=<value>`, repeatable, all must match, exact and case-sensitive;
+  `<key>` is everything after the first `metadata.`; the same key with two different values answers `200 []`; a
+  `metadata.` parameter with no key is `400 {error, kind: "invalid"}`; it combines with `all=1`. It is marked stable
+  as part of the list call. `RouterApi.list({metadata})` and `connectRouter` take it too; `sbr ls` and the MCP
+  tool don't.
+- SR2 and the filter: commits carry the co-author trailer this session's attribution instructions give, as the
+  session that built them was told to.

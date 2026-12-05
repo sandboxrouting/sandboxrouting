@@ -72,6 +72,9 @@ export async function forwardGateway(req: IncomingMessage, res: ServerResponse, 
     ...(opts.lookup ? { lookup: opts.lookup } : {}),
   });
   return new Promise<number>((resolve) => {
+    // The sandbox hung up (before the answer, or during it): stop the upstream request too, rather
+    // than leave it running to its own timeout. After a finished answer this does nothing.
+    res.on("close", () => upstream.destroy());
     upstream.on("response", (up) => {
       const out: Record<string, string | string[]> = {};
       for (const [k, v] of Object.entries(up.headers)) {

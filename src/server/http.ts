@@ -1,6 +1,9 @@
 // REST API: one HTTP front for every provider, shaped like the providers' own sandbox APIs
 // (and openci's). JSON in and out; bearer token when `serverToken` is set.
 //
+// The contract is docs/rest.md, pinned by test/rest-contract.test.ts. A change to a part it marks
+// stable needs the hub's owner to agree: a client in another repo depends on it.
+//
 //   GET    /v1/providers                     free-tier status, availability, health, capabilities
 //   GET    /v1/strategies                    [{name, description, active}]
 //   POST   /v1/route[?compare=1]             dry run: the ranked plan for a spec (+ `strategy`);
@@ -49,6 +52,9 @@ const STATUS: Record<ErrorKind, number> = {
   transient: 502,
 };
 
+/** Seconds a create that answered 409 (the same key's first create is still running) should wait. */
+const CREATE_RETRY_AFTER_SEC = 2;
+
 async function body(req: IncomingMessage, limit = 64 * 1024 * 1024): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -70,9 +76,9 @@ async function json<T>(req: IncomingMessage): Promise<T> {
   }
 }
 
-function send(res: ServerResponse, status: number, payload: unknown) {
+function send(res: ServerResponse, status: number, payload: unknown, headers: Record<string, string> = {}) {
   const text = JSON.stringify(payload);
-  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(text) });
+  res.writeHead(status, { ...headers, "content-type": "application/json", "content-length": Buffer.byteLength(text) });
   res.end(text);
 }
 
@@ -230,7 +236,16 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
       if (!id) {
         if (method === "POST") {
           const key = idempotencyKey(req);
-          const sbx = await router.create(callerSpec(await json<SandboxSpec>(req)), key === undefined ? {} : { idempotencyKey: key });
+          const spec = callerSpec(await json<SandboxSpec>(req));
+          let sbx;
+          try {
+            sbx = await router.create(spec, key === undefined ? {} : { idempotencyKey: key });
+          } catch (raw) {
+            // The first create with this key is still choosing a provider: its answer is coming.
+            const err = classify(raw);
+            if (err.kind !== "conflict") throw raw;
+            return send(res, 409, { error: err.message, kind: err.kind, provider: err.provider }, { "retry-after": String(CREATE_RETRY_AFTER_SEC) });
+          }
           return send(res, sbx.reused ? 200 : 201, { ...(await sbx.info()), route: sbx.route });
         }
         if (method === "GET") return send(res, 200, await router.list({ all: url.searchParams.get("all") === "1" }));

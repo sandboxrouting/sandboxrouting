@@ -593,7 +593,8 @@ sbr secrets Sandbox OpenAI    # an item's fields and their op:// references (nev
 ```
 
 **REST API:** `sbr serve --port 8787`. Set `serverToken` in config (or `SBR_SERVER_TOKEN`)
-to require `Authorization: Bearer …`. The endpoints are listed at the top of
+to require `Authorization: Bearer …`. The sandbox calls' contract (bodies, statuses, errors,
+`Idempotency-Key`, examples) is [docs/rest.md](docs/rest.md), held true by a test. The endpoints are listed at the top of
 [src/server/http.ts](src/server/http.ts): `POST /v1/sandboxes`,
 `POST /v1/sandboxes/{id}/exec`, `GET|PUT /v1/sandboxes/{id}/files?path=`,
 `GET /v1/providers`, `POST /v1/route[?compare=1]`, `GET /v1/strategies`,

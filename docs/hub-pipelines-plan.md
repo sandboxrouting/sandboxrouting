@@ -193,7 +193,7 @@ Nothing to build here either; these are the settings the hub's deployment needs,
 | Milestone | State | Commit | Date | Notes |
 | --- | --- | --- | --- | --- |
 | SR1 | done | 4f93281 | 2026-12-05 | `docs/rest.md`, `test/rest-contract.test.ts` (28 tests), `retry-after: 2` on the create's 409. Checked by hand: renaming a `SandboxView` field, dropping the 503's `attempts`, answering a repeat create with 201 and removing the 409's header each fail the test. |
-| SR2 | not started | | | |
+| SR2 | in progress | | 2026-12-05 | Started after merging main (0.5.0, the hosted broker) into this branch at 0e8c1b6. |
 
 Decisions the plan did not cover:
 

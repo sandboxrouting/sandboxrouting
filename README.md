@@ -969,6 +969,10 @@ sbr check --provider koyeb     # a paid-only provider runs only when you name it
 Each provider gets one small sandbox: it runs a command, writes, reads back and lists a
 file, then kills the sandbox. The check prints `ok` or the provider's own error.
 
+`sbr check --runner-host` asks whether each provider can host a pipeline job's runner: a custom
+image, a detached process that outlives its command, outbound HTTPS, files, a six-hour life.
+What it checks, how to read it, and the results so far: [docs/runner-hosts.md](docs/runner-hosts.md).
+
 ## Development
 
 ```bash

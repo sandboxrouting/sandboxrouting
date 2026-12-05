@@ -8,6 +8,8 @@
 //   SBR_SWEEP_TOKEN     lets a cron trigger call POST /internal/sweep
 //   SBR_HOSTED_MAX_LIVE live sandboxes an account may have at once (default 10)
 //   DATABASE_POOL_MAX   connections this process opens at most (default 10)
+//   SBR_BROKER_URL      the hosted broker's public URL (https://broker.sandboxrouting.com): brokered
+//                       secrets then go through it where the provider doesn't inject them itself
 //
 // Every outgoing connection goes through the egress guard (egress.ts), and it refuses to start
 // if the guard doesn't hold. Only Cloud KMS and its metadata-server token bypass it.
@@ -50,7 +52,10 @@ if (pending.length) fail(`migration${pending.length === 1 ? "" : "s"} ${pending.
 const maxLive = Number(env["SBR_HOSTED_MAX_LIVE"] ?? 10);
 if (!Number.isInteger(maxLive) || maxLive < 1) fail("SBR_HOSTED_MAX_LIVE must be a whole number of at least 1");
 
-const server = createHostedServer({ db, secrets: secrets!, sweepToken: env["SBR_SWEEP_TOKEN"] || undefined, maxLive, version });
+const brokerUrl = env["SBR_BROKER_URL"] || undefined;
+if (brokerUrl && !/^https:\/\/[^/]+\/?$/.test(brokerUrl)) fail("SBR_BROKER_URL must be an https:// origin, such as https://broker.sandboxrouting.com");
+
+const server = createHostedServer({ db, secrets: secrets!, sweepToken: env["SBR_SWEEP_TOKEN"] || undefined, maxLive, version, ...(brokerUrl ? { brokerUrl } : {}) });
 // Long commands: Cloud Run's request timeout is the limit, not Node's.
 server.requestTimeout = 0;
 const port = Number(env["PORT"] ?? 8788);

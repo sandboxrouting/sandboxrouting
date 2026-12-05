@@ -14,3 +14,6 @@ export { hostedAdapters } from "../../../src/hosted/catalog.js";
 export { toRouterConfig } from "../../../src/hosted/config.js";
 export { Secrets, OpSdkResolver, type OpSdkOptions } from "../../../src/core/secrets/index.js";
 export type { RouterConfig } from "../../../src/core/config.js";
+export { checkGrant, BrokerError } from "../../../src/broker/server.js";
+export type { BrokerClient, GrantRequest, GrantSecret } from "../../../src/broker/client.js";
+export { forwardGateway, parseGatewayPath, redactGatewayPath, sendJson } from "../../../src/broker/gateway.js";

@@ -8,13 +8,17 @@
 //   /v1/…                          the router's REST API (src/server/http.ts), without /v1/jobs
 //   POST /internal/sweep           sweep token: reconciles every account with sandboxes that may
 //                                  still be running (deadlines the provider doesn't enforce, boxes
-//                                  the ledger closed but the provider still runs)
+//                                  the ledger closed but the provider still runs), then the broker's
+//                                  grants (revokes those whose sandbox ended, deletes old ones)
 //   GET  /health                   checks the database
 //   GET  /robots.txt               no crawler. This host is an API on the Search Console domain,
 //                                  and a 401 or a 404 there is an indexing error.
 //
 // /mcp and /v1 take an X-1Password-Token header: a service-account token used for that request
 // instead of the account's saved one, and never stored.
+//
+// With brokerUrl, brokered secrets that no provider injects itself go through the hosted broker
+// (back/src/hosted-broker/): this service writes the grants, the broker reads them.
 //
 // Nothing runs between requests: Cloud Scheduler calls the sweep.
 
@@ -29,6 +33,7 @@ import { AccountSecrets } from "./onepassword.js";
 import { ONEPASSWORD_HEADER } from "../hosted.js";
 import { accountRouter, type AccountRouterDeps } from "./account.js";
 import { registerVaultTools } from "./tools.js";
+import { reconcileGrants } from "./grants.js";
 import { createMcpServer, handleRequest, type OpSdkOptions, type ProviderAdapter } from "./from-router.js";
 
 export interface HostedOptions {
@@ -40,6 +45,8 @@ export interface HostedOptions {
   sweepToken?: string;
   /** Live sandboxes an account may have at once. Default 10. */
   maxLive?: number;
+  /** The hosted broker's public URL (SBR_BROKER_URL). Without it, no gateway brokering. */
+  brokerUrl?: string;
   /** The providers it runs. Default: the hosted catalog's. */
   adapters?: () => ProviderAdapter[];
   version?: string;
@@ -90,6 +97,8 @@ export interface SweepResult {
   failed: number;
   reaped: number;
   errors: number;
+  /** Broker grants revoked because their sandbox ended, and old ones deleted. */
+  grants: { revoked: number; forgotten: number };
 }
 
 export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
@@ -105,6 +114,7 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
     maxLive: opts.maxLive ?? 10,
     version,
     log,
+    ...(opts.brokerUrl ? { brokerUrl: opts.brokerUrl } : {}),
     ...(opts.adapters ? { adapters: opts.adapters } : {}),
     ...(opts.now ? { now: opts.now } : {}),
   };
@@ -152,7 +162,7 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
           OR EXISTS (SELECT 1 FROM jsonb_each(r.data->'sandboxes') s WHERE s.value->>'state' IN ('creating', 'running', 'paused'))
        ORDER BY account_id`,
     );
-    const out: SweepResult = { accounts: rows.length, stopped: 0, failed: 0, reaped: 0, errors: 0 };
+    const out: SweepResult = { accounts: rows.length, stopped: 0, failed: 0, reaped: 0, errors: 0, grants: { revoked: 0, forgotten: 0 } };
     for (const { account_id } of rows) {
       try {
         const router = await accountRouter(deps, { sweep: true, accountId: account_id });
@@ -164,6 +174,13 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
         out.errors++;
         log(`hosted: sweeping account ${account_id} failed`, err);
       }
+    }
+    // After the ledgers: a sandbox the sweep just stopped loses its grant in the same run.
+    try {
+      out.grants = await reconcileGrants(db);
+    } catch (err) {
+      out.errors++;
+      log("hosted: reconciling broker grants failed", err);
     }
     return out;
   }

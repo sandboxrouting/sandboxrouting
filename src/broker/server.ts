@@ -16,13 +16,11 @@
 // runs never sees the value unless config says `resolve: "router"`. See docs/brokered-secrets.md.
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { headerValue } from "../core/secrets/bindings.js";
 import { isSecretRef } from "../core/secrets/types.js";
 import type { Secrets } from "../core/secrets/index.js";
-import { scrubStream, scrubText, type Swap } from "./scrub.js";
+import { forwardGateway, parseGatewayPath, redactGatewayPath, sendJson } from "./gateway.js";
 import type { BrokerClient, GrantRequest, GrantSecret } from "./client.js";
 
 export interface BrokerOptions {
@@ -53,7 +51,6 @@ interface Grant {
   secrets: Map<string, GrantSecret>;
 }
 
-const HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "host"]);
 const MAX_ADMIN_BODY = 1 << 20;
 const KEEP_EXPIRED_MS = 7 * 24 * 3600_000;
 const ID = /^[A-Za-z0-9._:-]{1,200}$/;
@@ -221,69 +218,25 @@ export class Broker {
   }
 
   private async gateway(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
-    const m = /^\/g\/([^/]+)\/([A-Za-z_][A-Za-z0-9_]*)(\/[^]*)?$/.exec(path);
     const refuse = (status: number, reason: string) => {
-      this.opts.audit?.({ type: "refused", reason, path: redact(path) });
+      this.opts.audit?.({ type: "refused", reason, path: redactGatewayPath(path) });
       req.resume();
       send(res, status, { error: reason });
     };
-    if (!m) return refuse(404, "not a gateway path (/g/<grant>/<NAME>/…)");
-    const id = this.byToken.get(hash(m[1]!));
+    const p = parseGatewayPath(path);
+    if (!p) return refuse(404, "not a gateway path (/g/<grant>/<NAME>/…)");
+    const id = this.byToken.get(hash(p.token));
     const g = id === undefined ? undefined : this.grants.get(id);
     if (!g || g.expiresAt <= this.now()) return refuse(403, "unknown or expired grant");
-    const name = m[2]!;
-    const s = g.secrets.get(name);
-    if (!s) return refuse(404, `${name} isn't brokered for this sandbox`);
-    const value = (await this.values([s])).get(name)!;
-    const rest = m[3] ?? "/";
-    const host = s.hosts[0]!;
-    const target = new URL(this.opts.upstream?.(host) ?? `https://${host}`);
-
-    const headers: Record<string, string | string[]> = {};
-    for (const [k, v] of Object.entries(req.headers)) {
-      if (v === undefined || HOP.has(k) || k.startsWith("x-forwarded-")) continue;
-      headers[k] = v;
-    }
-    headers["host"] = host;
-    // Swapping a value back in a compressed body can't work: ask for none.
-    headers["accept-encoding"] = "identity";
-    headers[s.header.toLowerCase()] = headerValue(s, value);
-    const swaps: Swap[] = [{ from: value, to: s.placeholder }];
-
-    const open = target.protocol === "http:" ? httpRequest : httpsRequest;
-    const upstream = open({
-      protocol: target.protocol,
-      hostname: target.hostname,
-      port: target.port || undefined,
-      // `rest` is only ever a path on the fixed host: the URL above decides where it goes.
-      path: rest,
-      method: req.method,
-      headers,
-      servername: host,
-    });
-    await new Promise<void>((resolve) => {
-      upstream.on("response", (up) => {
-        const out: Record<string, string | string[]> = {};
-        for (const [k, v] of Object.entries(up.headers)) {
-          if (v === undefined || HOP.has(k) || k === "content-length") continue;
-          out[k] = Array.isArray(v) ? v.map((x) => scrubText(x, swaps)) : scrubText(v, swaps);
-        }
-        res.writeHead(up.statusCode ?? 502, up.statusMessage, out);
-        up.pipe(scrubStream(swaps)).pipe(res);
-        res.on("close", resolve);
-        this.opts.audit?.({ type: "request", id: g.id, name, host, method: req.method ?? "GET", path: rest.split("?")[0]!, status: up.statusCode ?? 0 });
-      });
-      upstream.on("error", (err) => {
-        if (!res.headersSent) sendJson(res, 502, { error: `upstream ${host}: ${err.message}` });
-        else res.destroy();
-        resolve();
-      });
-      req.pipe(upstream);
-    });
+    const s = g.secrets.get(p.name);
+    if (!s) return refuse(404, `${p.name} isn't brokered for this sandbox`);
+    const value = (await this.values([s])).get(p.name)!;
+    const status = await forwardGateway(req, res, s, value, p.rest, this.opts.upstream ? { upstream: this.opts.upstream } : {});
+    this.opts.audit?.({ type: "request", id: g.id, name: p.name, host: s.hosts[0]!, method: req.method ?? "GET", path: p.rest.split("?")[0]!, status });
   }
 }
 
-class BrokerError extends Error {
+export class BrokerError extends Error {
   constructor(
     readonly status: number,
     message: string,
@@ -292,7 +245,8 @@ class BrokerError extends Error {
   }
 }
 
-function checkGrant(req: GrantRequest): void {
+/** Checks a grant request's shape; throws BrokerError (400) naming the first problem. */
+export function checkGrant(req: GrantRequest): void {
   if (!req || typeof req !== "object") throw new BrokerError(400, "a grant is an object");
   if (typeof req.id !== "string" || !ID.test(req.id)) throw new BrokerError(400, "id must be 1 to 200 letters, digits, '.', '_', ':' or '-'");
   if (typeof req.expiresAt !== "number" || !Number.isFinite(req.expiresAt)) throw new BrokerError(400, "expiresAt must be a time in ms");
@@ -308,18 +262,8 @@ function checkGrant(req: GrantRequest): void {
   }
 }
 
-/** The grant token in a path, hidden for logs. */
-function redact(path: string): string {
-  return path.replace(/^\/g\/[^/]+/, "/g/…").split("?")[0]!;
-}
-
 function send(res: ServerResponse, status: number, body: unknown): void {
   sendJson(res, status, body);
-}
-
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  const text = JSON.stringify(body);
-  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(text) }).end(text);
 }
 
 async function readJson(req: IncomingMessage): Promise<unknown> {

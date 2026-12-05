@@ -45,7 +45,7 @@ var __toESM = (mod, isNodeMode, target2) => (target2 = mod != null ? __create(__
 // ../src/version.ts
 import { readFileSync } from "node:fs";
 function packageVersion() {
-  if (true) return "0.4.1";
+  if (true) return "0.5.0";
   cached ??= JSON.parse(
     readFileSync(new URL("../package.json", import.meta.url), "utf8")
   ).version;

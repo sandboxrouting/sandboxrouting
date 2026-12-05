@@ -192,9 +192,22 @@ Nothing to build here either; these are the settings the hub's deployment needs,
 
 | Milestone | State | Commit | Date | Notes |
 | --- | --- | --- | --- | --- |
-| SR1 | in progress | | 2026-12-05 | |
+| SR1 | done | 4f93281 | 2026-12-05 | `docs/rest.md`, `test/rest-contract.test.ts` (28 tests), `retry-after: 2` on the create's 409. Checked by hand: renaming a `SandboxView` field, dropping the 503's `attempts`, answering a repeat create with 201 and removing the 409's header each fail the test. |
 | SR2 | not started | | | |
 
 Decisions the plan did not cover:
 
-- (none yet)
+- SR1: the 409 carries `retry-after: 2` for any `conflict` a create raises, not only the in-progress one (today
+  that is the only one); waiting and retrying is right for any of them.
+- SR1: the test runs every ```` ```http ```` example in `docs/rest.md` as written, against a fresh server with one
+  sandbox (whose id the examples write as `sbr_Xq3pT9vL2mN8`), and compares status, the listed headers and the
+  body's shape (keys and JSON types; `metadata`'s keys are data). An example of a repeat (200) or an in-progress
+  (409) create is run after the same request. So an example the server doesn't answer as written fails the test.
+- SR1: a 413 and a 402 have no example in `docs/rest.md` (a 64 MiB body is slow to send in a test; the 402 needs
+  a router built with `maxLive`). The 402 is tested by hand; the 413 is documented from the code only.
+- SR1: `GET /v1/sandboxes/{id}`, `POST .../timeout` and the streamed exec are documented and tested but marked
+  not stable, since the hub doesn't use them yet.
+- SR1: `docs/rest.md` is not added to the site's docs list (`web/src/lib/docs.ts`); the plan doesn't ask for it.
+- SR1: the AGENTS.md rule names the hub's repository (Jccorzo/cgs) as the owner to ask, and says that adding a
+  response key doesn't break the hub but still means updating the document and the test, which pin exact keys.
+- Commits leave out the co-author trailer that names a model, per the rule of no model name in a commit.

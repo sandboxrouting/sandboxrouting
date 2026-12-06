@@ -675,12 +675,12 @@ function isValidCidr(ip, version2) {
   }
   return false;
 }
-function floatSafeRemainder(val, step2) {
+function floatSafeRemainder(val, step3) {
   const valDecCount = (val.toString().split(".")[1] || "").length;
-  const stepDecCount = (step2.toString().split(".")[1] || "").length;
+  const stepDecCount = (step3.toString().split(".")[1] || "").length;
   const decCount = valDecCount > stepDecCount ? valDecCount : stepDecCount;
   const valInt = Number.parseInt(val.toFixed(decCount).replace(".", ""));
-  const stepInt = Number.parseInt(step2.toFixed(decCount).replace(".", ""));
+  const stepInt = Number.parseInt(step3.toFixed(decCount).replace(".", ""));
   return valInt % stepInt / 10 ** decCount;
 }
 function deepPartialify(schema) {
@@ -4622,10 +4622,10 @@ function checkJobSpec(spec2) {
     return 'sandbox must be a request object, e.g. { "providers": ["e2b"] }';
   }
   const stepProblem = (list, what) => {
-    for (const [i, step2] of list.entries()) {
-      if (!step2 || typeof step2.run !== "string" || !step2.run.trim()) return `${what}[${i}].run must be a command`;
-      if (step2.timeoutSec !== void 0 && !(Number.isFinite(step2.timeoutSec) && step2.timeoutSec > 0)) return `${what}[${i}].timeoutSec must be positive`;
-      if (step2.retries !== void 0 && !(Number.isInteger(step2.retries) && step2.retries >= 0)) return `${what}[${i}].retries must be a whole number`;
+    for (const [i, step3] of list.entries()) {
+      if (!step3 || typeof step3.run !== "string" || !step3.run.trim()) return `${what}[${i}].run must be a command`;
+      if (step3.timeoutSec !== void 0 && !(Number.isFinite(step3.timeoutSec) && step3.timeoutSec > 0)) return `${what}[${i}].timeoutSec must be positive`;
+      if (step3.retries !== void 0 && !(Number.isInteger(step3.retries) && step3.retries >= 0)) return `${what}[${i}].retries must be a whole number`;
     }
     return void 0;
   };
@@ -6707,10 +6707,10 @@ function safe(what, name) {
   if (!SAFE_NAME.test(name)) throw new SandboxRouterError("invalid", `${what} ${JSON.stringify(name)} may only contain letters, digits, "_" and "-"`);
   return name;
 }
-function refFor(step2, data3, now) {
-  if (!Number.isSafeInteger(step2) || step2 < 0) throw new SandboxRouterError("invalid", `checkpoint step must be a non-negative integer, not ${step2}`);
+function refFor(step3, data3, now) {
+  if (!Number.isSafeInteger(step3) || step3 < 0) throw new SandboxRouterError("invalid", `checkpoint step must be a non-negative integer, not ${step3}`);
   const hash2 = sha256(data3);
-  return { key: `${step2}-${hash2.slice(0, 16)}`, sha256: hash2, bytes: data3.byteLength, step: step2, at: new Date(now).toISOString() };
+  return { key: `${step3}-${hash2.slice(0, 16)}`, sha256: hash2, bytes: data3.byteLength, step: step3, at: new Date(now).toISOString() };
 }
 function verified(jobId, ref2, data3) {
   const hash2 = sha256(data3);
@@ -6854,9 +6854,9 @@ var init_checkpoint = __esm({
       jobDir(jobId) {
         return join3(this.dir, safe("job id", jobId));
       }
-      async put(jobId, step2, data3) {
+      async put(jobId, step3, data3) {
         const dir = this.jobDir(jobId);
-        const ref2 = refFor(step2, data3, this.now());
+        const ref2 = refFor(step3, data3, this.now());
         await mkdir2(dir, { recursive: true, mode: 448 });
         await writeWhole(join3(dir, `${ref2.key}.tgz`), data3);
         return ref2;
@@ -6893,9 +6893,9 @@ var init_checkpoint = __esm({
       }
       now;
       jobs = /* @__PURE__ */ new Map();
-      async put(jobId, step2, data3) {
+      async put(jobId, step3, data3) {
         safe("job id", jobId);
-        const ref2 = refFor(step2, data3, this.now());
+        const ref2 = refFor(step3, data3, this.now());
         let archives = this.jobs.get(jobId);
         if (!archives) this.jobs.set(jobId, archives = /* @__PURE__ */ new Map());
         archives.set(ref2.key, new Uint8Array(data3));
@@ -6977,7 +6977,7 @@ var init_runner = __esm({
     AVOID = /* @__PURE__ */ new Set(["lost", "unhealthy", "provider-refused", "circuit-open", "prepare-failed", "free-credit"]);
     iso4 = (ms4) => new Date(ms4).toISOString();
     tail = (s2, n = TAIL) => s2.length > n ? s2.slice(-n) : s2;
-    label = (k, step2) => step2.name ? `${k} (${step2.name})` : `${k}`;
+    label = (k, step3) => step3.name ? `${k} (${step3.name})` : `${k}`;
     BoxFailure = class extends Error {
       constructor(err, what, ms4 = 0) {
         super(`${what}: ${err.message}`);
@@ -7201,8 +7201,8 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
         const from = (this.rec.checkpoint?.step ?? -1) + 1;
         return Math.max(0, ...this.spec.steps.slice(from).map((s2) => this.stepTimeoutSec(s2)));
       }
-      stepTimeoutSec(step2) {
-        return step2.timeoutSec ?? this.policy.defaultStepTimeoutSec;
+      stepTimeoutSec(step3) {
+        return step3.timeoutSec ?? this.policy.defaultStepTimeoutSec;
       }
       // ------------------------------------------------------------------ preparing
       /** preparing: setup, then the workspace from the last checkpoint (or the initial files). Idempotent. */
@@ -7218,10 +7218,10 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
           const r = await this.boxCall("creating the workdir", () => sbx2.commands.run(`mkdir -p ${shellQuote(paths.workdir)}`));
           if (r.exitCode !== 0) return this.move("prepare-failed", `creating ${paths.workdir} exited ${r.exitCode}: ${tail(r.stderr, 300).trim()}`);
         }
-        for (const [i, step2] of setup.entries()) {
-          const r = await this.boxCall(`setup ${label(i, step2)}`, () => sbx2.commands.run(step2.run, this.execOptions(step2, paths)));
+        for (const [i, step3] of setup.entries()) {
+          const r = await this.boxCall(`setup ${label(i, step3)}`, () => sbx2.commands.run(step3.run, this.execOptions(step3, paths)));
           if (r.exitCode !== 0) {
-            return this.move("prepare-failed", `setup ${label(i, step2)} exited ${r.exitCode}: ${tail(r.stderr || r.stdout, 300).trim()}`);
+            return this.move("prepare-failed", `setup ${label(i, step3)} exited ${r.exitCode}: ${tail(r.stderr || r.stdout, 300).trim()}`);
           }
         }
         await this.fence();
@@ -7234,9 +7234,9 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
       /** Why continuing from step `from` is unsafe: it would run a step that isn't idempotent again. */
       replayProblem(from) {
         for (let i = from; i < this.rec.cursor; i++) {
-          const step2 = this.spec.steps[i];
-          if (step2.idempotent === false) {
-            return `continuing from the last checkpoint (step ${from}) would run step ${label(i, step2)} again, and it isn't idempotent`;
+          const step3 = this.spec.steps[i];
+          if (step3.idempotent === false) {
+            return `continuing from the last checkpoint (step ${from}) would run step ${label(i, step3)} again, and it isn't idempotent`;
           }
         }
         return void 0;
@@ -7287,46 +7287,46 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
        * before it, and only if it's idempotent.
        */
       async takeOverStep(k, box47) {
-        const step2 = this.spec.steps[k];
-        if (step2.idempotent === false) {
-          return this.fail(`step ${label(k, step2)} was running when its runner stopped; its outcome is unknown and it isn't idempotent, so it isn't run again`);
+        const step3 = this.spec.steps[k];
+        if (step3.idempotent === false) {
+          return this.fail(`step ${label(k, step3)} was running when its runner stopped; its outcome is unknown and it isn't idempotent, so it isn't run again`);
         }
         if (this.attemptsUsed(k) >= this.policy.maxStepAttempts) {
-          return this.fail(`step ${label(k, step2)} didn't finish in ${this.policy.maxStepAttempts} attempts`);
+          return this.fail(`step ${label(k, step3)} didn't finish in ${this.policy.maxStepAttempts} attempts`);
         }
         const gone25 = await this.goneReason(box47);
         if (gone25) return this.move(gone25, `box ${box47.sandboxId} on ${box47.provider} is gone`);
-        await this.move("orphaned", `its runner stopped during step ${label(k, step2)}, which may still be running there`);
+        await this.move("orphaned", `its runner stopped during step ${label(k, step3)}, which may still be running there`);
       }
       /** The planned checks before step k (docs §3). True when the job left the box or failed. */
       async boundary(k) {
         await this.renewIfDue();
         const box47 = this.rec.box;
-        const step2 = this.spec.steps[k];
+        const step3 = this.spec.steps[k];
         const data3 = await this.router.ledger.read();
         const now = this.now();
         const s2 = data3.sandboxes[box47.sandboxId];
         if (!s2 || s2.state !== "running" || effectiveState(s2, now) !== "running") throw gone(box47);
-        const better = await this.betterPlace(box47, step2, data3, now);
+        const better = await this.betterPlace(box47, step3, data3, now);
         if (better && this.rec.migrations < this.policy.maxMigrations) {
           await this.plannedLeave(better.reason, better.detail);
           return true;
         }
-        const needSec = this.stepTimeoutSec(step2) + this.policy.deadlineMarginSec;
+        const needSec = this.stepTimeoutSec(step3) + this.policy.deadlineMarginSec;
         const leftMs = Date.parse(s2.expiresAt) - now;
         if (leftMs >= needSec * 1e3 || await this.extend(box47, s2, needSec)) return false;
-        await this.plannedLeave("deadline", `box ${box47.sandboxId} has ${Math.max(0, Math.floor(leftMs / 1e3))} s left and step ${label(k, step2)} needs ${needSec} s`);
+        await this.plannedLeave("deadline", `box ${box47.sandboxId} has ${Math.max(0, Math.floor(leftMs / 1e3))} s left and step ${label(k, step3)} needs ${needSec} s`);
         return true;
       }
       /** A reason to leave a box that still works, or undefined to stay. */
-      async betterPlace(box47, step2, data3, now) {
+      async betterPlace(box47, step3, data3, now) {
         const refused14 = activeMarks(data3, box47.provider, now).find(
           (m4) => (m4.kind === "quota" || m4.kind === "auth") && Date.parse(m4.at) >= Date.parse(box47.placedAt)
         );
         if (refused14) return { reason: "provider-refused", detail: `${box47.provider}: ${refused14.detail ?? refused14.kind}` };
         const health = providerHealth(data3, box47.provider, now, this.router.config.routing.circuitBreaker);
         if (health.circuit === "open") return { reason: "circuit-open", detail: `${box47.provider} failed ${health.consecutiveFailures} times in a row` };
-        const short = box47.billing === "free" && this.freeRunsShort(box47, step2, data3, now);
+        const short = box47.billing === "free" && this.freeRunsShort(box47, step3, data3, now);
         const paid = this.policy.rebalance && box47.billing === "paid";
         if (!short && !paid) return void 0;
         const first = (await this.router.plan(this.request())).ordered[0];
@@ -7336,13 +7336,13 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
         return void 0;
       }
       /** The box's free tier is used up, or won't pay for the next step at its full timeout. */
-      freeRunsShort(box47, step2, data3, now) {
+      freeRunsShort(box47, step3, data3, now) {
         const info = this.router.adapter(box47.provider).info;
         const cfg = this.router.config.providers[box47.provider];
         const free = freeStatus(info, cfg, data3, now);
         if (free.state === "exhausted") return true;
         if (free.state !== "available") return false;
-        const secs = this.stepTimeoutSec(step2);
+        const secs = this.stepTimeoutSec(step3);
         const s2 = data3.sandboxes[box47.sandboxId];
         const rate = ratePerSecond(effectivePricing(info, cfg), s2?.cpu ?? info.pricing.defaultCpu, s2?.memoryMiB ?? info.pricing.defaultMemoryMiB);
         return free.remaining < (free.unit === "hours" ? secs / 3600 : secs * rate);
@@ -7371,19 +7371,19 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
         await this.move(reason, detail);
       }
       async runStep(k) {
-        const step2 = this.spec.steps[k];
+        const step3 = this.spec.steps[k];
         const { sbx: sbx2, paths } = this.handle();
         if (this.attemptsUsed(k) >= this.policy.maxStepAttempts) {
-          return this.fail(`step ${label(k, step2)} didn't finish in ${this.policy.maxStepAttempts} attempts`);
+          return this.fail(`step ${label(k, step3)} didn't finish in ${this.policy.maxStepAttempts} attempts`);
         }
         await this.write({ type: "stepStarted", step: k, at: iso4(this.now()) });
         if (this.placedHere?.sandboxId === sbx2.id) this.placedHere.steps++;
-        this.emit({ type: "stepStarted", step: k, attempt: this.rec.inFlight?.attempt ?? 1, name: step2.name });
+        this.emit({ type: "stepStarted", step: k, attempt: this.rec.inFlight?.attempt ?? 1, name: step3.name });
         const startedAt = this.now();
-        const timeoutMs = this.stepTimeoutSec(step2) * 1e3;
+        const timeoutMs = this.stepTimeoutSec(step3) * 1e3;
         let r;
         try {
-          r = await this.boxCall(`step ${label(k, step2)}`, () => sbx2.commands.run(step2.run, this.execOptions(step2, paths)), { step: k, retryTransient: false });
+          r = await this.boxCall(`step ${label(k, step3)}`, () => sbx2.commands.run(step3.run, this.execOptions(step3, paths)), { step: k, retryTransient: false });
         } catch (err) {
           if (!(err instanceof BoxFailure && err.err.kind === "transient" && err.ms >= timeoutMs)) throw err;
           r = { exitCode: 124, stdout: "", stderr: err.message };
@@ -7401,12 +7401,12 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
           stdoutTail: tail(r.stdout),
           stderrTail: tail(r.stderr)
         };
-        if (r.exitCode === 0) return this.stepSucceeded(k, step2, result);
-        return this.stepExited(k, step2, result, endedAt - startedAt);
+        if (r.exitCode === 0) return this.stepSucceeded(k, step3, result);
+        return this.stepExited(k, step3, result, endedAt - startedAt);
       }
-      async stepSucceeded(k, step2, result) {
+      async stepSucceeded(k, step3, result) {
         let checkpoint;
-        if (!step2.noCheckpoint && this.policy.checkpoint === "every-step") {
+        if (!step3.noCheckpoint && this.policy.checkpoint === "every-step") {
           try {
             checkpoint = await this.capture(k);
           } catch (err) {
@@ -7422,21 +7422,21 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
         }
       }
       /** The command exited non-zero: the step's own failure, unless it was killed for memory. */
-      async stepExited(k, step2, result, ms4) {
-        if (result.exitCode === 137 && this.policy.growMemoryOnOom && step2.idempotent !== false && ms4 < this.stepTimeoutSec(step2) * 1e3) {
+      async stepExited(k, step3, result, ms4) {
+        if (result.exitCode === 137 && this.policy.growMemoryOnOom && step3.idempotent !== false && ms4 < this.stepTimeoutSec(step3) * 1e3) {
           const memory = await this.boxMemoryMiB();
           if (memory && memory < this.policy.maxMemoryMiB && this.attemptsUsed(k) < this.policy.maxStepAttempts && this.rec.migrations < this.policy.maxMigrations) {
-            return this.move("oom", `step ${label(k, step2)} was killed (exit 137) with ${memory} MiB`, Math.min(memory * 2, this.policy.maxMemoryMiB));
+            return this.move("oom", `step ${label(k, step3)} was killed (exit 137) with ${memory} MiB`, Math.min(memory * 2, this.policy.maxMemoryMiB));
           }
         }
-        if ((this.rec.attempts[String(k)]?.exitFailures ?? 0) < (step2.retries ?? 0)) {
+        if ((this.rec.attempts[String(k)]?.exitFailures ?? 0) < (step3.retries ?? 0)) {
           const reason = `exit ${result.exitCode}`;
           await this.write({ type: "stepRetry", reason, exit: true });
           this.emit({ type: "retrying", step: k, reason, delayMs: 0 });
           await this.restoreBeforeStep(k);
           return;
         }
-        return this.fail(`step ${label(k, step2)} exited ${result.exitCode}`, result);
+        return this.fail(`step ${label(k, step3)} exited ${result.exitCode}`, result);
       }
       /** Starts of step k that weren't retries of a non-zero exit: infrastructure attempts, the current one included. */
       attemptsUsed(k) {
@@ -7447,11 +7447,11 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
         const box47 = currentBox(this.rec);
         return box47 && (await this.router.ledger.read()).sandboxes[box47.sandboxId]?.memoryMiB;
       }
-      execOptions(step2, paths) {
+      execOptions(step3, paths) {
         return {
-          cwd: step2.cwd ? posix2.resolve(paths.workdir, step2.cwd) : paths.workdir,
-          env: { ...this.spec.env, ...step2.env },
-          timeoutSec: this.stepTimeoutSec(step2),
+          cwd: step3.cwd ? posix2.resolve(paths.workdir, step3.cwd) : paths.workdir,
+          env: { ...this.spec.env, ...step3.env },
+          timeoutSec: this.stepTimeoutSec(step3),
           onStdout: this.opts.onStdout,
           onStderr: this.opts.onStderr
         };
@@ -7482,22 +7482,22 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
           throw new BoxFailure(why, "restoring the workspace");
         }
       }
-      async capture(step2) {
+      async capture(step3) {
         const { sbx: sbx2, paths } = this.handle();
         const data3 = await this.boxCall("checkpointing the workspace", () => captureWorkspace(sbx2, paths, { maxBytes: this.policy.maxCheckpointBytes }));
         try {
-          return await this.deps.store.put(this.id, step2, data3);
+          return await this.deps.store.put(this.id, step3, data3);
         } catch (err) {
           const why = new SandboxRouterError("invalid", err instanceof Error ? err.message : String(err));
-          throw new BoxFailure(why, `couldn't save the workspace after step ${label(step2, this.spec.steps[step2])}`);
+          throw new BoxFailure(why, `couldn't save the workspace after step ${label(step3, this.spec.steps[step3])}`);
         }
       }
       /** Saves the workspace as it is now (it holds every step before the cursor). */
       async checkpointNow() {
-        const step2 = this.rec.cursor - 1;
-        const ref2 = await this.capture(step2);
+        const step3 = this.rec.cursor - 1;
+        const ref2 = await this.capture(step3);
         await this.write({ type: "checkpointed", checkpoint: ref2 });
-        this.emit({ type: "checkpointed", step: step2, bytes: ref2.bytes });
+        this.emit({ type: "checkpointed", step: step3, bytes: ref2.bytes });
         await this.prune(ref2);
       }
       /** Old archives only cost disk; a failed prune is retried by the next one. */
@@ -7545,12 +7545,12 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
         const rec = this.rec;
         const inFlight = rec.state === "running" ? rec.inFlight : void 0;
         if (inFlight) {
-          const step2 = this.spec.steps[inFlight.step];
-          if ((kind === "not_found" || kind === "transient") && step2.idempotent === false) {
-            return this.fail(`step ${label(inFlight.step, step2)} isn't idempotent and its outcome is unknown (${f.message}), so it isn't run again`);
+          const step3 = this.spec.steps[inFlight.step];
+          if ((kind === "not_found" || kind === "transient") && step3.idempotent === false) {
+            return this.fail(`step ${label(inFlight.step, step3)} isn't idempotent and its outcome is unknown (${f.message}), so it isn't run again`);
           }
           if (this.attemptsUsed(inFlight.step) >= this.policy.maxStepAttempts) {
-            return this.fail(`step ${label(inFlight.step, step2)} didn't finish in ${this.policy.maxStepAttempts} attempts; last: ${f.message}`);
+            return this.fail(`step ${label(inFlight.step, step3)} didn't finish in ${this.policy.maxStepAttempts} attempts; last: ${f.message}`);
           }
         }
         const box47 = currentBox(rec);
@@ -8298,8 +8298,8 @@ async function rpc(ctx, action, params) {
     headers: { "content-type": "application/x-www-form-urlencoded", "x-acs-action": action, "x-acs-version": VERSION },
     raw: form.toString()
   }).catch((err) => {
-    const said = err instanceof HttpError ? Number(/"HttpStatusCode"\s*:\s*(\d{3})/.exec(err.message)?.[1]) : NaN;
-    throw said >= 400 && said !== err.status ? new HttpError(said, err.message) : err;
+    const said2 = err instanceof HttpError ? Number(/"HttpStatusCode"\s*:\s*(\d{3})/.exec(err.message)?.[1]) : NaN;
+    throw said2 >= 400 && said2 !== err.status ? new HttpError(said2, err.message) : err;
   });
   const text5 = await res.text();
   const body2 = text5 ? JSON.parse(text5) : {};
@@ -14491,8 +14491,8 @@ var init_morph = __esm({
           const memory = Math.max(1024, spec2.memoryMiB);
           const imageId = String(ctx.options["imageId"] ?? "morphvm-minimal");
           const key4 = `${imageId}:${vcpus}:${memory}`;
-          let pending = snapshots.get(key4);
-          if (!pending) {
+          let pending2 = snapshots.get(key4);
+          if (!pending2) {
             const body2 = {
               image_id: imageId,
               vcpus,
@@ -14503,11 +14503,11 @@ var init_morph = __esm({
               readiness_check: { type: "timeout", timeout: 10 },
               metadata: {}
             };
-            pending = api7(ctx, "/snapshot", { method: "POST", body: body2 }).then((s2) => s2.id);
-            snapshots.set(key4, pending);
-            pending.catch(() => snapshots.delete(key4));
+            pending2 = api7(ctx, "/snapshot", { method: "POST", body: body2 }).then((s2) => s2.id);
+            snapshots.set(key4, pending2);
+            pending2.catch(() => snapshots.delete(key4));
           }
-          snapshotId = await pending;
+          snapshotId = await pending2;
         }
         const started = await api7(ctx, `/instance?${new URLSearchParams({ snapshot_id: snapshotId })}`, {
           method: "POST",
@@ -19030,12 +19030,12 @@ async function snapshotFromImage(image, alias, ctx) {
   const auth73 = keyHeaders(ctx);
   const context = tarGz("Dockerfile", new TextEncoder().encode(`FROM ${image}
 `));
-  const imageName = `image-${randomUUID24().toLowerCase()}:${randomUUID24().toLowerCase()}`;
+  const imageName2 = `image-${randomUUID24().toLowerCase()}:${randomUUID24().toLowerCase()}`;
   const submitted = await retrying(
     ctx,
     () => {
       const form = new FormData();
-      form.append("image_name", imageName);
+      form.append("image_name", imageName2);
       form.append("dockerfile", "Dockerfile");
       form.append("build_args", "{}");
       form.append("nydus_convert", "true");
@@ -19125,13 +19125,13 @@ var init_together = __esm({
         if (alias) snapshot = { snapshot_alias: alias };
         else {
           const image = spec2.image ?? String(ctx.options["image"] ?? "python:3.12-slim");
-          let pending = imageSnapshots.get(image);
-          if (!pending) {
-            pending = snapshotFromImage(image, `sbr-${createHash11("sha256").update(image).digest("hex").slice(0, 12)}`, ctx);
-            imageSnapshots.set(image, pending);
-            pending.catch(() => imageSnapshots.delete(image));
+          let pending2 = imageSnapshots.get(image);
+          if (!pending2) {
+            pending2 = snapshotFromImage(image, `sbr-${createHash11("sha256").update(image).digest("hex").slice(0, 12)}`, ctx);
+            imageSnapshots.set(image, pending2);
+            pending2.catch(() => imageSnapshots.delete(image));
           }
-          snapshot = { snapshot_id: await pending };
+          snapshot = { snapshot_id: await pending2 };
         }
         const dto = await api9(ctx, "/sandboxes", {
           method: "POST",
@@ -25863,7 +25863,8 @@ var init_router = __esm({
       async list(opts = {}) {
         const data3 = await this.ledger.read();
         const now = this.now();
-        return Object.values(data3.sandboxes).filter((r) => this.visible(r) && (opts.all || isLive(r, now) || r.state === "paused")).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((r) => this.view(r, now));
+        const want = Object.entries(opts.metadata ?? {});
+        return Object.values(data3.sandboxes).filter((r) => this.visible(r) && (opts.all || isLive(r, now) || r.state === "paused")).filter((r) => want.every(([k, v]) => Object.hasOwn(r.metadata, k) && r.metadata[k] === v)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((r) => this.view(r, now));
       }
       async kill(id2) {
         const sbx2 = await this.connect(id2);
@@ -26153,6 +26154,225 @@ var init_router = __esm({
   }
 });
 
+// ../src/core/runner-host.ts
+var runner_host_exports = {};
+__export(runner_host_exports, {
+  RUNNER_HOST_DEFAULT_HOLD_SEC: () => RUNNER_HOST_DEFAULT_HOLD_SEC,
+  RUNNER_HOST_DEFAULT_IMAGE: () => RUNNER_HOST_DEFAULT_IMAGE,
+  RUNNER_HOST_DEFAULT_REACH: () => RUNNER_HOST_DEFAULT_REACH,
+  RUNNER_HOST_LIFE_SEC: () => RUNNER_HOST_LIFE_SEC,
+  RUNNER_HOST_STEPS: () => RUNNER_HOST_STEPS,
+  auditRunnerHost: () => auditRunnerHost,
+  detachCommand: () => detachCommand,
+  expectedOs: () => expectedOs,
+  imageName: () => imageName,
+  reachCommand: () => reachCommand,
+  runnerHostLine: () => runnerHostLine
+});
+function imageName(image) {
+  let name = image.split("@")[0];
+  const lastSlash = name.lastIndexOf("/");
+  const colon = name.lastIndexOf(":");
+  if (colon > lastSlash) name = name.slice(0, colon);
+  const parts = name.split("/");
+  if (parts.length > 1 && (/[.:]/.test(parts[0]) || parts[0] === "localhost")) parts.shift();
+  if (parts[0] === "library") parts.shift();
+  return parts.join("/");
+}
+function expectedOs(image) {
+  return DISTROS[imageName(image)];
+}
+function osRelease(text5) {
+  const out2 = {};
+  for (const line of text5.split("\n")) {
+    const m4 = /^([A-Z_]+)=(.*)$/.exec(line.trim());
+    if (m4) out2[m4[1]] = m4[2].replace(/^["']|["']$/g, "");
+  }
+  return out2;
+}
+function detachCommand(dir) {
+  const d = shellQuote(dir);
+  return [
+    `command -v setsid >/dev/null 2>&1 || { echo "setsid is not in this image" >&2; exit 3; }`,
+    `mkdir -p ${d} || exit 3`,
+    `setsid sh -c 'echo $$ > "$1/pid"; exec sleep 600' sh ${d} </dev/null >/dev/null 2>&1 &`,
+    `i=0; while [ ! -s ${d}/pid ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done`,
+    `[ -s ${d}/pid ] || { echo "the detached process wrote no process id in 5 seconds" >&2; exit 3; }`,
+    `cat ${d}/pid`
+  ].join("\n");
+}
+function reachCommand(url6) {
+  const u = shellQuote(url6);
+  return [
+    `if command -v curl >/dev/null 2>&1; then`,
+    `  code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 ${u}); rc=$?; echo "sbr-reach curl $code"; exit $rc`,
+    `elif command -v wget >/dev/null 2>&1; then`,
+    // wget follows redirects; -S prints each response's status line, the last is the final one.
+    `  out=$(wget -S -O /dev/null -T 30 ${u} 2>&1); rc=$?`,
+    `  code=$(printf '%s\\n' "$out" | sed -n 's/^ *HTTP\\/[0-9.]* \\([0-9][0-9][0-9]\\).*/\\1/p' | tail -n 1)`,
+    `  echo "sbr-reach wget \${code:-000}"; [ $rc -eq 0 ] || printf '%s\\n' "$out" | tail -n 3 >&2; exit $rc`,
+    `else`,
+    `  echo "sbr-reach none 000"; exit 4`,
+    `fi`
+  ].join("\n");
+}
+async function auditRunnerHost(router2, provider, opts = {}) {
+  const adapter = router2.adapter(provider);
+  const isolation = router2.config.providers[provider]?.isolation ?? adapter.info.isolation;
+  const result = { provider, outcome: "fail", ...isolation ? { isolation } : {}, steps: pending() };
+  const steps = result.steps;
+  if (!adapter.info.capabilities.includes("customImage")) {
+    for (const s2 of RUNNER_HOST_STEPS) steps[s2] = { status: "skip" };
+    return { ...result, outcome: "skip", error: "cannot run a custom image (no customImage capability)" };
+  }
+  const image = opts.image ?? RUNNER_HOST_DEFAULT_IMAGE;
+  const reach2 = opts.reach?.length ? opts.reach : RUNNER_HOST_DEFAULT_REACH;
+  const holdSec = opts.holdSec ?? RUNNER_HOST_DEFAULT_HOLD_SEC;
+  const dir = `/tmp/sbr-runner-host-${Math.random().toString(36).slice(2, 10)}`;
+  const started = Date.now();
+  let sbx2;
+  let asked = RUNNER_HOST_LIFE_SEC;
+  try {
+    try {
+      const cap = Math.min(adapter.info.maxTimeoutSec ?? Infinity, RUNNER_HOST_LIFE_SEC);
+      asked = cap;
+      try {
+        sbx2 = await router2.create({ providers: [provider], image, timeoutSec: asked });
+      } catch (err) {
+        const freeCap = adapter.info.freeTier.maxLifetimeSec;
+        if (!(err instanceof NoProviderAvailableError) || freeCap === void 0 || freeCap >= asked) throw err;
+        asked = freeCap;
+        sbx2 = await router2.create({ providers: [provider], image, timeoutSec: asked });
+      }
+    } catch (err) {
+      const e = err instanceof NoProviderAvailableError ? err : classify(err, provider);
+      steps.image = { status: "fail", error: `create: ${words(e)}` };
+      result.error = `image: create: ${words(e)}`;
+      return result;
+    }
+    const box47 = sbx2;
+    await step(steps, "image", async () => {
+      const r = await box47.commands.run("cat /etc/os-release", { timeoutSec: EXEC_SEC });
+      result.createSeconds = Math.round((Date.now() - started) / 100) / 10;
+      if (r.exitCode !== 0) throw new Error(`cat /etc/os-release gave ${said(r)}`);
+      const os = osRelease(r.stdout);
+      const seen = os["PRETTY_NAME"] ?? os["NAME"] ?? os["ID"] ?? "no name in /etc/os-release";
+      const want = opts.expectOs ?? expectedOs(image);
+      if (!want) return `${seen} (${image} is not a distribution's own image, so not compared)`;
+      const ids = [os["ID"], ...(os["ID_LIKE"] ?? "").split(/\s+/)].filter(Boolean);
+      if (!ids.includes(want)) throw new Error(`asked for ${image}, the sandbox runs ${seen} (ID ${os["ID"] ?? "unknown"}, not ${want})`);
+      return seen;
+    });
+    await step(steps, "detached", async () => {
+      const start2 = await box47.commands.run(detachCommand(dir), { timeoutSec: EXEC_SEC });
+      const pid = start2.stdout.trim().split("\n").pop()?.trim() ?? "";
+      if (start2.exitCode !== 0 || !/^\d+$/.test(pid)) throw new Error(`starting it gave ${said(start2)}`);
+      const alive = async (when) => {
+        const r = await box47.commands.run(`kill -0 ${pid}`, { timeoutSec: EXEC_SEC });
+        if (r.exitCode !== 0) throw new Error(`process ${pid} was gone ${when}: this provider ends what a command leaves running (${said(r)})`);
+      };
+      await alive("at the next exec");
+      if (holdSec > 0) await new Promise((r) => setTimeout(r, holdSec * 1e3));
+      await alive(`after ${holdSec} s with no exec open`);
+      return `process ${pid} lived ${holdSec} s with no exec open`;
+    });
+    await step(steps, "reach", async () => {
+      const seen = [];
+      const failed4 = [];
+      for (const url6 of reach2) {
+        const r = await box47.commands.run(reachCommand(url6), { timeoutSec: EXEC_SEC });
+        const m4 = /sbr-reach (\S+) (\d+)/.exec(r.stdout);
+        const tool2 = m4?.[1] ?? "unknown";
+        const code = Number(m4?.[2] ?? 0);
+        if (tool2 === "none") throw new Error("the image has neither curl nor wget");
+        if (r.exitCode === 0 && code >= 200 && code < 400) seen.push(`${url6} ${code} (${tool2})`);
+        else failed4.push(`${url6}: ${tool2} got ${code || "no answer"}${r.stderr.trim() ? `: ${r.stderr.trim().split("\n").slice(-2).join(" | ").slice(0, 300)}` : ""}`);
+      }
+      if (failed4.length) throw new Error(failed4.join("; "));
+      return seen.join(", ");
+    });
+    await step(steps, "files", async () => {
+      const path = `${dir}/new/runner-secret`;
+      await box47.files.write(path, PROBE);
+      const r = await box47.commands.run(`id -un 2>/dev/null || id -u; cat ${shellQuote(path)}`, { timeoutSec: EXEC_SEC });
+      const [user, ...rest] = r.stdout.split("\n");
+      if (r.exitCode !== 0) throw new Error(`the exec's user (${user?.trim() || "unknown"}) couldn't read ${path}: ${said(r)}`);
+      if (rest.join("\n") !== PROBE) throw new Error(`${path} read back ${JSON.stringify(rest.join("\n").slice(0, 80))}, not the 40 bytes written`);
+      return `40 bytes under a new folder, read by ${user?.trim() || "the exec's user"}`;
+    });
+    await step(steps, "life", async () => {
+      const view = await box47.info();
+      if (!view?.expiresAt) throw new Error("the sandbox's record has no expiresAt");
+      const granted = Math.floor((Date.parse(view.expiresAt) - Date.parse(view.createdAt)) / 1e3);
+      result.grantedTimeoutSec = granted;
+      if (granted < RUNNER_HOST_LIFE_SEC) {
+        const why = asked < RUNNER_HOST_LIFE_SEC ? ` (the provider's maximum is ${asked} s)` : "";
+        throw new Error(`granted ${granted} s of the ${RUNNER_HOST_LIFE_SEC} s a job needs${why}`);
+      }
+      return `granted ${granted} s`;
+    });
+  } finally {
+    await sbx2?.kill().catch(() => void 0);
+  }
+  const failed3 = RUNNER_HOST_STEPS.filter((s2) => steps[s2].status === "fail");
+  if (!failed3.length) return { ...result, outcome: "ok" };
+  return { ...result, error: failed3.map((s2) => `${s2}: ${steps[s2].error}`).join("; ") };
+}
+async function step(steps, name, fn) {
+  try {
+    steps[name] = { status: "ok", detail: await fn() };
+  } catch (err) {
+    steps[name] = { status: "fail", error: words(err) };
+  }
+}
+function runnerHostLine(r) {
+  const head = `${r.provider.padEnd(14)} ${(r.isolation ?? "unknown").padEnd(9)} ${r.createSeconds === void 0 ? "    -" : `${r.createSeconds.toFixed(1)}s`.padStart(5)}`;
+  if (r.outcome === "skip") return `skip  ${head}  ${r.error}`;
+  if (r.outcome === "ok") return `ok    ${head}  image, detached, reach, files, life (${r.grantedTimeoutSec} s)`;
+  return `FAIL  ${head}  ${r.error}`;
+}
+var RUNNER_HOST_STEPS, RUNNER_HOST_LIFE_SEC, RUNNER_HOST_DEFAULT_IMAGE, RUNNER_HOST_DEFAULT_REACH, RUNNER_HOST_DEFAULT_HOLD_SEC, PROBE, EXEC_SEC, DISTROS, words, said, pending;
+var init_runner_host = __esm({
+  "../src/core/runner-host.ts"() {
+    "use strict";
+    init_errors2();
+    init_sandbox();
+    RUNNER_HOST_STEPS = ["image", "detached", "reach", "files", "life"];
+    RUNNER_HOST_LIFE_SEC = 22500;
+    RUNNER_HOST_DEFAULT_IMAGE = "debian:stable-slim";
+    RUNNER_HOST_DEFAULT_REACH = ["https://example.com"];
+    RUNNER_HOST_DEFAULT_HOLD_SEC = 90;
+    PROBE = "sbr runner-host audit: files step probe\n";
+    EXEC_SEC = 60;
+    DISTROS = {
+      alpine: "alpine",
+      debian: "debian",
+      ubuntu: "ubuntu",
+      fedora: "fedora",
+      centos: "centos",
+      rockylinux: "rocky",
+      almalinux: "almalinux",
+      amazonlinux: "amzn",
+      archlinux: "arch",
+      oraclelinux: "ol",
+      opensuse: "opensuse-leap",
+      "opensuse/leap": "opensuse-leap",
+      "opensuse/tumbleweed": "opensuse-tumbleweed",
+      wolfi: "wolfi",
+      "chainguard/wolfi-base": "wolfi"
+    };
+    words = (err) => (err instanceof Error ? err.message : String(err)).split("\n").slice(0, 3).join(" | ");
+    said = (r) => `exit ${r.exitCode}${r.stderr.trim() ? `: ${r.stderr.trim().slice(-300)}` : r.stdout.trim() ? `: ${r.stdout.trim().slice(-300)}` : ""}`;
+    pending = () => ({
+      image: { status: "not run" },
+      detached: { status: "not run" },
+      reach: { status: "not run" },
+      files: { status: "not run" },
+      life: { status: "not run" }
+    });
+  }
+});
+
 // ../src/server/http.ts
 var http_exports = {};
 __export(http_exports, {
@@ -26181,9 +26401,9 @@ async function json2(req) {
     throw Object.assign(new Error("body is not JSON"), { status: 400 });
   }
 }
-function send2(res, status2, payload) {
+function send2(res, status2, payload, headers9 = {}) {
   const text5 = JSON.stringify(payload);
-  res.writeHead(status2, { "content-type": "application/json", "content-length": Buffer.byteLength(text5) });
+  res.writeHead(status2, { ...headers9, "content-type": "application/json", "content-length": Buffer.byteLength(text5) });
   res.end(text5);
 }
 function authorized(req, token5) {
@@ -26213,6 +26433,17 @@ async function execStream2(res, run8, heartbeatMs = HEARTBEAT_MS) {
     clearInterval(beat);
     res.end();
   }
+}
+function metadataFilter(params) {
+  const filter = /* @__PURE__ */ new Map();
+  for (const [name, value] of params) {
+    if (!name.startsWith("metadata.")) continue;
+    const key4 = name.slice("metadata.".length);
+    if (!key4) throw new SandboxRouterError("invalid", "a metadata filter needs a key: metadata.<key>=<value>");
+    if (filter.has(key4) && filter.get(key4) !== value) return "none";
+    filter.set(key4, value);
+  }
+  return filter.size ? Object.fromEntries(filter) : void 0;
 }
 function idempotencyKey(req) {
   const raw = req.headers["idempotency-key"];
@@ -26281,10 +26512,22 @@ async function handleRequest(router2, req, res, opts = {}) {
       if (!id2) {
         if (method === "POST") {
           const key4 = idempotencyKey(req);
-          const sbx2 = await router2.create(callerSpec(await json2(req)), key4 === void 0 ? {} : { idempotencyKey: key4 });
+          const spec2 = callerSpec(await json2(req));
+          let sbx2;
+          try {
+            sbx2 = await router2.create(spec2, key4 === void 0 ? {} : { idempotencyKey: key4 });
+          } catch (raw) {
+            const err = classify(raw);
+            if (err.kind !== "conflict") throw raw;
+            return send2(res, 409, { error: err.message, kind: err.kind, provider: err.provider }, { "retry-after": String(CREATE_RETRY_AFTER_SEC) });
+          }
           return send2(res, sbx2.reused ? 200 : 201, { ...await sbx2.info(), route: sbx2.route });
         }
-        if (method === "GET") return send2(res, 200, await router2.list({ all: url6.searchParams.get("all") === "1" }));
+        if (method === "GET") {
+          const metadata3 = metadataFilter(url6.searchParams);
+          if (metadata3 === "none") return send2(res, 200, []);
+          return send2(res, 200, await router2.list({ all: url6.searchParams.get("all") === "1", ...metadata3 ? { metadata: metadata3 } : {} }));
+        }
       } else {
         if (!sub && method === "GET") {
           const view = await router2.get(id2);
@@ -26395,7 +26638,7 @@ async function handleRequest(router2, req, res, opts = {}) {
     send2(res, STATUS3[err.kind], { error: err.message, kind: err.kind, provider: err.provider });
   }
 }
-var STATUS3, EXEC_STREAM_TYPE, HEARTBEAT_MS;
+var STATUS3, CREATE_RETRY_AFTER_SEC, EXEC_STREAM_TYPE, HEARTBEAT_MS;
 var init_http = __esm({
   "../src/server/http.ts"() {
     "use strict";
@@ -26412,6 +26655,7 @@ var init_http = __esm({
       conflict: 409,
       transient: 502
     };
+    CREATE_RETRY_AFTER_SEC = 2;
     EXEC_STREAM_TYPE = "application/x-ndjson";
     HEARTBEAT_MS = 15e3;
   }
@@ -26959,12 +27203,12 @@ function cleanRegex(source) {
   const end = source.endsWith("$") ? source.length - 1 : source.length;
   return source.slice(start2, end);
 }
-function floatSafeRemainder2(val, step2) {
+function floatSafeRemainder2(val, step3) {
   const valDecCount = (val.toString().split(".")[1] || "").length;
-  const stepDecCount = (step2.toString().split(".")[1] || "").length;
+  const stepDecCount = (step3.toString().split(".")[1] || "").length;
   const decCount = valDecCount > stepDecCount ? valDecCount : stepDecCount;
   const valInt = Number.parseInt(val.toFixed(decCount).replace(".", ""));
-  const stepInt = Number.parseInt(step2.toFixed(decCount).replace(".", ""));
+  const stepInt = Number.parseInt(step3.toFixed(decCount).replace(".", ""));
   return valInt % stepInt / 10 ** decCount;
 }
 function defineLazy(object3, key4, getter) {
@@ -45148,8 +45392,8 @@ function registerJobTools(server2, jobs) {
         sandbox: external_exports.object(sandboxSpec).optional().describe("Where the boxes go (same fields as create_sandbox)"),
         workdir: external_exports.string().optional().describe('Carried from box to box; relative paths are under $HOME (default "work")'),
         files: external_exports.record(external_exports.string()).optional().describe("Initial workspace: path under the workdir \u2192 UTF-8 content"),
-        setup: external_exports.array(step).optional().describe("Run on every new box before the workspace is restored (installs); must be safe to repeat"),
-        steps: external_exports.array(step).describe("Run in order; a step is the unit of retry"),
+        setup: external_exports.array(step2).optional().describe("Run on every new box before the workspace is restored (installs); must be safe to repeat"),
+        steps: external_exports.array(step2).describe("Run in order; a step is the unit of retry"),
         env: envSchema,
         waitSec
       }
@@ -45212,7 +45456,7 @@ async function serveMcpStdio(router2) {
   const { StdioServerTransport: StdioServerTransport2 } = await Promise.resolve().then(() => (init_stdio2(), stdio_exports));
   await createMcpServer(router2).connect(new StdioServerTransport2());
 }
-var text4, failure, envSchema, sandboxSpec, step, DEFAULT_WAIT_SEC, waitSec;
+var text4, failure, envSchema, sandboxSpec, step2, DEFAULT_WAIT_SEC, waitSec;
 var init_server4 = __esm({
   "../src/mcp/server.ts"() {
     "use strict";
@@ -45262,7 +45506,7 @@ var init_server4 = __esm({
       execTimeoutSec: external_exports.number().positive().optional().describe("Longest single command, in seconds; providers that cut commands off sooner are skipped"),
       os: external_exports.enum(["linux", "macos"]).optional().describe("Operating system (default linux); providers running another OS are skipped")
     };
-    step = external_exports.object({
+    step2 = external_exports.object({
       run: external_exports.string().describe("Shell command, run in the workdir"),
       env: envSchema,
       timeoutSec: external_exports.number().optional().describe("Seconds (default: the config's jobs.defaultStepTimeoutSec, 600)"),
@@ -45445,7 +45689,11 @@ var RemoteRouter = class {
     }
   }
   list(opts = {}) {
-    return this.json({ method: "GET", path: `/sandboxes${opts.all ? "?all=1" : ""}`, retry: "safe" });
+    const q = new URLSearchParams();
+    if (opts.all) q.set("all", "1");
+    for (const [k, v] of Object.entries(opts.metadata ?? {})) q.append(`metadata.${k}`, v);
+    const query = q.toString();
+    return this.json({ method: "GET", path: `/sandboxes${query ? `?${query}` : ""}`, retry: "safe" });
   }
   async kill(id2) {
     await this.request({ method: "DELETE", path: `/sandboxes/${encodeURIComponent(id2)}`, retry: "safe" });
@@ -45707,6 +45955,11 @@ Usage:
   sbr job download <id> [--out f]    its latest workspace archive (default <id>.tgz)
   sbr check [--provider <id>]        live end-to-end check (create, exec, files, kill) on every
                                      configured provider; paid-only ones only when named
+  sbr check --runner-host [--provider <id>]... [--image <ref>] [--reach <url>]... [--hold <sec>] [--json]
+                                     can each provider host a pipeline job's runner: image, a
+                                     detached process that lives --hold s (default 90), outbound
+                                     HTTPS (default https://example.com), files, a 6 h 15 min life.
+                                     docs/runner-hosts.md
   sbr sweep                          reconcile with providers (close what's gone) and reap boxes
                                      left behind by jobs
   sbr reset <provider>               clear quota/rate-limit/auth marks on a provider
@@ -45796,6 +46049,9 @@ var { values, positionals } = parseOrExit(() => parseArgs({
     name: { type: "string" },
     file: { type: "string" },
     json: { type: "boolean" },
+    "runner-host": { type: "boolean" },
+    reach: { type: "string", multiple: true },
+    hold: { type: "string" },
     all: { type: "boolean" },
     refresh: { type: "boolean" },
     out: { type: "string" },
@@ -46066,12 +46322,26 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
         out("no configured provider to check (set its keys; see `sbr providers`)");
         return 1;
       }
+      for (const t of targets) if (named.includes(t.id)) local2.config.providers[t.id] = { ...local2.config.providers[t.id], allowPaid: true };
+      if (values["runner-host"]) {
+        const { auditRunnerHost: auditRunnerHost2, runnerHostLine: runnerHostLine2 } = await Promise.resolve().then(() => (init_runner_host(), runner_host_exports));
+        const hold = values.hold === void 0 ? void 0 : Number(values.hold);
+        if (hold !== void 0 && !(Number.isFinite(hold) && hold >= 0)) throw new SandboxRouterError("invalid", `--hold takes seconds, got "${values.hold}"`);
+        const results = [];
+        for (const t of targets) {
+          const r = await auditRunnerHost2(local2, t.id, { image: values.image, reach: values.reach, holdSec: hold });
+          results.push(r);
+          if (values.json) console.error(runnerHostLine2(r));
+          else out(runnerHostLine2(r));
+        }
+        if (values.json) out(results);
+        return results.some((r) => r.outcome === "fail" && named.includes(r.provider)) ? 1 : 0;
+      }
       let failures = 0;
       for (const t of targets) {
         const started = Date.now();
         let sbx2;
         try {
-          if (named.includes(t.id)) local2.config.providers[t.id] = { ...local2.config.providers[t.id], allowPaid: true };
           sbx2 = await local2.create({ providers: [t.id], timeoutSec: 300 });
           const r = await sbx2.commands.run("echo sbr-check && uname -s");
           if (r.exitCode !== 0 || !r.stdout.includes("sbr-check")) throw new Error(`exec gave exit ${r.exitCode}: ${r.stdout}${r.stderr}`);

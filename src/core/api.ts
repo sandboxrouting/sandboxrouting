@@ -41,7 +41,8 @@ export interface RouterApi {
   create(spec?: SandboxSpec, opts?: CreateOptions): Promise<SandboxHandle>;
   connect(id: string): Promise<SandboxHandle>;
   get(id: string): Promise<SandboxView | undefined>;
-  list(opts?: { all?: boolean }): Promise<SandboxView[]>;
+  /** `metadata`: only sandboxes whose metadata has every one of these keys with exactly this value. */
+  list(opts?: { all?: boolean; metadata?: Record<string, string> }): Promise<SandboxView[]>;
   kill(id: string): Promise<void>;
   move(id: string, opts?: { workdir?: string; spec?: SandboxSpec }): Promise<SandboxHandle>;
 }

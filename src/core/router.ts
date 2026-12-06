@@ -720,11 +720,13 @@ export class SandboxRouter implements RouterApi {
     return rec && this.visible(rec) ? this.view(rec, this.now()) : undefined;
   }
 
-  async list(opts: { all?: boolean } = {}): Promise<SandboxView[]> {
+  async list(opts: { all?: boolean; metadata?: Record<string, string> } = {}): Promise<SandboxView[]> {
     const data = await this.ledger.read();
     const now = this.now();
+    const want = Object.entries(opts.metadata ?? {});
     return Object.values(data.sandboxes)
       .filter((r) => this.visible(r) && (opts.all || isLive(r, now) || r.state === "paused"))
+      .filter((r) => want.every(([k, v]) => Object.hasOwn(r.metadata, k) && r.metadata[k] === v))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .map((r) => this.view(r, now));
   }

@@ -593,7 +593,8 @@ sbr secrets Sandbox OpenAI    # an item's fields and their op:// references (nev
 ```
 
 **REST API:** `sbr serve --port 8787`. Set `serverToken` in config (or `SBR_SERVER_TOKEN`)
-to require `Authorization: Bearer …`. The endpoints are listed at the top of
+to require `Authorization: Bearer …`. The sandbox calls' contract (bodies, statuses, errors,
+`Idempotency-Key`, examples) is [docs/rest.md](docs/rest.md), held true by a test. The endpoints are listed at the top of
 [src/server/http.ts](src/server/http.ts): `POST /v1/sandboxes`,
 `POST /v1/sandboxes/{id}/exec`, `GET|PUT /v1/sandboxes/{id}/files?path=`,
 `GET /v1/providers`, `POST /v1/route[?compare=1]`, `GET /v1/strategies`,
@@ -967,6 +968,10 @@ sbr check --provider koyeb     # a paid-only provider runs only when you name it
 
 Each provider gets one small sandbox: it runs a command, writes, reads back and lists a
 file, then kills the sandbox. The check prints `ok` or the provider's own error.
+
+`sbr check --runner-host` asks whether each provider can host a pipeline job's runner: a custom
+image, a detached process that outlives its command, outbound HTTPS, files, a six-hour life.
+What it checks, how to read it, and the results so far: [docs/runner-hosts.md](docs/runner-hosts.md).
 
 ## Development
 

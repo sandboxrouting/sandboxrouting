@@ -12,3 +12,11 @@ this machine, tell the person what it needs. When you report back, say which che
 and which `hushrun ready` said CI still runs. More:
 https://hushrun.com/docs/for-agents.md
 <!-- hushrun:end -->
+
+## The REST contract
+
+`docs/rest.md` is the REST API's contract, and `test/rest-contract.test.ts` holds the server to it. A change to a
+part it marks **stable** needs the agreement of the owner of the code hub that calls it, because a
+client in another repository depends on it: renaming, removing or retyping a key, or changing a status or a
+header. Adding a key to a response doesn't break that client (it ignores keys it doesn't know), but the test pins
+each body's exact keys, so update `docs/rest.md` and the test with it.

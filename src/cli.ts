@@ -55,6 +55,11 @@ Usage:
   sbr job download <id> [--out f]    its latest workspace archive (default <id>.tgz)
   sbr check [--provider <id>]        live end-to-end check (create, exec, files, kill) on every
                                      configured provider; paid-only ones only when named
+  sbr check --runner-host [--provider <id>]... [--image <ref>] [--reach <url>]... [--hold <sec>] [--json]
+                                     can each provider host a pipeline job's runner: image, a
+                                     detached process that lives --hold s (default 90), outbound
+                                     HTTPS (default https://example.com), files, a 6 h 15 min life.
+                                     docs/runner-hosts.md
   sbr sweep                          reconcile with providers (close what's gone) and reap boxes
                                      left behind by jobs
   sbr reset <provider>               clear quota/rate-limit/auth marks on a provider
@@ -148,6 +153,9 @@ const { values, positionals } = parseOrExit(() => parseArgs({
     name: { type: "string" },
     file: { type: "string" },
     json: { type: "boolean" },
+    "runner-host": { type: "boolean" },
+    reach: { type: "string", multiple: true },
+    hold: { type: "string" },
     all: { type: "boolean" },
     refresh: { type: "boolean" },
     out: { type: "string" },
@@ -438,13 +446,28 @@ async function main(router: RouterApi): Promise<number> {
         out("no configured provider to check (set its keys; see `sbr providers`)");
         return 1;
       }
+      // Naming a provider is consent to use it, paid or not, for this one small check.
+      for (const t of targets) if (named.includes(t.id)) local.config.providers[t.id] = { ...local.config.providers[t.id], allowPaid: true };
+      if (values["runner-host"]) {
+        const { auditRunnerHost, runnerHostLine } = await import("./core/runner-host.js");
+        const hold = values.hold === undefined ? undefined : Number(values.hold);
+        if (hold !== undefined && !(Number.isFinite(hold) && hold >= 0)) throw new SandboxRouterError("invalid", `--hold takes seconds, got "${values.hold}"`);
+        const results = [];
+        for (const t of targets) {
+          const r = await auditRunnerHost(local, t.id, { image: values.image, reach: values.reach, holdSec: hold });
+          results.push(r);
+          // Lines go out as each provider finishes; --json prints the array at the end.
+          if (values.json) console.error(runnerHostLine(r));
+          else out(runnerHostLine(r));
+        }
+        if (values.json) out(results);
+        return results.some((r) => r.outcome === "fail" && named.includes(r.provider)) ? 1 : 0;
+      }
       let failures = 0;
       for (const t of targets) {
         const started = Date.now();
         let sbx: Awaited<ReturnType<typeof local.create>> | undefined;
         try {
-          // Naming a provider is consent to use it, paid or not, for this one small check.
-          if (named.includes(t.id)) local.config.providers[t.id] = { ...local.config.providers[t.id], allowPaid: true };
           sbx = await local.create({ providers: [t.id], timeoutSec: 300 });
           const r = await sbx.commands.run("echo sbr-check && uname -s");
           if (r.exitCode !== 0 || !r.stdout.includes("sbr-check")) throw new Error(`exec gave exit ${r.exitCode}: ${r.stdout}${r.stderr}`);

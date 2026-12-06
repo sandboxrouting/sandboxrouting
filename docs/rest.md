@@ -198,8 +198,8 @@ Idempotency-Key: job-3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e-1
   "cpu": 2,
   "memoryMiB": 4096,
   "timeoutSec": 22500,
-  "env": {"LIG_HUB": "https://hub.example"},
-  "metadata": {"lignun.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "lignun.run": "run-42", "lignun.repo": "acme/web"},
+  "env": {"HUB_URL": "https://hub.example"},
+  "metadata": {"hub.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "hub.run": "run-42", "hub.repo": "acme/web"},
   "minIsolation": "gvisor",
   "exclude": ["some-provider"],
   "execTimeoutSec": 120
@@ -221,9 +221,9 @@ Content-Type: application/json
   "expiresAt": "2026-12-05T21:42:37.704Z",
   "costUsd": 0,
   "metadata": {
-    "lignun.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e",
-    "lignun.run": "run-42",
-    "lignun.repo": "acme/web",
+    "hub.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e",
+    "hub.run": "run-42",
+    "hub.repo": "acme/web",
     "sandboxrouting.idempotency": "job-3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e-1",
     "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"
   },
@@ -239,7 +239,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 Idempotency-Key: job-3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e-1
 
-{"image": "ghcr.io/example/runner-image:1", "metadata": {"lignun.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e"}}
+{"image": "ghcr.io/example/runner-image:1", "metadata": {"hub.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e"}}
 ```
 
 ```http
@@ -257,9 +257,9 @@ Content-Type: application/json
   "expiresAt": "2026-12-05T21:42:37.704Z",
   "costUsd": 0.00000006,
   "metadata": {
-    "lignun.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e",
-    "lignun.run": "run-42",
-    "lignun.repo": "acme/web",
+    "hub.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e",
+    "hub.run": "run-42",
+    "hub.repo": "acme/web",
     "sandboxrouting.idempotency": "job-3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e-1",
     "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"
   },
@@ -358,7 +358,7 @@ leaves the file readable by the `exec` user is what `sbr check --runner-host` me
 | 502 | `{error, kind, provider}`: the provider failed. |
 
 ```http
-PUT /v1/sandboxes/sbr_Xq3pT9vL2mN8/files?path=/tmp/lig-runner-3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e/secret
+PUT /v1/sandboxes/sbr_Xq3pT9vL2mN8/files?path=/tmp/runner-3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e/secret
 Authorization: Bearer <token>
 Content-Type: application/octet-stream
 
@@ -397,7 +397,7 @@ POST /v1/sandboxes/sbr_Xq3pT9vL2mN8/exec
 Authorization: Bearer <token>
 Content-Type: application/json
 
-{"command": "sh /tmp/lig-runner-3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e/launch.sh", "timeoutSec": 120}
+{"command": "sh /tmp/runner-3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e/launch.sh", "timeoutSec": 120}
 ```
 
 ```http
@@ -491,7 +491,7 @@ Content-Type: application/json
   "createdAt": "2026-12-05T15:27:37.704Z",
   "endedAt": "2026-12-05T15:31:02.118Z",
   "costUsd": 0.00000038,
-  "metadata": {"lignun.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"}
+  "metadata": {"hub.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"}
 }
 ```
 
@@ -514,8 +514,8 @@ The sandboxes that are `creating`, `running` or `paused` and not past their dead
 
 **Filtering on metadata.** `metadata.<key>=<value>` keeps only the sandboxes whose `metadata` has `<key>` with
 exactly `<value>` (case and all; an empty value matches only an empty value). It is repeatable, and every one
-must match. `<key>` is everything after the first `metadata.`, so `metadata.lignun.job=…` filters on the key
-`lignun.job`; percent-encode a key or value as any query parameter. The same key given twice with two different
+must match. `<key>` is everything after the first `metadata.`, so `metadata.hub.job=…` filters on the key
+`hub.job`; percent-encode a key or value as any query parameter. The same key given twice with two different
 values matches nothing (`200` with `[]`). It combines with `all=1`. Other query parameters are ignored.
 
 | Status | Body |
@@ -543,15 +543,15 @@ Content-Type: application/json
     "createdAt": "2026-12-05T15:27:37.704Z",
     "expiresAt": "2026-12-05T21:42:37.704Z",
     "costUsd": 0.00000032,
-    "metadata": {"lignun.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"}
+    "metadata": {"hub.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"}
   }
 ]
 ```
 
-A hub's sweep asks for the sandboxes of one job, or of every job it made (`lignun.repo` here):
+A hub's sweep asks for the sandboxes of one job, or of every job it made (`hub.repo` here):
 
 ```http
-GET /v1/sandboxes?metadata.lignun.job=3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e&metadata.lignun.run=run-42
+GET /v1/sandboxes?metadata.hub.job=3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e&metadata.hub.run=run-42
 Authorization: Bearer <token>
 ```
 
@@ -570,13 +570,13 @@ Content-Type: application/json
     "createdAt": "2026-12-05T15:27:37.704Z",
     "expiresAt": "2026-12-05T21:42:37.704Z",
     "costUsd": 0.00000032,
-    "metadata": {"lignun.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "lignun.run": "run-42", "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"}
+    "metadata": {"hub.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "hub.run": "run-42", "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"}
   }
 ]
 ```
 
 ```http
-GET /v1/sandboxes?all=1&metadata.lignun.repo=acme%2Fother
+GET /v1/sandboxes?all=1&metadata.hub.repo=acme%2Fother
 Authorization: Bearer <token>
 ```
 
@@ -625,7 +625,7 @@ Content-Type: application/json
   "createdAt": "2026-12-05T15:27:37.704Z",
   "expiresAt": "2026-12-05T21:42:37.704Z",
   "costUsd": 0.0000003,
-  "metadata": {"lignun.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"}
+  "metadata": {"hub.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"}
 }
 ```
 
@@ -675,6 +675,6 @@ Content-Type: application/json
   "createdAt": "2026-12-05T15:27:37.704Z",
   "expiresAt": "2026-12-05T15:37:38.023Z",
   "costUsd": 0.00000036,
-  "metadata": {"lignun.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"}
+  "metadata": {"hub.job": "3f2c9a1e-7b4d-4c8e-9a6f-0d1e2b3c4d5e", "sandboxrouting.id": "sbr_Xq3pT9vL2mN8"}
 }
 ```

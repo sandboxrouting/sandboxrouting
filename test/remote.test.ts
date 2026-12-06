@@ -84,18 +84,18 @@ describe.each(kinds)("RouterApi (%s)", (_name, make) => {
 
   it("lists the sandboxes whose metadata matches every key asked for", async () => {
     const { api } = await make();
-    const a = await api.create({ metadata: { "lignun.job": "j1", "lignun.repo": "acme/web", "odd key/&=": "a b&c" } });
-    const b = await api.create({ metadata: { "lignun.job": "j2", "lignun.repo": "acme/web" } });
-    await api.create({ metadata: { "lignun.job": "j3" } });
+    const a = await api.create({ metadata: { "hub.job": "j1", "hub.repo": "acme/web", "odd key/&=": "a b&c" } });
+    const b = await api.create({ metadata: { "hub.job": "j2", "hub.repo": "acme/web" } });
+    await api.create({ metadata: { "hub.job": "j3" } });
     const ids = async (metadata: Record<string, string>, all?: boolean) => (await api.list({ metadata, ...(all ? { all } : {}) })).map((s) => s.id).sort();
-    expect(await ids({ "lignun.repo": "acme/web" })).toEqual([a.id, b.id].sort());
-    expect(await ids({ "lignun.repo": "acme/web", "lignun.job": "j2" })).toEqual([b.id]);
+    expect(await ids({ "hub.repo": "acme/web" })).toEqual([a.id, b.id].sort());
+    expect(await ids({ "hub.repo": "acme/web", "hub.job": "j2" })).toEqual([b.id]);
     expect(await ids({ "odd key/&=": "a b&c" })).toEqual([a.id]);
-    expect(await ids({ "lignun.repo": "acme/WEB" })).toEqual([]);
-    expect(await ids({ "lignun.repo": "" })).toEqual([]);
+    expect(await ids({ "hub.repo": "acme/WEB" })).toEqual([]);
+    expect(await ids({ "hub.repo": "" })).toEqual([]);
     await b.kill();
-    expect(await ids({ "lignun.job": "j2" })).toEqual([]);
-    expect(await ids({ "lignun.job": "j2" }, true)).toEqual([b.id]);
+    expect(await ids({ "hub.job": "j2" })).toEqual([]);
+    expect(await ids({ "hub.job": "j2" }, true)).toEqual([b.id]);
   });
 
   it("raises the router's own errors", async () => {

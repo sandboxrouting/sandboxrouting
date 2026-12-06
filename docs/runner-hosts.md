@@ -19,7 +19,7 @@ how it did on the others.
 | `image` | Creates the sandbox with `--image` (default `debian:stable-slim`) and runs `cat /etc/os-release`. For a distribution's own image (`debian`, `ubuntu`, `alpine`, `fedora`, ...) the `ID` (or `ID_LIKE`) must be that distribution's; for any other image the step reports what it saw. | Jobs run in an image with their toolchain. A provider that ignores the image and starts its own runs the job in the wrong system. |
 | `detached` | Starts `sleep 600` under `setsid` with all three standard streams closed and prints its process id; a second exec checks it with `kill -0`; then, after `--hold` seconds (default 90) with no exec open, a third `kill -0`. | The hub starts its runner the same way and then makes no exec for the length of the job. Some providers end everything a command leaves running when it returns, or when no exec is open. |
 | `reach` | For each `--reach` URL (default `https://example.com`), fetches it with `curl`, else `wget`, and requires a 2xx or 3xx. Reports the tool used, or that the image had neither. | The runner dials the hub over HTTPS, downloads itself if the image lacks it, and builds fetch packages. |
-| `files` | Writes a 40-byte file through the file API under a folder that does not exist yet, then reads it with `cat` from an exec, as the exec's user. | The hub hands the runner its single-use secret as a file (`PUT .../files?path=/tmp/lig-runner-<uuid>/secret`), and the runner reads it as the exec's user. |
+| `files` | Writes a 40-byte file through the file API under a folder that does not exist yet, then reads it with `cat` from an exec, as the exec's user. | The hub hands the runner its single-use secret as a file (`PUT .../files?path=/tmp/runner-<uuid>/secret`), and the runner reads it as the exec's user. |
 | `life` | Asks for `timeoutSec` 22,500 (6 h 15 min: the hub's default job limit plus 15 minutes) and reports what the sandbox's record says it was granted (`expiresAt` minus `createdAt`). It doesn't wait for it. Where the adapter declares a lower maximum, or a free tier caps the lifetime, the audit asks for that instead, so the other steps still run, and `life` fails with the number. | A job longer than the sandbox's life is cut off. |
 
 The sandbox is killed in every outcome, including when a step throws. A provider that can't run a custom image
@@ -89,9 +89,8 @@ provider reports its failures without failing.
 
 ## From the audit to the hub's allowlist
 
-The hub limits its jobs to the providers in `CGS_PIPELINES_PROVIDERS` (its plan, `docs/plans/pipelines-hub.md`
-in Jccorzo/cgs, defines the variable and its format). The providers to put there are the ones whose `outcome` is
-`ok`, run with the hub's image, the hub's URL in `--reach`, and on the router the hub will use:
+The hub limits its jobs to the providers in its own allowlist. The providers to put there are the ones whose
+`outcome` is `ok`, run with the hub's image, the hub's URL in `--reach`, and on the router the hub will use:
 
 ```sh
 sbr check --runner-host --image <the hub's runner image> --reach https://<the hub>/ --json 2>/dev/null \

@@ -2,14 +2,13 @@
 
 Status (2026-12-05): **the owner confirmed this plan on Dec 5, 2026. Progress is in the Status section at the end.**
 
-The lignun hub (the private repo Jccorzo/cgs) is getting pipelines: workflow files in a repo, in the format
+A code hub is getting pipelines: workflow files in a repo, in the format
 GitHub Actions uses, run by the hub on a push or a pull request. The hub never runs a repo's code itself. For
 each job it rents one sandbox through this router, starts one program in it (its **runner**, a single static
 Linux binary), and kills the sandbox when the job ends. The runner dials the hub over HTTPS and does the rest.
 
-This file is the router's half of that plan. The other two are `docs/plans/pipelines-hub.md` in Jccorzo/cgs
-(the hub: planning, dispatch, the runner's endpoints, pages) and `docs/plans/pipelines.md` in Jccorzo/cg (the
-workflow parser and the runner). The router's half is small on purpose: the hub is one more REST client, and it
+This file is the router's half of that plan. The other two halves live in the hub's own repositories (the
+hub: planning, dispatch, the runner's endpoints, pages; and the workflow parser and the runner). The router's half is small on purpose: the hub is one more REST client, and it
 uses what exists. What the router owes it is a contract that cannot drift without a test failing (SR1), and a
 way to know which providers can host a runner at all (SR2).
 
@@ -21,8 +20,8 @@ One job, in order. Every call carries `Authorization: Bearer <token>`.
 
 | # | Call | What the hub sends | What it relies on |
 | --- | --- | --- | --- |
-| 1 | `POST /v1/sandboxes` with `Idempotency-Key: job-<uuid>-<n>` | `{image, cpu, memoryMiB, timeoutSec, env, metadata: {"lignun.job", "lignun.run", "lignun.repo"}, minIsolation, exclude?, providers?, execTimeoutSec: 120}` | 201 with the sandbox (`id`, `provider`); 200 with the same sandbox when the key repeats; 409 while the first request is still creating; 503 with `attempts` when no provider can take it; 402 for quota |
-| 2 | `PUT /v1/sandboxes/{id}/files?path=/tmp/lig-runner-<uuid>/secret` | about 44 bytes | Parent folders are created; the file is readable by the user exec runs as |
+| 1 | `POST /v1/sandboxes` with `Idempotency-Key: job-<uuid>-<n>` | `{image, cpu, memoryMiB, timeoutSec, env, metadata: {"hub.job", "hub.run", "hub.repo"}, minIsolation, exclude?, providers?, execTimeoutSec: 120}` | 201 with the sandbox (`id`, `provider`); 200 with the same sandbox when the key repeats; 409 while the first request is still creating; 503 with `attempts` when no provider can take it; 402 for quota |
+| 2 | `PUT /v1/sandboxes/{id}/files?path=/tmp/runner-<uuid>/secret` | about 44 bytes | Parent folders are created; the file is readable by the user exec runs as |
 | 3 | `POST /v1/sandboxes/{id}/exec` (plain JSON, not streamed) | `{command: "<launch script>", timeoutSec: 120}` | `{stdout, stderr, exitCode}`. The script downloads the runner if the image lacks it (about 15 MB over HTTPS from the hub), then starts it detached (`setsid`, all three standard streams closed) and prints its process id. |
 | 4 | `POST /v1/sandboxes/{id}/exec`, two seconds later | `{command: "kill -0 <pid>"}` | Exit 0 means the runner outlived the command that started it |
 | 5 | Nothing, for the length of the job (up to 6 hours by default) | | The sandbox keeps running with no exec open; the runner talks to the hub, not to the router |
@@ -129,7 +128,7 @@ Answer, per provider, "can this host a pipeline job?", with a command an operato
 - The steps live in one function in `src/core/` that takes a `SandboxRouter` and a provider id, so the test
   runs them on the fake provider and on the Docker adapter.
 - `docs/runner-hosts.md`: what the audit checks and why each matters to a job; how to turn its output into the
-  hub's provider allowlist (`CGS_PIPELINES_PROVIDERS`); and a table of results, each with its date, for the
+  hub's provider allowlist; and a table of results, each with its date, for the
   providers the owner has keys for. A row is a measurement, not a promise: the page says so, and says to run
   the audit again before relying on a row older than a month.
 - Do not add a capability to `ProviderInfo` from these results in this milestone. A static flag that says "a
@@ -159,7 +158,7 @@ Answer, per provider, "can this host a pipeline job?", with a command an operato
 Nothing to build here either; these are the settings the hub's deployment needs, recorded so both plans agree.
 
 - One `sbr serve` process, reachable only from the hub's network, with `SBR_SERVER_TOKEN` set to a random
-  value the hub holds as `CGS_PIPELINES_ROUTER_TOKEN`. The router holds the provider keys; the hub holds none.
+  value the hub holds as its router token. The router holds the provider keys; the hub holds none.
 - The router's state (its sandbox records and accounting) must be on storage that survives a restart, or the
   idempotent create and the list forget what the hub made.
 - The jobs API (`/v1/jobs`) is not used and can stay off.
@@ -170,7 +169,7 @@ Nothing to build here either; these are the settings the hub's deployment needs,
 
 ## 5. What the router does not do for the hub
 
-- It does not know what a pipeline, a job or a runner is. The hub's metadata keys (`lignun.*`) are opaque.
+- It does not know what a pipeline, a job or a runner is. The hub's metadata keys (`hub.*`) are opaque.
 - It does not call the hub back. The hub learns everything from its runner and from polling.
 - It does not hold a connection open for the length of a job.
 - It does not store or see a job's secrets: they travel from the hub to the runner over the runner's own HTTPS
@@ -208,7 +207,7 @@ Decisions the plan did not cover:
 - SR1: `GET /v1/sandboxes/{id}`, `POST .../timeout` and the streamed exec are documented and tested but marked
   not stable, since the hub doesn't use them yet.
 - SR1: `docs/rest.md` is not added to the site's docs list (`web/src/lib/docs.ts`); the plan doesn't ask for it.
-- SR1: the AGENTS.md rule names the hub's repository (Jccorzo/cgs) as the owner to ask, and says that adding a
+- SR1: the AGENTS.md rule names the hub's owner as the one to ask, and says that adding a
   response key doesn't break the hub but still means updating the document and the test, which pin exact keys.
 - Commits leave out the co-author trailer that names a model, per the rule of no model name in a commit.
 - SR2: the default image stays `debian:stable-slim`, as the plan says, though it has neither `curl` nor `wget`, so

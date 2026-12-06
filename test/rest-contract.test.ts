@@ -139,8 +139,8 @@ const hubSpec = {
   cpu: 2,
   memoryMiB: 4096,
   timeoutSec: 22_500,
-  env: { LIG_HUB: "https://hub.example" },
-  metadata: { "lignun.job": JOB, "lignun.run": "run-42", "lignun.repo": "acme/web" },
+  env: { HUB_URL: "https://hub.example" },
+  metadata: { "hub.job": JOB, "hub.run": "run-42", "hub.repo": "acme/web" },
   minIsolation: "gvisor",
   exclude: ["some-provider"],
   execTimeoutSec: 120,
@@ -249,7 +249,7 @@ describe("REST contract: the hub's calls (docs/rest.md, stable)", () => {
     const { base, p } = await serve();
     const { body: sbx } = await call(base, "POST", "/v1/sandboxes", { json: hubSpec });
     const secret = "lgs_0123456789abcdefghijklmnopqrstuvwxyzABCD"; // 44 bytes
-    const path = `/tmp/lig-runner-${JOB}/secret`;
+    const path = `/tmp/runner-${JOB}/secret`;
     const put = await call(base, "PUT", `/v1/sandboxes/${sbx.id}/files?path=${encodeURIComponent(path)}`, { raw: secret });
     expect(put.status).toBe(200);
     expectShape(put.body, { ok: "boolean" });
@@ -306,7 +306,7 @@ describe("REST contract: the hub's calls (docs/rest.md, stable)", () => {
     const { base } = await serve();
     const a = (await call(base, "POST", "/v1/sandboxes", { json: hubSpec })).body;
     await new Promise((r) => setTimeout(r, 5));
-    const b = (await call(base, "POST", "/v1/sandboxes", { json: { ...hubSpec, metadata: { "lignun.job": "other" } } })).body;
+    const b = (await call(base, "POST", "/v1/sandboxes", { json: { ...hubSpec, metadata: { "hub.job": "other" } } })).body;
     const c = (await call(base, "POST", "/v1/sandboxes", { json: hubSpec })).body;
     await call(base, "DELETE", `/v1/sandboxes/${c.id}`);
 
@@ -315,7 +315,7 @@ describe("REST contract: the hub's calls (docs/rest.md, stable)", () => {
     expect(kindOf(live.body)).toBe("array");
     expect(live.body.map((s: { id: string }) => s.id)).toEqual([b.id, a.id]);
     for (const s of live.body) expectShape(s, LIVE);
-    expect(live.body[0].metadata["lignun.job"]).toBe("other");
+    expect(live.body[0].metadata["hub.job"]).toBe("other");
 
     const all = await call(base, "GET", "/v1/sandboxes?all=1");
     expect(all.body.map((s: { id: string }) => s.id).sort()).toEqual([a.id, b.id, c.id].sort());
@@ -325,8 +325,8 @@ describe("REST contract: the hub's calls (docs/rest.md, stable)", () => {
   it("7. list, filtered: metadata.<key>=<value>, repeatable, every one must match", async () => {
     const { base } = await serve();
     const a = (await call(base, "POST", "/v1/sandboxes", { json: hubSpec })).body;
-    const b = (await call(base, "POST", "/v1/sandboxes", { json: { ...hubSpec, metadata: { ...hubSpec.metadata, "lignun.job": "other" } } })).body;
-    const c = (await call(base, "POST", "/v1/sandboxes", { json: { ...hubSpec, metadata: { "lignun.job": "x" } } })).body;
+    const b = (await call(base, "POST", "/v1/sandboxes", { json: { ...hubSpec, metadata: { ...hubSpec.metadata, "hub.job": "other" } } })).body;
+    const c = (await call(base, "POST", "/v1/sandboxes", { json: { ...hubSpec, metadata: { "hub.job": "x" } } })).body;
     const ids = async (query: string) => {
       const r = await call(base, "GET", `/v1/sandboxes?${query}`);
       expect(r.status, r.text).toBe(200);
@@ -334,24 +334,24 @@ describe("REST contract: the hub's calls (docs/rest.md, stable)", () => {
       for (const s of r.body) expectShape(s, LIVE);
       return r.body.map((s: { id: string }) => s.id).sort();
     };
-    expect(await ids("metadata.lignun.repo=acme%2Fweb")).toEqual([a.id, b.id].sort());
-    expect(await ids(`metadata.lignun.repo=acme%2Fweb&metadata.lignun.job=${JOB}`)).toEqual([a.id]);
+    expect(await ids("metadata.hub.repo=acme%2Fweb")).toEqual([a.id, b.id].sort());
+    expect(await ids(`metadata.hub.repo=acme%2Fweb&metadata.hub.job=${JOB}`)).toEqual([a.id]);
     // The same key twice: both values must match, so with two different values nothing does.
-    expect(await ids(`metadata.lignun.job=${JOB}&metadata.lignun.job=${JOB}`)).toEqual([a.id]);
-    expect(await ids(`metadata.lignun.job=${JOB}&metadata.lignun.job=other`)).toEqual([]);
-    expect(await ids("metadata.lignun.repo=ACME%2Fweb")).toEqual([]);
-    expect(await ids("metadata.lignun.repo=")).toEqual([]);
+    expect(await ids(`metadata.hub.job=${JOB}&metadata.hub.job=${JOB}`)).toEqual([a.id]);
+    expect(await ids(`metadata.hub.job=${JOB}&metadata.hub.job=other`)).toEqual([]);
+    expect(await ids("metadata.hub.repo=ACME%2Fweb")).toEqual([]);
+    expect(await ids("metadata.hub.repo=")).toEqual([]);
     expect(await ids("metadata.nobody=x")).toEqual([]);
     // Keys that name an object's own machinery are keys like any other.
     expect(await ids("metadata.__proto__=p")).toEqual([]);
     expect(await ids("metadata.constructor=x")).toEqual([]);
-    expect(await ids("metadata.lignun.job=x")).toEqual([c.id]);
+    expect(await ids("metadata.hub.job=x")).toEqual([c.id]);
     expect(await ids("unknown=1")).toEqual([a.id, b.id, c.id].sort());
 
     // It combines with all=1.
     await call(base, "DELETE", `/v1/sandboxes/${b.id}`);
-    expect(await ids("metadata.lignun.job=other")).toEqual([]);
-    const all = await call(base, "GET", "/v1/sandboxes?all=1&metadata.lignun.job=other");
+    expect(await ids("metadata.hub.job=other")).toEqual([]);
+    const all = await call(base, "GET", "/v1/sandboxes?all=1&metadata.hub.job=other");
     expect(all.body.map((s: { id: string }) => s.id)).toEqual([b.id]);
     expectShape(all.body[0], STOPPED);
 

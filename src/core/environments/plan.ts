@@ -43,6 +43,7 @@ export function environmentPlan(spec: ResolvedSpec, adapter: ProviderAdapter, ct
   const template = spec.template?.[id];
   let start: EnvironmentPlan["start"];
   if (ctx.prepared) start = { via: "prepared", ref: ctx.prepared };
+  else if (ctx.image && !template) start = { via: "image", ref: ctx.image };
   else if (template) start = { via: "template", ref: template };
   else if (spec.image && info.capabilities.includes("customImage")) start = { via: "image", ref: spec.image };
   else {
@@ -50,8 +51,9 @@ export function environmentPlan(spec: ResolvedSpec, adapter: ProviderAdapter, ct
     if (spec.image) problems.push("cannot run an arbitrary image (give a template for it instead)");
   }
 
-  // A box started from a prepared build doesn't run setup, so its setup network doesn't apply.
-  const net = networkFacet(spec.network, adapter, ctx, ctx.prepared ? undefined : env?.setup?.network);
+  // A box started from a prepared build (or the image tier's image) doesn't run setup, so its setup network doesn't apply.
+  const baked = ctx.prepared ?? (ctx.image && !template ? ctx.image : undefined);
+  const net = networkFacet(spec.network, adapter, ctx, baked ? undefined : env?.setup?.network);
   const network = "problem" in net ? { mode: spec.network?.mode ?? "open", enforcement: "none" as const } : net;
   if ("problem" in net) problems.push(net.problem);
 
@@ -59,9 +61,9 @@ export function environmentPlan(spec: ResolvedSpec, adapter: ProviderAdapter, ct
   const detached = info.detached !== false;
   let setup: EnvironmentPlan["setup"] = { via: "none", detached: false };
   if (s?.script !== undefined || s?.ready !== undefined) {
-    setup = { via: ctx.prepared && s.script !== undefined ? "prepared" : "on-create", detached };
+    setup = { via: baked && s.script !== undefined ? "prepared" : "on-create", detached };
     const timeout = s.timeoutSec ?? DEFAULT_SETUP_TIMEOUT_SEC;
-    if (s.script !== undefined && !ctx.prepared && !detached && info.maxExecSec !== undefined && timeout > info.maxExecSec) {
+    if (s.script !== undefined && !baked && !detached && info.maxExecSec !== undefined && timeout > info.maxExecSec) {
       problems.push(`setup may run ${timeout}s, over ${id}'s ${info.maxExecSec}s per command, and it can't keep a detached process`);
     }
   }

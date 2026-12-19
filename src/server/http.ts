@@ -25,6 +25,9 @@
 //   POST   /v1/sandboxes/{id}/timeout        {timeoutSec}
 //   POST   /v1/sandboxes/{id}/pause | /resume
 //   POST   /v1/sandboxes/{id}/move           {workdir?, spec?} → 201, the new sandbox (+ route); the old one is killed
+//   POST   /v1/sandboxes/{id}/network        {environment} or {network}, widen? → 200 {id, provider, network}: the running box
+//                                            switched to that environment's network (or that policy) live; widening
+//                                            only with config environments.restWrites, else 400 (not stable yet)
 //   POST   /v1/jobs[?wait=1]                 JobSpec → 202 and the job once this server has claimed it (it
 //                                            drives it on); wait=1: 200 and the job once it has ended
 //   GET    /v1/jobs[?all=1]                  unfinished jobs (all with all=1)
@@ -41,7 +44,10 @@
 //   PUT    /v1/environments/{name}           {spec, baseVersion} → 201 the new version (compare-and-set: baseVersion is the
 //                                            version the change was made from, null for a new one; 409 {current} when stale)
 //   DELETE /v1/environments/{name}[?baseVersion=] → {name, deleted: true}; 404 when there is none, 409 when stale
-//                                            (PUT and DELETE only with config environments.restWrites; else 405)
+//   GET    /v1/environments/{name}/draft     the draft an MCP client proposed, waiting for a person; 404 when none
+//   POST   /v1/environments/{name}/promote   {draft?} → 200 {name, version, hash, spec, was, widens}: the draft made current
+//                                            (draft: its hash, the one reviewed; 409 {current} when replaced since)
+//                                            (PUT, DELETE and promote only with config environments.restWrites; else 405)
 //   GET    /v1/environments/{ref}/builds     the environment's prepared builds (not stable yet)
 //   POST   /v1/environments/{ref}/prepare    {providers?, wait?} → 202 and the report (builds queued); wait: 200
 //                                            once they have run (not stable yet)
@@ -52,6 +58,8 @@ import { checkCallerSpec, type SandboxRouter } from "../core/router.js";
 import { classify, NoProviderAvailableError, SandboxRouterError, type ErrorKind } from "../core/errors.js";
 import type { JobManagerApi, JobRunOptions, JobSpec, JobView } from "../core/jobs/types.js";
 import type { SandboxSpec } from "../core/types.js";
+import { widenings } from "../core/environments/diff.js";
+import type { NetworkPolicy } from "../core/environments/types.js";
 
 const STATUS: Record<ErrorKind, number> = {
   quota: 402,
@@ -219,7 +227,12 @@ async function environments(router: SandboxRouter, req: IncomingMessage, res: Se
     if (spec.environment !== undefined) throw new SandboxRouterError("invalid", "spec.environment: the environment is the one in the path");
     return send(res, 200, await api.plan(ref, spec));
   }
-  if (sub) return send(res, 404, { error: "not found" });
+  if (sub === "draft" && method === "GET") {
+    const d = await api.draft(ref);
+    return d ? send(res, 200, d) : send(res, 404, { error: `environment ${ref} has no draft` });
+  }
+  const promote = sub === "promote" && method === "POST";
+  if (sub && !promote) return send(res, 404, { error: "not found" });
   if (method === "GET") {
     const version = url.searchParams.get("version");
     if (version !== null && ref.includes("@")) throw new SandboxRouterError("invalid", "give the version once: in the path (name@version) or as ?version=");
@@ -227,14 +240,25 @@ async function environments(router: SandboxRouter, req: IncomingMessage, res: Se
     const v = await api.get(full);
     return v ? send(res, 200, v) : send(res, 404, { error: `environment ${JSON.stringify(full)} not found` });
   }
-  if (method !== "PUT" && method !== "DELETE") return send(res, 404, { error: "not found" });
+  if (method !== "PUT" && method !== "DELETE" && !promote) return send(res, 404, { error: "not found" });
   if (!router.config.environments.restWrites) {
     return send(
       res,
       405,
-      { error: "this router doesn't take writes to environments over REST (config environments.restWrites is off): its definitions are files, edited with sbr environment create/edit/delete", kind: "unsupported" },
-      { allow: "GET" },
+      { error: "this router doesn't take writes to environments over REST (config environments.restWrites is off): its definitions are files, edited with sbr environment create/edit/delete/promote", kind: "unsupported" },
+      promote ? {} : { allow: "GET" },
     );
+  }
+  if (promote) {
+    const b = await json<{ draft?: unknown }>(req);
+    if (b !== undefined && (!b || typeof b !== "object" || Array.isArray(b))) return send(res, 400, { error: "the body is {draft?}" });
+    if (b?.draft !== undefined && typeof b.draft !== "string") return send(res, 400, { error: "draft is the hash of the draft you reviewed" });
+    const reviewed = b?.draft as string | undefined;
+    const current = await api.get(ref);
+    const saved = await conflictBody(res, () => api.promote(ref, reviewed === undefined ? {} : { draft: reviewed }));
+    if (saved === undefined) return;
+    // What the promoted version allows that the one before didn't, as the person promoting should see.
+    return send(res, 200, { ...saved, was: current?.version ?? null, widens: widenings(current?.spec, saved.spec) });
   }
   if (method === "DELETE") {
     const base = url.searchParams.get("baseVersion") ?? undefined;
@@ -359,6 +383,17 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
         if (!sub && method === "DELETE") {
           await router.kill(id);
           return send(res, 200, await router.get(id));
+        }
+        // Not stable yet (docs/environments.md, "Switching a box's network").
+        if (sub === "network" && method === "POST") {
+          const b = await json<{ environment?: unknown; network?: unknown; widen?: unknown }>(req);
+          if (!b || typeof b !== "object" || Array.isArray(b) || (b.environment === undefined) === (b.network === undefined)) return send(res, 400, { error: "the body is {environment} (a name) or {network} (a policy), not both" });
+          if (b.environment !== undefined && typeof b.environment !== "string") return send(res, 400, { error: "environment is a name, or name@version" });
+          if (b.widen !== undefined && typeof b.widen !== "boolean") return send(res, 400, { error: "widen is true or false" });
+          const target = b.environment !== undefined ? { environment: b.environment as string } : { network: b.network as NetworkPolicy };
+          // Widening is a person's decision: here, only where the operator lets REST edit definitions.
+          const mayWiden = router.config.environments.restWrites && b.widen !== false;
+          return send(res, 200, await router.switchNetwork(id, target, { mayWiden }));
         }
         // Before connect: move connects itself, and connecting twice to a provider:id would adopt it twice.
         if (sub === "move" && method === "POST") {

@@ -218,9 +218,25 @@ export interface EnvironmentRecord {
   version: string;
   hash: string;
   start: StartVia;
-  network: { mode: NetworkMode; enforcement: NetworkPlan["enforcement"] };
+  /** The prepared or image build the box started from (its key in the builds ledger), when it started from one. */
+  build?: string;
+  /** The box's network now: what it was made with, until a switch (`router.switchNetwork`) replaces it. */
+  network: BoxNetwork;
   /** Absent when the environment has nothing to bring up (no repos, files or setup). */
   bringUp?: BringUpRecord;
+}
+
+/** A box's network as its record keeps it (one home: set at reservation, replaced only by the `networkSwitched` event). */
+export interface BoxNetwork {
+  mode: NetworkMode;
+  enforcement: NetworkPlan["enforcement"];
+  /** The policy in force, presets expanded. Absent for `open` with nothing denied (and on records from before it was kept). */
+  policy?: NetworkPolicy;
+  /** After a switch: the environment (`name@version`) whose network it took, absent when the switch gave a policy of its own. */
+  from?: string;
+  /** After a switch: when, and whether it widened the box (a person's switch; an agent can only narrow). */
+  switchedAt?: string;
+  widened?: boolean;
 }
 
 export interface BringUpRecord {
@@ -241,6 +257,8 @@ export interface EnvironmentPlanContext {
   secretCaps?: { broker: boolean; nativeAllowed: boolean; noBroker?: string };
   /** The ready prepared build on this provider, if there is one (builds.ts `preparedBuild`): its ref. */
   prepared?: string;
+  /** Or the image tier's image the box would start from (its setup baked in), for a provider without a prepared build. */
+  image?: string;
   /**
    * Whether the router's forward proxy can enforce a policy for a box whose egress is locked to it
    * (plan 6.4, `router`; also what `advisory` needs). Unset: not available, with

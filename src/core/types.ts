@@ -333,6 +333,11 @@ export interface PrepareRequest {
   memoryMiB: number;
   timeoutSec: number;
   metadata: Record<string, string>;
+  /**
+   * The network setup runs with: the environment's setup network, else its runtime one. A builder
+   * that can enforce it applies it; one that can't enforce what it asks for refuses the build.
+   */
+  setupNetwork?: CompiledNetwork;
 }
 
 /** One kind of destination a provider's egress control can match. */

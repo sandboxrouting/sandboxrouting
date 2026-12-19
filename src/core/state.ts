@@ -15,8 +15,9 @@
 // A box made from an environment is `running` while the router brings it up (files, repos, setup)
 // and isn't handed to anyone until `environment.bringUp.state` is `done`. `bringUpFailed` ends it
 // as `failed`; the sweep sends that event for a bring-up that never finished (`bringUpOverdue`).
+// `networkSwitched` replaces a running box's network (made from an environment, handed over).
 
-import type { BringUpRecord, EnvironmentRecord } from "./environments/types.js";
+import type { BoxNetwork, BringUpRecord, EnvironmentRecord } from "./environments/types.js";
 import type { EnvSource } from "./types.js";
 
 export type SandboxState = "creating" | "running" | "paused" | "stopped" | "failed";
@@ -70,7 +71,9 @@ export type SandboxEvent =
   /** The environment's bring-up finished: the box can be handed over. */
   | { type: "bringUpDone"; setupMs?: number; readyMs?: number; logTail?: string; asRoot?: BringUpRecord["asRoot"] }
   /** The bring-up failed (or never finished): the box is over, and its record says why. */
-  | { type: "bringUpFailed"; error: string; setupMs?: number; logTail?: string; asRoot?: BringUpRecord["asRoot"] };
+  | { type: "bringUpFailed"; error: string; setupMs?: number; logTail?: string; asRoot?: BringUpRecord["asRoot"] }
+  /** The provider took another network for the running box (`router.switchNetwork`): the record's network becomes it. */
+  | { type: "networkSwitched"; network: BoxNetwork };
 
 export class InvalidTransitionError extends Error {
   constructor(from: SandboxState, event: SandboxEvent["type"]) {
@@ -209,6 +212,12 @@ export function transition(rec: SandboxRecord, ev: SandboxEvent, now: number): S
       if (!inBringUp(rec)) break;
       const bringUp: BringUpRecord = { ...rec.environment!.bringUp!, state: "done", ...pickBringUp(ev) };
       return { ...rec, environment: { ...rec.environment!, bringUp } } as SandboxRecord;
+    }
+    case "networkSwitched": {
+      // Only a box that is running and handed over: a paused one can't take a policy live, and one
+      // in bring-up still has its setup network to narrow first.
+      if (live !== "running" || !rec.environment || inBringUp(rec)) break;
+      return { ...rec, environment: { ...rec.environment, network: { ...ev.network, switchedAt: new Date(now).toISOString() } } } as SandboxRecord;
     }
     case "bringUpFailed": {
       const env = rec.environment;

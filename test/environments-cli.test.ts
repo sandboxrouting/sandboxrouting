@@ -172,7 +172,15 @@ describe("sbr environment, remote", () => {
     expect((await store.get("web"))!.spec.image).toBe("node:24");
     expect((await sbr("environment", "delete", "web")).code).toBe(0);
     expect(await store.get("web")).toBeUndefined();
-    expect((await sbr("environment", "promote", "py")).stderr).toMatch(/works only with a local router/);
+    // A draft an MCP client proposed on the server, promoted by a person over REST.
+    expect((await sbr("environment", "promote", "py")).stderr).toMatch(/no draft to promote/);
+    await store.saveDraft("py", { name: "py", description: "proposed", network: { mode: "limited", allow: ["pypi.org"] }, setup: { script: 'echo ready > "$HOME/ready"' } });
+    const promoted = await sbr("environment", "promote", "py");
+    expect(promoted.code, promoted.stderr).toBe(0);
+    expect(promoted.stdout.trim()).toBe(`py@${(await store.get("py"))!.hash}`);
+    expect((await store.get("py"))!.spec.description).toBe("proposed");
+    expect(await store.getDraft("py")).toBeUndefined();
+    await store.save("py", { name: "py", setup: { script: 'echo ready > "$HOME/ready"' } }, { baseVersion: (await store.get("py"))!.hash });
 
     const ran = await sbr("run", "-E", "py", "--", 'cat "$HOME/ready"');
     expect(ran.code, ran.stderr).toBe(0);

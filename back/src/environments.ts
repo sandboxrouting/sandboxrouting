@@ -460,5 +460,7 @@ export function configEnvironmentsProblem(config: Record<string, unknown>): stri
   for (const k of ["definitions", "dir", "restWrites"]) {
     if (k in e) return `environments.${k} isn't used on the hosted router: save environments on the Environments page (or PUT /v1/environments/:name)`;
   }
+  // Building images needs Docker where the router runs, which the hosted router doesn't have (plan 7.3).
+  if ("imageBuilder" in e) return "environments.imageBuilder isn't available on the hosted router: it builds with Docker on the router's own machine";
   return undefined;
 }

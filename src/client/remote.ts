@@ -12,7 +12,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { RouterApi, RouterEnvironmentsApi, SandboxHandle } from "../core/api.js";
-import type { EnvironmentSummary, EnvironmentVersion } from "../core/environments/types.js";
+import type { BoxNetwork, EnvironmentSummary, EnvironmentVersion, NetworkPolicy } from "../core/environments/types.js";
 import { NoProviderAvailableError, SandboxRouterError, type ErrorKind, type RouteAttempt } from "../core/errors.js";
 import type { Plan } from "../core/policy.js";
 import type { CreateOptions, EnvironmentPlanReport, ProviderStatus, SandboxView, StrategyInfo } from "../core/router.js";
@@ -217,6 +217,13 @@ export class RemoteRouter implements RouterApi {
     return this.handle(view, view.route ?? [], false);
   }
 
+  /** The server decides whether a switch may widen (environments.restWrites); `mayWiden: false` asks it not to. */
+  switchNetwork(id: string, target: string | { environment: string } | { network: NetworkPolicy }, opts: { mayWiden?: boolean } = {}): Promise<{ id: string; provider: string; network: BoxNetwork }> {
+    const body = typeof target === "string" ? { environment: target } : target;
+    // Not retried: the server converges a switch that raced another, and a repeat is the caller's choice.
+    return this.json({ method: "POST", path: `/sandboxes/${encodeURIComponent(id)}/network`, body: { ...body, ...(opts.mayWiden === false ? { widen: false } : {}) }, retry: "never" });
+  }
+
   /**
    * Named environments on the server: definitions, versions and per-provider plans. Writes need
    * the server to take them (config `environments.restWrites`); a create names one with
@@ -249,6 +256,16 @@ export class RemoteRouter implements RouterApi {
           throw err;
         }
       },
+      draft: async (name) => {
+        try {
+          return await this.json<EnvironmentVersion>({ method: "GET", path: `${path(name)}/draft`, retry: "safe" });
+        } catch (err) {
+          if (err instanceof SandboxRouterError && err.kind === "not_found") return undefined;
+          throw err;
+        }
+      },
+      // Not retried: a retry of a promote that landed would find no draft (404).
+      promote: (name, opts = {}) => this.json<EnvironmentVersion>({ method: "POST", path: `${path(name)}/promote`, body: opts.draft === undefined ? {} : { draft: opts.draft }, retry: "never" }),
     };
   }
 

@@ -13,6 +13,7 @@ import { classify, SandboxRouterError } from "../core/errors.js";
 import type { JobManagerApi, JobRunOptions, JobSpec, JobView } from "../core/jobs/types.js";
 import { widenings } from "../core/environments/diff.js";
 import type { EnvironmentVersion } from "../core/environments/types.js";
+import type { BuildView } from "../core/environments/builds.js";
 
 const text = (value: unknown) => ({
   content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
@@ -361,6 +362,104 @@ export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | 
         };
       }),
   );
+
+  /** A build as an agent needs it: where it stands, why, and how big. */
+  const buildBrief = (b: BuildView) => ({
+    provider: b.provider,
+    status: b.status,
+    usable: b.usable,
+    ...(b.current !== undefined ? { current: b.current } : {}),
+    ...(b.why ? { why: b.why } : {}),
+    attempts: b.attempts,
+    ...(b.ref ? { ref: b.ref } : {}),
+    ...(b.bytes !== undefined ? { bytes: b.bytes } : {}),
+    ...(b.buildMs !== undefined ? { buildMs: b.buildMs } : {}),
+    ...(b.lastError ? { lastError: b.lastError } : {}),
+    createdAt: b.createdAt,
+    ...(b.readyAt ? { readyAt: b.readyAt } : {}),
+  });
+
+  server.registerTool(
+    "prepare_environment",
+    {
+      description:
+        "Set an environment up once per provider and keep the result (a prepared artifact), so later boxes from it start with setup already done. Queues a build on each provider (default: every provider routing would use that can prepare); builds run in the background, so poll environment_builds. Spends the provider's free tier or credit and its storage like a box would.",
+      inputSchema: {
+        name: z.string().describe("name or name@version"),
+        providers: z.array(z.string()).optional().describe("Only these provider ids"),
+        wait: z.boolean().optional().describe(o.jobs === false ? "Ignored here: builds run in the background" : "Run the builds here and answer once each is ready or failed (can take minutes)"),
+      },
+    },
+    ({ name, providers, wait }) =>
+      guarded(async () => {
+        checkMayUse(router, name);
+        const r = await router.environments.prepare(name, { ...(providers ? { providers } : {}), wait: wait === true && o.jobs !== false });
+        return { name: r.name, version: r.version, builds: r.builds.map(buildBrief), skipped: r.skipped };
+      }),
+  );
+
+  server.registerTool(
+    "environment_builds",
+    {
+      description:
+        "An environment's prepared builds per provider: queued, building, ready (a create there starts from it, setup done), stale, retrying, failed (with why) or retired.",
+      inputSchema: { name: z.string().describe("name or name@version") },
+      annotations: { readOnlyHint: true },
+    },
+    ({ name }) =>
+      guarded(async () => {
+        checkMayUse(router, name);
+        return (await router.environments.builds(name)).map(buildBrief);
+      }),
+  );
+
+  server.registerTool(
+    "switch_sandbox_network",
+    {
+      description:
+        "Narrow a running sandbox's network: switch it to another environment's network (from list_environments) or to a policy you give, live, on providers that can change a running box's policy. You can only narrow: a switch that would let the box reach anything it can't reach now is refused (only a person can widen it).",
+      inputSchema: {
+        id: z.string().describe("Sandbox id from create_sandbox"),
+        environment: z.string().optional().describe("Take this environment's network (name or name@version)"),
+        network: z
+          .object({
+            mode: z.enum(["none", "limited", "open"]),
+            allow: z.array(z.string()).optional(),
+            presets: z.array(z.string()).optional(),
+            deny: z.array(z.string()).optional(),
+            minEnforcement: z.enum(["provider", "router", "advisory"]).optional(),
+            dns: z.boolean().optional(),
+          })
+          .optional()
+          .describe("Or this policy: none (no egress), limited (only allow and presets), open"),
+      },
+    },
+    ({ id, environment, network }) =>
+      guarded(async () => {
+        if ((environment === undefined) === (network === undefined)) throw new SandboxRouterError("invalid", "give environment or network, not both");
+        if (environment !== undefined) checkMayUse(router, environment);
+        return router.switchNetwork(id, environment !== undefined ? { environment } : { network: network! }, { mayWiden: false });
+      }),
+  );
+
+  if (router.config.environments.mcp.mayCheck) {
+    server.registerTool(
+      "check_environment",
+      {
+        description:
+          "Verify an environment on live boxes: makes a box from it on each provider (default: every provider it routes to), probes from inside that its network allows what it should and blocks the rest (also after root flushes the firewall), and that its variables are there, then kills the boxes. Each row passes, fails or is skipped with why. Creates real boxes.",
+        inputSchema: {
+          name: z.string().describe("name or name@version"),
+          providers: z.array(z.string()).optional().describe("Only these provider ids"),
+        },
+      },
+      ({ name, providers }) =>
+        guarded(async () => {
+          checkMayUse(router, name);
+          return router.environments.check(name, providers ? { providers } : {});
+        }),
+    );
+  }
 
   if (router.config.environments.mcp.mayPropose && o.proposeTool !== false) {
     server.registerTool(

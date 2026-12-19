@@ -188,6 +188,8 @@ const environmentsSchema = z
         mayUse: z.array(z.string().min(1)).default(["*"]),
         /** Let an MCP client save a draft version for a person to promote. */
         mayPropose: z.boolean().default(false),
+        /** Let an MCP client run `check_environment`, which creates a box per provider. Off by default. */
+        mayCheck: z.boolean().default(false),
       })
       .strict()
       .default({}),
@@ -199,6 +201,22 @@ const environmentsSchema = z
      * one-shot CLI and the SDK (`RouterOptions.prepare`, `router.setPrepareDefault`).
      */
     prepare: z.enum(["lazy", "explicit"]).optional(),
+    /**
+     * The OCI image tier (docs/environments.md, "Images"): build `FROM <image>` + files + setup
+     * with local Docker, tagged `<registry>/sbr-<env>:<hash12>`. Pushed only with `registry`; without
+     * one the image stays local and only the docker provider starts from it.
+     */
+    imageBuilder: z
+      .object({
+        via: z.literal("docker"),
+        /** Where to push, e.g. ghcr.io/acme/sbr-envs. Unset: build and tag locally, push nothing. */
+        registry: z
+          .string()
+          .regex(/^[a-z0-9.-]+(:[0-9]+)?(\/[a-z0-9._-]+)*$/, "a registry and path, e.g. ghcr.io/acme/sbr-envs")
+          .optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict()
   .default({});

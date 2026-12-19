@@ -27,11 +27,14 @@ import { hasSecretRefs, isSecretRef, onePasswordResolver, Secrets } from "./secr
 import { autoBrokerEnv, normalizeSecrets, planSecrets, SECRET_PRESETS, SECRET_PROTECTIONS, type Binding, type SecretPreset, type SecretPlan } from "./secrets/bindings.js";
 import { HttpBrokerClient, type BrokerClient, type GrantSecret } from "../broker/client.js";
 import { packageVersion } from "../version.js";
-import type { AppliedEnvironment, CompiledNetwork, EnvironmentPlan, EnvironmentPlanContext, EnvironmentRecord, EnvironmentSpec, EnvironmentSummary, EnvironmentVersion, RepoSpec } from "./environments/types.js";
+import type { AppliedEnvironment, BoxNetwork, CompiledNetwork, NetworkPolicy, EnvironmentPlan, EnvironmentPlanContext, EnvironmentRecord, EnvironmentSpec, EnvironmentSummary, EnvironmentVersion, RepoSpec } from "./environments/types.js";
 import { contentVersion, FileEnvironmentStore, isWritable, loadEnvironment, type EnvironmentStore, type WritableEnvironmentStore } from "./environments/store.js";
 import { mergeEnvironment } from "./environments/merge.js";
 import { environmentPlan } from "./environments/plan.js";
-import { networkSteps, ROUTER_PROXY_UNAVAILABLE, type NetworkSteps } from "./environments/network.js";
+import { networkFacet, networkSteps, restricts, ROUTER_PROXY_UNAVAILABLE, type NetworkSteps } from "./environments/network.js";
+import { compileNetwork } from "./environments/compile.js";
+import { OPEN_NETWORK, widerNetwork } from "./environments/switch.js";
+import { canUseImage, IMAGE_TARGET, imageBuilderTarget, imageBuildProblem } from "./environments/image.js";
 import { expandPresets, presetTable, type NetworkPreset } from "./environments/presets.js";
 import { checkEnvironment, type CheckOptions, type EnvironmentCheckReport } from "./environments/check.js";
 import { networkPolicySchema, formatIssues } from "./environments/schema.js";
@@ -55,6 +58,7 @@ import {
   type BuildEvent,
   type BuildRecord,
   type BuildView,
+  type PlannedBuild,
 } from "./environments/builds.js";
 
 export interface RouterOptions {
@@ -114,6 +118,11 @@ export interface RouterOptions {
    * `environments.runBuilds()`, which `sbr serve` and `sweep({ remote })` call.
    */
   prepare?: "lazy" | "explicit";
+  /**
+   * The image tier's build target (config `environments.imageBuilder` makes one with local Docker).
+   * Tests pass their own. Never routed to: it only builds, lists and deletes images.
+   */
+  imageBuilder?: ProviderAdapter;
 }
 
 /** The router's own metadata namespace: keys it sets. A caller's request may not use it (`checkCallerSpec`). */
@@ -253,8 +262,8 @@ export interface EnvironmentsApi {
   propose(name: string, spec: unknown): Promise<EnvironmentVersion>;
   /** The draft of `name`, if there is one. */
   draft(name: string): Promise<EnvironmentVersion | undefined>;
-  /** Makes the draft `name`'s current version. */
-  promote(name: string): Promise<EnvironmentVersion>;
+  /** Makes the draft `name`'s current version; with `draft` (its hash), only while it is still the draft a person reviewed. */
+  promote(name: string, opts?: { draft?: string }): Promise<EnvironmentVersion>;
   /**
    * Queues a prepared build of the environment on each provider (default: every provider routing
    * would use that can prepare). With `wait`, runs them here and resolves once each is ready or failed.
@@ -348,6 +357,8 @@ export class SandboxRouter implements RouterApi {
   private prepareDefault: "lazy" | "explicit";
   /** Who holds the leases on builds this router runs. */
   private readonly buildOwner = `bld_${randomBytes(9).toString("base64url")}`;
+  /** The OCI image tier's build target (`oci-image`), when config turns it on. */
+  private readonly imageTarget?: ProviderAdapter;
 
   constructor(opts: RouterOptions = {}) {
     this.config = parseConfig(opts.config ?? {});
@@ -390,6 +401,9 @@ export class SandboxRouter implements RouterApi {
     this.environmentStore = opts.environments ?? new FileEnvironmentStore({ definitions: this.config.environments.definitions });
     this.bringUpTransport = { ...opts.bringUp };
     this.prepareDefault = opts.prepare ?? "explicit";
+    const ib = this.config.environments.imageBuilder;
+    if (opts.imageBuilder) this.imageTarget = opts.imageBuilder;
+    else if (ib) this.imageTarget = imageBuilderTarget(ib);
     this.registry = new StrategyRegistry();
     for (const s of opts.strategies ?? []) this.registry.register(s);
     for (const p of opts.providers ?? []) this.register(p);
@@ -441,7 +455,7 @@ export class SandboxRouter implements RouterApi {
       delete: (name, opts) => this.writableStore().remove(name, opts),
       propose: (name, spec) => this.writableStore().saveDraft(name, spec),
       draft: (name) => this.writableStore().getDraft(name),
-      promote: (name) => this.writableStore().promote(name),
+      promote: (name, opts) => this.writableStore().promote(name, opts),
       prepare: (environment, opts = {}) => this.prepareEnvironment(environment, opts),
       builds: (environment) => this.environmentBuilds(environment),
       runBuilds: (opts = {}) => this.runBuilds(opts),
@@ -839,6 +853,8 @@ export class SandboxRouter implements RouterApi {
       // What the box starts from is decided in the reservation write below: a prepared build that is
       // still ready there is used (and marked used) in the same write that reserves the box.
       let startRef: string | undefined;
+      // Or the image tier's image (a provider without a prepared build of its own).
+      let imageRef: string | undefined;
       let envRecord: EnvironmentRecord | undefined;
       const caps = this.environmentCaps();
 
@@ -865,10 +881,14 @@ export class SandboxRouter implements RouterApi {
         if (resolved.environment) {
           const now = this.now();
           const build = purpose.build || purpose.verify ? undefined : preparedBuild(data, resolved, adapter, now);
-          if (build) data.environmentBuilds[build.key] = transitionBuild(build, { type: "used" }, now)!;
+          const image = build || purpose.build || purpose.verify ? undefined : this.imageBuildFor(data, resolved, adapter, now);
+          const used = build ?? image;
+          if (used) data.environmentBuilds[used.key] = transitionBuild(used, { type: "used" }, now)!;
           startRef = purpose.verify?.ref ?? build?.ref;
-          const applied = startRef ? preparedApplied(resolved.environment) : resolved.environment;
-          envRecord = this.environmentRecord(applied, environmentPlan(resolved, adapter, { ...caps, ...(startRef ? { prepared: startRef } : {}) }));
+          imageRef = image?.ref;
+          const applied = startRef || imageRef ? preparedApplied(resolved.environment) : resolved.environment;
+          const startCtx = startRef ? { prepared: startRef } : imageRef ? { image: imageRef } : {};
+          envRecord = this.environmentRecord(applied, environmentPlan(resolved, adapter, { ...caps, ...startCtx }), resolved.network, used?.key);
         }
         data.sandboxes[id] = {
           id,
@@ -892,10 +912,12 @@ export class SandboxRouter implements RouterApi {
       }
 
       if (startRef) forProvider.prepared = { ref: startRef };
+      if (imageRef) forProvider.image = imageRef;
+      const baked = startRef ?? imageRef;
       // The network, now that the start is known: a box started from a prepared build skips setup,
       // so it gets the runtime policy at create (never whatever the artifact was built with) and
       // no setup network to narrow later; the post-create lock still applies.
-      const net = this.networkStepsFor(resolved, adapter, startRef !== undefined);
+      const net = this.networkStepsFor(resolved, adapter, baked !== undefined);
       delete forProvider.compiledNetwork;
       if (net.create) forProvider.compiledNetwork = net.create;
       let granted = false;
@@ -971,7 +993,7 @@ export class SandboxRouter implements RouterApi {
         // broker's base URLs), for every command this process runs in the box.
         if (adapter.info.envAtCreate === false) this.execEnvs.set(id, { ...forProvider.env });
         let environment = envRecord;
-        const applied = resolved.environment && startRef ? preparedApplied(resolved.environment) : resolved.environment;
+        const applied = resolved.environment && baked ? preparedApplied(resolved.environment) : resolved.environment;
         // A lock set after create, or a setup network narrowed after setup: through setNetwork.
         const lock = this.networkLock(adapter, made.providerSandboxId, net);
         if (needsBringUp(applied)) {
@@ -979,7 +1001,7 @@ export class SandboxRouter implements RouterApi {
           const handle = new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts);
           let up: Awaited<ReturnType<typeof this.bringUpBox>>;
           try {
-            up = await this.bringUpBox(withExecEnv(handle, buildExecEnv), adapter, applied, archive, granted, { replaceRepos: startRef !== undefined, ...(lock ? { network: lock } : {}) });
+            up = await this.bringUpBox(withExecEnv(handle, buildExecEnv), adapter, applied, archive, granted, { replaceRepos: baked !== undefined, ...(lock ? { network: lock } : {}) });
           } catch (err) {
             this.execEnvs.delete(id);
             throw err;
@@ -1001,7 +1023,7 @@ export class SandboxRouter implements RouterApi {
         }
         attempts.push({ provider: entry.provider, outcome: "created", detail: entry.lane, lane: entry.lane, billing: entry.billing });
         // Lazy preparation: set up on create this time, so queue a build here for next time.
-        if (!startRef && !purpose.build && !purpose.verify && resolved.environment && this.prepareMode === "lazy") await this.queueLazy(resolved, adapter);
+        if (!baked && !purpose.build && !purpose.verify && resolved.environment && this.prepareMode === "lazy") await this.queueLazy(resolved, adapter);
         return new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts, false, environment);
       }
       const error = `created ${made.providerSandboxId}, but ${problem}`;
@@ -1048,13 +1070,42 @@ export class SandboxRouter implements RouterApi {
 
   // ------------------------------------------------------------------ preparation
 
+  /** A build's target: a provider, or the image tier's pseudo-provider. */
+  private buildTarget(id: string): ProviderAdapter | undefined {
+    return this.adapters.get(id) ?? (id === IMAGE_TARGET ? this.imageTarget : undefined);
+  }
+
+  /** Every build target: the providers that can prepare, and the image tier when it is on. */
+  private buildTargets(): ProviderAdapter[] {
+    return [...this.providers(), ...(this.imageTarget ? [this.imageTarget] : [])];
+  }
+
+  /** The build `spec`'s environment would have on `target`; for the image tier, only an environment it can build. */
+  private plannedFor(spec: ResolvedSpec, target: ProviderAdapter): PlannedBuild | undefined {
+    if (target === this.imageTarget && imageBuildProblem(spec) !== undefined) return undefined;
+    return plannedBuild(spec, target);
+  }
+
+  /**
+   * The image a create on `adapter` would start from: a usable image-tier build, for a provider
+   * that runs custom images and would start from the environment's `image` (no template for it).
+   */
+  private imageBuildFor(data: LedgerData, spec: ResolvedSpec, adapter: ProviderAdapter, now: number): BuildRecord | undefined {
+    const t = this.imageTarget;
+    if (!t || !spec.environment || spec.template?.[adapter.info.id] || !canUseImage(adapter, this.config.environments.imageBuilder?.registry)) return undefined;
+    if (imageBuildProblem(spec) !== undefined) return undefined;
+    return preparedBuild(data, spec, t, now);
+  }
+
   /**
    * Queues a build of `spec`'s environment on `adapter` if there is none (a lazy create). Only for
    * environments the store knows (an SDK caller's inline definition isn't prepared), and only a
    * ledger write: queued builds run in `runBuilds`, never inside a create.
    */
   private async queueLazy(spec: ResolvedSpec, adapter: ProviderAdapter): Promise<void> {
-    const planned = plannedBuild(spec, adapter);
+    // A provider with no prepared builds of its own may still start from the image tier's image.
+    const viaImage = !canPrepare(adapter) && this.imageTarget && canUseImage(adapter, this.config.environments.imageBuilder?.registry) && !spec.template?.[adapter.info.id];
+    const planned = viaImage ? this.plannedFor(spec, this.imageTarget!) : plannedBuild(spec, adapter);
     if (!planned) return;
     try {
       if ((await this.ledger.read()).environmentBuilds[planned.key]) return;
@@ -1069,7 +1120,7 @@ export class SandboxRouter implements RouterApi {
   }
 
   private buildView(rec: BuildRecord, now: number, current?: boolean): BuildView {
-    const adapter = this.adapters.get(rec.provider);
+    const adapter = this.buildTarget(rec.provider);
     const view = buildStatus(rec, now, { prepareVersion: adapter?.info.prepareVersion, maxAttempts: this.config.environments.maxBuildAttempts });
     return current === undefined ? view : { ...view, current };
   }
@@ -1083,8 +1134,8 @@ export class SandboxRouter implements RouterApi {
       return undefined;
     }
     const out = new Map<string, string>();
-    for (const a of this.providers()) {
-      const planned = plannedBuild(resolved, a);
+    for (const a of this.buildTargets()) {
+      const planned = this.plannedFor(resolved, a);
       if (planned) out.set(a.info.id, planned.key);
     }
     return out;
@@ -1116,17 +1167,31 @@ export class SandboxRouter implements RouterApi {
     const route = this.planWith(data, resolved);
     const routable = new Set(route.ordered.map((e) => e.provider));
     const skippedBy = new Map(route.skipped.map((x) => [x.provider, x.reason]));
-    const wanted = opts.providers ?? route.ordered.map((e) => e.provider).filter((p) => canPrepare(this.adapter(p)));
+    const registry = this.config.environments.imageBuilder?.registry;
+    // The image serves the providers routing would use that run custom images and prepare nothing themselves.
+    const imageUsers = route.ordered.map((e) => this.adapter(e.provider)).filter((a) => !canPrepare(a) && canUseImage(a, registry) && !resolved.template?.[a.info.id]);
+    const wanted =
+      opts.providers ??
+      [...route.ordered.map((e) => e.provider).filter((p) => canPrepare(this.adapter(p))), ...(this.imageTarget && imageUsers.length && !imageBuildProblem(resolved) ? [IMAGE_TARGET] : [])];
     const skipped: PrepareReport["skipped"] = [];
     const keys: string[] = [];
     for (const provider of wanted) {
-      const adapter = this.adapter(provider);
-      const planned = plannedBuild(resolved, adapter);
+      if (provider === IMAGE_TARGET) {
+        const problem = !this.imageTarget
+          ? "the image tier is off (config environments.imageBuilder)"
+          : (imageBuildProblem(resolved) ?? (routable.size && !route.ordered.some((e) => canUseImage(this.adapter(e.provider), registry)) ? `no provider routing would use can start from it (${registry ? "none runs custom images" : "without a registry, only the docker provider can"})` : undefined));
+        if (problem) {
+          skipped.push({ provider, reason: problem });
+          continue;
+        }
+      }
+      const adapter = provider === IMAGE_TARGET ? this.imageTarget! : this.adapter(provider);
+      const planned = this.plannedFor(resolved, adapter);
       if (!planned) {
         skipped.push({ provider, reason: `${provider} can't prepare an environment (no snapshotForReuse or buildPrepared)` });
         continue;
       }
-      if (!routable.has(provider)) {
+      if (provider !== IMAGE_TARGET && !routable.has(provider)) {
         skipped.push({ provider, reason: skippedBy.get(provider) ?? "routing wouldn't use it" });
         continue;
       }
@@ -1196,7 +1261,7 @@ export class SandboxRouter implements RouterApi {
   private async runBuild(rec: BuildRecord): Promise<BuildView> {
     const owner = this.buildOwner;
     const started = this.now();
-    const adapter = this.adapters.get(rec.provider);
+    const adapter = this.buildTarget(rec.provider);
     let ref: string | undefined;
     const kill = (sbx: Sandbox | undefined) => sbx?.kill().catch(() => undefined);
     const removeArtifact = async () => {
@@ -1216,7 +1281,7 @@ export class SandboxRouter implements RouterApi {
       if (!adapter || !canPrepare(adapter)) throw new Error(`${rec.provider} can't prepare environments`);
       const envRef = `${rec.environment}@${rec.version}`;
       const resolved = await this.resolveRequest({ environment: envRef });
-      const planned = plannedBuild(resolved, adapter);
+      const planned = this.plannedFor(resolved, adapter);
       if (planned?.key !== rec.key) throw new Error(`the build for ${envRef} on ${rec.provider} is now ${planned?.key ?? "nothing"} (the adapter's prepare version changed?)`);
       const applied = resolved.environment!;
       const ctx = await this.contextFor(adapter);
@@ -1246,6 +1311,7 @@ export class SandboxRouter implements RouterApi {
             memoryMiB: resolved.memoryMiB || pricing.defaultMemoryMiB,
             timeoutSec: bringUpTimeoutSec(applied),
             metadata: { [PURPOSE_KEY]: "prepare", [ENVIRONMENT_KEY]: applied.ref },
+            setupNetwork: compileNetwork(applied.setup?.network ?? resolved.network),
           },
           ctx,
         );
@@ -1307,7 +1373,7 @@ export class SandboxRouter implements RouterApi {
     for (const b of Object.values(data.environmentBuilds)) {
       if (!lapsed(b, this.now())) continue;
       if (b.ref !== undefined) {
-        const adapter = this.adapters.get(b.provider);
+        const adapter = this.buildTarget(b.provider);
         if (!remote || !adapter?.deletePrepared) continue;
         try {
           await adapter.deletePrepared(b.ref, await this.contextFor(adapter));
@@ -1363,7 +1429,7 @@ export class SandboxRouter implements RouterApi {
     data = await this.ledger.read();
     for (const b of Object.values(data.environmentBuilds)) {
       if (b.state !== "retired" || b.ref === undefined) continue;
-      const adapter = this.adapters.get(b.provider);
+      const adapter = this.buildTarget(b.provider);
       if (!adapter?.deletePrepared) continue;
       try {
         await adapter.deletePrepared(b.ref, await this.contextFor(adapter));
@@ -1375,7 +1441,7 @@ export class SandboxRouter implements RouterApi {
 
     // Orphans: artifacts named like ours (sbr-<one of our environments>-<hash12>) that no record knows.
     const ours = new Set([...names, ...(await this.environmentStore.list().catch(() => [])).map((e) => e.name)]);
-    for (const adapter of this.providers()) {
+    for (const adapter of this.buildTargets()) {
       if (!adapter.listPrepared || !adapter.deletePrepared || !isConfigured(adapter, this.ctxFor(adapter))) continue;
       let listed: { ref: string; name: string }[];
       let ctx: ProviderContext;
@@ -1442,13 +1508,14 @@ export class SandboxRouter implements RouterApi {
   }
 
   /** What a box made from `applied` records at reservation, on the provider `plan` is for. */
-  private environmentRecord(applied: AppliedEnvironment, plan: EnvironmentPlan): EnvironmentRecord {
+  private environmentRecord(applied: AppliedEnvironment, plan: EnvironmentPlan, policy: NetworkPolicy | undefined, build?: string): EnvironmentRecord {
     return {
       name: applied.name,
       version: applied.version,
       hash: applied.hash,
       start: plan.start.via,
-      network: { mode: plan.network.mode, enforcement: plan.network.enforcement },
+      ...(build ? { build } : {}),
+      network: { mode: plan.network.mode, enforcement: plan.network.enforcement, ...(restricts(policy) ? { policy } : {}) },
       ...(needsBringUp(applied) ? { bringUp: { state: "pending" as const, timeoutSec: bringUpTimeoutSec(applied) } } : {}),
     };
   }
@@ -1637,6 +1704,85 @@ export class SandboxRouter implements RouterApi {
   async kill(id: string): Promise<void> {
     const sbx = await this.connect(id);
     await sbx.kill();
+  }
+
+  /**
+   * Switches a running box's network (Claude's "network only" switch): to another environment's
+   * network (`"name"`, `"name@version"`, `{ environment }`) or to a policy of its own (`{ network }`),
+   * through the provider's live update (`info.egress.liveUpdate`), confirmed by the adapter before
+   * the record says so. Only for a box made from an environment, running and handed over, on a
+   * provider whose own control (or Docker's proxy) can express the new policy exactly.
+   *
+   * `mayWiden` (default true: the SDK and CLI are a person's surfaces) lets the new network reach
+   * what the box's current one doesn't; false (MCP, REST without environments.restWrites) refuses
+   * that, so an agent can only narrow its own box.
+   */
+  async switchNetwork(id: string, target: string | { environment: string } | { network: NetworkPolicy }, opts: { mayWiden?: boolean } = {}): Promise<{ id: string; provider: string; network: BoxNetwork }> {
+    const mayWiden = opts.mayWiden !== false;
+    const rec = (await this.ledger.read()).sandboxes[id];
+    if (!rec || !this.visible(rec)) throw new SandboxRouterError("not_found", `no sandbox ${id}`);
+    const now = this.now();
+    if (effectiveState(rec, now) !== "running") throw new SandboxRouterError("invalid", `${id} is ${effectiveState(rec, now)}; only a running box can switch networks`);
+    if (!rec.environment) throw new SandboxRouterError("invalid", `${id} wasn't made from an environment, so the router doesn't know its network; switching applies to boxes made from one`);
+    if (inBringUp(rec)) throw new SandboxRouterError("invalid", `${id} is still being set up`);
+    const psid = (rec as Extract<SandboxRecord, { state: "running" }>).providerSandboxId;
+
+    // The new network, presets expanded, as a create would have it.
+    let policy: NetworkPolicy;
+    let from: string | undefined;
+    const ref = typeof target === "string" ? target : "environment" in target ? target.environment : undefined;
+    if (ref !== undefined) {
+      const v = await this.lookupEnvironment(ref);
+      policy = v.spec.network ? expandPresets(v.spec.network, this.networkPresets) : OPEN_NETWORK;
+      from = `${v.name}@${v.version}`;
+    } else {
+      const n = networkPolicySchema.safeParse((target as { network: unknown }).network);
+      if (!n.success) throw new SandboxRouterError("invalid", formatIssues(n.error, "network"));
+      policy = expandPresets(n.data as NetworkPolicy, this.networkPresets);
+    }
+
+    // What the box has now. A record from before the policy was kept knows only the mode.
+    const cur = rec.environment.network;
+    const current: NetworkPolicy | undefined = cur.policy ?? (cur.mode === "open" ? OPEN_NETWORK : undefined);
+    const wider = current === undefined ? (policy.mode === "none" ? undefined : `the box's current ${cur.mode} network isn't on its record`) : widerNetwork(current, policy, this.networkPresets);
+    if (wider !== undefined && !mayWiden) {
+      throw new SandboxRouterError("invalid", `switching ${id}'s network would widen it (${wider}); only a person can widen a box's network`);
+    }
+
+    const adapter = this.adapter(rec.provider);
+    const eg = adapter.info.egress;
+    if (!eg?.liveUpdate || !adapter.setNetwork) throw new SandboxRouterError("unsupported", `${rec.provider} can't change a running box's network`, rec.provider);
+    const facet = networkFacet(restricts(policy) ? policy : undefined, adapter, this.environmentCaps());
+    if ("problem" in facet) throw new SandboxRouterError("invalid", `${rec.provider} can't take that network: ${facet.problem}`, rec.provider);
+    if (facet.enforcement === "advisory" || (facet.enforcement === "router" && eg.control !== "force-proxy") || this.config.providers[rec.provider]?.network?.declared) {
+      throw new SandboxRouterError("unsupported", `${rec.provider} would enforce that network through ${facet.via ?? facet.enforcement}, which a live switch can't change`, rec.provider);
+    }
+
+    const ctx = await this.contextFor(adapter);
+    await adapter.setNetwork(psid, compileNetwork(policy), ctx);
+    const network: BoxNetwork = { mode: facet.mode, enforcement: facet.enforcement, ...(restricts(policy) ? { policy } : {}), ...(from ? { from } : {}), ...(wider !== undefined ? { widened: true } : {}) };
+    const before = JSON.stringify(cur);
+    // The guard in the write: still the network the decision above compared against.
+    const outcome = await this.ledger.update((data): BoxNetwork | string => {
+      const r = data.sandboxes[id];
+      if (!r?.environment || JSON.stringify(r.environment.network) !== before) return r?.environment ? "its network changed meanwhile" : "its record is gone";
+      let next: SandboxRecord;
+      try {
+        next = transition(r, { type: "networkSwitched", network }, this.now());
+      } catch {
+        return `it is ${effectiveState(r, this.now())} now`;
+      }
+      data.sandboxes[id] = next;
+      return next.environment!.network;
+    });
+    if (typeof outcome === "string") {
+      // Converge: the provider gets back whatever the record says the box has now.
+      const fresh = (await this.ledger.read()).sandboxes[id];
+      const keep = fresh?.environment?.network.policy ?? (fresh?.environment?.network.mode === "open" ? OPEN_NETWORK : undefined);
+      if (fresh && effectiveState(fresh, this.now()) === "running" && keep) await adapter.setNetwork(psid, compileNetwork(keep), ctx).catch(() => undefined);
+      throw new SandboxRouterError("conflict", `switching ${id}'s network: ${outcome}`);
+    }
+    return { id, provider: rec.provider, network: outcome };
   }
 
   // ------------------------------------------------------------------ status

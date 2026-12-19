@@ -11,8 +11,8 @@
 // pinned to an old version still migrates after the file changed.
 
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { SandboxRouterError } from "../errors.js";
 import { ENVIRONMENT_NAME, environmentInlineSchema, environmentSourceSchema, environmentStoredSchema, formatIssues, parseStoredEnvironment } from "./schema.js";
 import type { EnvironmentSpec, EnvironmentSummary, EnvironmentVersion, FileSpec } from "./types.js";
@@ -44,8 +44,18 @@ export interface WritableEnvironmentStore extends EnvironmentStore {
   saveDraft(name: string, raw: unknown): Promise<EnvironmentVersion>;
   /** The draft of `name`, if there is one. */
   getDraft(name: string): Promise<EnvironmentVersion | undefined>;
-  /** Makes the draft `name`'s current version, then removes the draft. */
-  promote(name: string): Promise<EnvironmentVersion>;
+  /**
+   * Makes the draft `name`'s current version, then removes the draft. With `draft`, only while the
+   * draft is still that one (its hash: the version a person reviewed); a conflict error otherwise,
+   * so a draft replaced after the review is never promoted unseen.
+   */
+  promote(name: string, opts?: { draft?: string }): Promise<EnvironmentVersion>;
+}
+
+/** The guard of `promote({ draft })`: throws a conflict when the draft isn't the one reviewed. */
+export function checkReviewedDraft(name: string, draft: EnvironmentVersion | undefined, reviewed: string | undefined): void {
+  if (reviewed === undefined || !draft || draft.version === reviewed) return;
+  throw Object.assign(new SandboxRouterError("conflict", `the draft of ${name} is now ${draft.version}, not ${reviewed} (it was replaced after you reviewed it); review it again`), { current: draft.version });
 }
 
 /** Whether a store takes writes. */
@@ -127,11 +137,17 @@ export function contentVersion(spec: EnvironmentSpec): EnvironmentVersion {
 const invalid = (msg: string) => new SandboxRouterError("invalid", msg);
 
 /** Reads a file a definition names, relative to the definition's own file. */
-async function readRelative(baseDir: string, path: string, where: string): Promise<Buffer> {
+async function readRelative(baseDir: string, path: string, where: string, root?: string): Promise<Buffer> {
   const full = resolve(baseDir, path);
   try {
+    if (root !== undefined) {
+      // Inside `root` only, links followed: a definition from a repository can't read the rest of this machine.
+      const [real, realRoot] = await Promise.all([realpath(full), realpath(root)]);
+      if (real !== realRoot && !real.startsWith(realRoot.endsWith(sep) ? realRoot : realRoot + sep)) throw invalid(`${where}: ${path} is outside the repository`);
+    }
     return await readFile(full);
   } catch (err) {
+    if (err instanceof SandboxRouterError) throw err;
     throw invalid(`${where}: reading ${full}: ${(err as Error).message}`);
   }
 }
@@ -139,9 +155,10 @@ async function readRelative(baseDir: string, path: string, where: string): Promi
 /**
  * Turns a definition as written (config, a file, an SDK object) into the stored form: validated,
  * `setup.script: {file}` and `files: {path}` read relative to `baseDir`, the name filled in.
- * `inline`: an SDK object, which may give a secret's value.
+ * `inline`: an SDK object, which may give a secret's value. `root`: paths may not leave this
+ * directory (a definition imported from a repository).
  */
-export async function loadEnvironment(raw: unknown, o: { name?: string; baseDir: string; where: string; inline?: boolean }): Promise<EnvironmentSpec> {
+export async function loadEnvironment(raw: unknown, o: { name?: string; baseDir: string; where: string; inline?: boolean; root?: string }): Promise<EnvironmentSpec> {
   const parsed = (o.inline ? environmentInlineSchema : environmentSourceSchema).safeParse(raw);
   if (!parsed.success) throw invalid(formatIssues(parsed.error, o.where));
   const src = parsed.data;
@@ -154,7 +171,7 @@ export async function loadEnvironment(raw: unknown, o: { name?: string; baseDir:
   const setup = src.setup;
   if (setup && typeof setup.script === "object") {
     const file = (setup.script as { file: string }).file;
-    out["setup"] = { ...setup, script: (await readRelative(o.baseDir, file, `${o.where}.setup.script`)).toString("utf8") };
+    out["setup"] = { ...setup, script: (await readRelative(o.baseDir, file, `${o.where}.setup.script`, o.root)).toString("utf8") };
   }
   if (src.files) {
     const files: Record<string, FileSpec> = {};
@@ -163,7 +180,7 @@ export async function loadEnvironment(raw: unknown, o: { name?: string; baseDir:
         files[to] = f;
         continue;
       }
-      const bytes = await readRelative(o.baseDir, f.path, `${o.where}.files[${JSON.stringify(to)}]`);
+      const bytes = await readRelative(o.baseDir, f.path, `${o.where}.files[${JSON.stringify(to)}]`, o.root);
       const text = bytes.toString("utf8");
       const asText = Buffer.from(text, "utf8").equals(bytes);
       files[to] = { content: asText ? text : bytes.toString("base64"), ...(asText ? {} : { encoding: "base64" as const }), ...(f.mode === undefined ? {} : { mode: f.mode }) };
@@ -251,9 +268,10 @@ export class MemoryEnvironmentStore implements WritableEnvironmentStore {
     return v && structuredClone(v);
   }
 
-  async promote(name: string): Promise<EnvironmentVersion> {
+  async promote(name: string, opts: { draft?: string } = {}): Promise<EnvironmentVersion> {
     const d = this.drafts.get(name);
     if (!d) throw new SandboxRouterError("not_found", `environment ${name} has no draft to promote`);
+    checkReviewedDraft(name, d, opts.draft);
     const v = this.put(d.spec);
     this.drafts.delete(name);
     return v;
@@ -461,10 +479,12 @@ export class FileEnvironmentStore implements WritableEnvironmentStore {
     return contentVersion(parseWrite(name, raw, path));
   }
 
-  promote(name: string): Promise<EnvironmentVersion> {
+  promote(name: string, opts: { draft?: string } = {}): Promise<EnvironmentVersion> {
     return this.writes(async () => {
       const draft = await this.getDraft(name);
       if (!draft) throw new SandboxRouterError("not_found", `environment ${name} has no draft to promote (${name}.draft.json)`);
+      // Under the write lock: the draft promoted is the one checked here.
+      checkReviewedDraft(name, draft, opts.draft);
       const dir = await this.writable(name);
       await this.writeDefinition(dir, draft.spec);
       await rm(join(dir, `${name}.draft.json`), { force: true });

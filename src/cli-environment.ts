@@ -13,6 +13,7 @@ import { SandboxRouter } from "./core/router.js";
 import { SandboxRouterError } from "./core/errors.js";
 import { diffEnvironments, widenings, type FieldChange } from "./core/environments/diff.js";
 import { FileEnvironmentStore, loadEnvironment } from "./core/environments/store.js";
+import { importFromRepo } from "./core/environments/import.js";
 import type { EnvironmentPlan, EnvironmentSpec } from "./core/environments/types.js";
 
 export const ENVIRONMENT_HELP = `Environments (docs/environments.md), alias sbr environments:
@@ -23,6 +24,9 @@ export const ENVIRONMENT_HELP = `Environments (docs/environments.md), alias sbr 
                              [--setup-file <f.sh>]
                                      write environments/<name>.json (next to the config file);
                                      --allow/--preset make its network "limited" to those
+  sbr environment create <name> --from repo:<path-or-github-url>[#ref]
+                                     import a repository's .sandboxrouting/environment.json as a
+                                     draft only (shows what it would allow; promote to use it)
   sbr environment edit <name>        open it in $EDITOR; saved only if it is valid and nobody
                                      changed it meanwhile; prints what it now allows that it didn't
   sbr environment diff <name>@<a> <name>@<b>
@@ -33,6 +37,10 @@ export const ENVIRONMENT_HELP = `Environments (docs/environments.md), alias sbr 
   sbr environment delete <name>      remove its definition (boxes made from it keep their version)
   sbr environment promote <name>     make a proposed draft (<name>.draft.json, from an MCP client's
                                      propose_environment_change) its definition; shows what it widens
+                                     (over SBR_ROUTER_URL: the server's draft, if it takes writes)
+  sbr environment switch-network <sandbox> <name>
+                                     give a running box (made from an environment) another
+                                     environment's network, live, where its provider can
   --environment, -E <name>           on create, run, route and job: make the box from it`;
 
 export interface EnvironmentFlags {
@@ -50,6 +58,8 @@ export interface EnvironmentIo {
   err: (line: string) => void;
   /** Runs the editor on a file; returns its exit status. Default: $VISUAL, $EDITOR or vi, in a shell. */
   edit?: (path: string) => number;
+  /** How a repository's archive is fetched (`create --from repo:<url>`). Default: global fetch. Tests pass a local one. */
+  fetch?: typeof fetch;
 }
 
 const need = (v: string | undefined, what: string): string => {
@@ -105,6 +115,7 @@ export async function environmentCommand(router: RouterApi, args: string[], flag
     }
     case "create": {
       const name = need(a1, "environment name");
+      if (flags.from?.startsWith("repo:")) return importDraft(router, name, flags, io);
       const def = await definitionFromFlags(name, flags);
       const saved = await api.save(name, def, { baseVersion: null });
       const where = fileStore(router)?.dir;
@@ -166,15 +177,26 @@ export async function environmentCommand(router: RouterApi, args: string[], flag
     }
     case "promote": {
       const name = need(a1, "environment name");
-      if (!(router instanceof SandboxRouter)) throw new SandboxRouterError("invalid", "sbr environment promote works only with a local router; unset SBR_ROUTER_URL to use it");
-      const draft = await router.environments.draft(name);
+      const draft = await api.draft(name);
       if (!draft) throw new SandboxRouterError("not_found", `environment ${name} has no draft to promote`);
-      const current = await router.environments.get(name);
+      const current = await api.get(name);
       const wider = widenings(current?.spec, draft.spec);
-      const saved = await router.environments.promote(name);
+      // Only the draft shown here: one replaced since (another proposal) is refused, not promoted unseen.
+      const saved = await api.promote(name, { draft: draft.version });
       io.out(`${saved.name}@${saved.version}`);
       io.err(`promoted the draft of ${name}${current ? ` (was ${current.version})` : " (a new environment)"}`);
       for (const w of wider) io.err(`  now allows: ${w}`);
+      return 0;
+    }
+    case "switch-network": {
+      const id = need(a1, "sandbox id (sbr environment switch-network <sandbox> <environment>)");
+      const ref = need(a2, "environment (sbr environment switch-network <sandbox> <environment>)");
+      const r = await router.switchNetwork(id, { environment: ref });
+      if (flags.json) return io.out(r), 0;
+      const n = r.network;
+      const allows = n.policy?.mode === "limited" ? `: ${(n.policy.allow ?? []).join(", ")}` : "";
+      io.out(`${r.id} (${r.provider}): network ${n.mode}${allows}${n.enforcement === "none" ? "" : `, enforced by ${n.enforcement}`}`);
+      io.err(`switched ${r.id} to the network of ${n.from ?? ref}${n.widened ? " (it now reaches more than before)" : ""}`);
       return 0;
     }
     // `check` (docs/environments-plan.md section 12) and `prepare`/`builds` (section 7) are their
@@ -183,6 +205,29 @@ export async function environmentCommand(router: RouterApi, args: string[], flag
       io.out(ENVIRONMENT_HELP);
       return sub && sub !== "help" ? 2 : 0;
   }
+}
+
+/**
+ * `create <name> --from repo:<path-or-url>`: a repository's committed definition, saved only as a
+ * draft that no box can use until a person promotes it (docs/environments-plan.md, section 11).
+ */
+async function importDraft(router: RouterApi, name: string, flags: EnvironmentFlags, io: EnvironmentIo): Promise<number> {
+  if (flags.image || flags.allow?.length || flags.preset?.length || flags.setupFile) {
+    throw new SandboxRouterError("invalid", "a repository's definition is imported as it is, for review: drop --image, --allow, --preset and --setup-file (edit it after promoting)");
+  }
+  if (!(router instanceof SandboxRouter)) throw new SandboxRouterError("invalid", "importing from a repository saves a local draft; unset SBR_ROUTER_URL (on the hosted router, use the dashboard's Import)");
+  const { spec, where } = await importFromRepo(flags.from!.slice("repo:".length), { name, ...(io.fetch ? { fetch: io.fetch } : {}) });
+  const current = await router.environments.get(name);
+  const draft = await router.environments.propose(name, spec);
+  const local = fileStore(router);
+  io.out(`${draft.name} draft ${draft.version}`);
+  io.err(`imported ${where} as a draft of ${name}${local ? ` (${join(local.dir!, `${name}.draft.json`)})` : ""}: no box uses it until you promote it`);
+  const wider = widenings(current?.spec, draft.spec);
+  if (wider.length) io.err(current ? `it would allow what ${name}@${current.version} doesn't:` : "it would allow:");
+  for (const w of wider) io.err(`  ${w}`);
+  if (draft.spec.setup?.script !== undefined) io.err(`its setup script runs as root in every box made from it:\n${draft.spec.setup.script.replace(/^/gm, "  | ")}`);
+  io.err(`review it (cat the draft file), then: sbr environment promote ${name}`);
+  return 0;
 }
 
 /** A definition from `create`'s flags: --from as the base (paths in it read relative to it), then the rest over it. */

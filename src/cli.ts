@@ -85,7 +85,7 @@ Usage:
 ${ENVIRONMENT_HELP}
 
 Remote router: with SBR_ROUTER_URL set (e.g. https://mcp.sandboxrouting.com), every command but
-job, check, reset, serve, mcp and environment promote goes to that router, authenticated with
+job, check, reset, serve and mcp goes to that router, authenticated with
 SBR_TOKEN. Its keys, config, environments and ledger are on the server.
 
 Spec flags:

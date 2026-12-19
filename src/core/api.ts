@@ -6,7 +6,7 @@ import type { RouteAttempt } from "./errors.js";
 import type { ExecOptions, ExecResult, FileInfo, SandboxSpec } from "./types.js";
 import type { Plan } from "./policy.js";
 import type { CreateOptions, EnvironmentPlanReport, ProviderStatus, SandboxView, StrategyInfo } from "./router.js";
-import type { EnvironmentSummary, EnvironmentVersion } from "./environments/types.js";
+import type { BoxNetwork, EnvironmentSummary, EnvironmentVersion, NetworkPolicy } from "./environments/types.js";
 
 /** A sandbox you hold: the same shape whatever provider, and whether the router is local or remote. */
 export interface SandboxHandle {
@@ -44,6 +44,13 @@ export interface RouterEnvironmentsApi {
   save(name: string, spec: unknown, opts: { baseVersion: string | null }): Promise<EnvironmentVersion>;
   /** False when there was none. */
   delete(name: string, opts?: { baseVersion?: string }): Promise<boolean>;
+  /** The draft of `name` a client proposed, waiting for a person; undefined when there is none. */
+  draft(name: string): Promise<EnvironmentVersion | undefined>;
+  /**
+   * Makes the draft `name`'s current version (a person reviewed it). With `draft` (the draft's
+   * hash), only while it is still that draft: a conflict error when it was replaced meanwhile.
+   */
+  promote(name: string, opts?: { draft?: string }): Promise<EnvironmentVersion>;
 }
 
 /** The router's operations on sandboxes and routing, local or remote. Jobs are local only for now. */
@@ -60,4 +67,10 @@ export interface RouterApi {
   list(opts?: { all?: boolean; metadata?: Record<string, string> }): Promise<SandboxView[]>;
   kill(id: string): Promise<void>;
   move(id: string, opts?: { workdir?: string; spec?: SandboxSpec }): Promise<SandboxHandle>;
+  /**
+   * Switches a running box's network to another environment's (`name`, `name@version`) or to a
+   * policy of its own, live, where the provider can. Widening needs a person: the local SDK may;
+   * a remote router allows it only with environments.restWrites.
+   */
+  switchNetwork(id: string, target: string | { environment: string } | { network: NetworkPolicy }, opts?: { mayWiden?: boolean }): Promise<{ id: string; provider: string; network: BoxNetwork }>;
 }

@@ -4,23 +4,15 @@
 import { cookies } from "next/headers";
 import { type NextRequest } from "next/server";
 import { SESSION_COOKIE, callBack } from "@/lib/server";
+import { backRouteAllowed, type Method } from "@/lib/back-routes";
 
 export const dynamic = "force-dynamic";
-
-const ENV = "environments\\/[a-z0-9][a-z0-9-]{0,63}";
-const ROUTES: Record<Method, RegExp> = {
-  GET: new RegExp(`^(me|usage|providers|sandboxes|jobs|refusals|keys|credentials|config|environments|${ENV}|${ENV}\\/(versions|events))$`),
-  POST: new RegExp(`^(keys|keys\\/[0-9a-f-]{36}\\/revoke|${ENV}\\/(promote|plan))$`, "i"),
-  PUT: new RegExp(`^(config|credentials\\/[a-z0-9][a-z0-9-]{0,63}|${ENV})$`),
-  DELETE: new RegExp(`^(credentials\\/[a-z0-9][a-z0-9-]{0,63}|${ENV})$`),
-};
-type Method = "GET" | "POST" | "PUT" | "DELETE";
 
 const json = (status: number, code: string, message: string) => Response.json({ error: { code, message } }, { status, headers: { "cache-control": "no-store" } });
 
 async function forward(req: NextRequest, ctx: { params: Promise<{ path: string[] }> }, method: Method) {
   const path = (await ctx.params).path.join("/");
-  if (!ROUTES[method].test(path)) return json(404, "not_found", "no such endpoint");
+  if (!backRouteAllowed(method, path)) return json(404, "not_found", "no such endpoint");
   if (method !== "GET" && req.headers.get("x-requested-with") !== "sbr-dashboard") return json(403, "forbidden", "missing request header");
   const token = (await cookies()).get(SESSION_COOKIE)?.value;
   if (!token) return json(401, "unauthorized", "sign in again");

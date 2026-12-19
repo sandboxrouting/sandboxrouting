@@ -9,7 +9,7 @@ import { Section } from "@/components/view";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
-type State = { state: "idle" } | { state: "checking" } | { state: "done"; report: EnvironmentPlanView } | { state: "failed"; failure: Failure };
+type State = { state: "idle" } | { state: "invalid" } | { state: "checking" } | { state: "done"; report: EnvironmentPlanView } | { state: "failed"; failure: Failure };
 
 type Row = EnvironmentPlanView["providers"][number];
 
@@ -28,7 +28,8 @@ export function Compatibility({ name, draft }: { name: string; draft: () => Spec
 
   async function check() {
     const spec = draft();
-    if (!spec) return;
+    // The fields to fix are marked on the Definition tab.
+    if (!spec) return setS({ state: "invalid" });
     setS({ state: "checking" });
     const out = await api<EnvironmentPlanView>(`environments/${name}/plan`, { method: "POST", body: { spec } });
     setS(out.ok ? { state: "done", report: out.data } : { state: "failed", failure: out.failure });
@@ -36,7 +37,8 @@ export function Compatibility({ name, draft }: { name: string; draft: () => Spec
 
   const report = s.state === "done" ? s.report : undefined;
   const usable = report?.providers.filter((p) => !p.skipped) ?? [];
-  const rows = report ? (all ? report.providers : usable) : [];
+  // With none usable, every row shows: each says why.
+  const rows = report ? (all || !usable.length ? report.providers : usable) : [];
 
   return (
     <Section
@@ -48,6 +50,11 @@ export function Compatibility({ name, draft }: { name: string; draft: () => Spec
         </Button>
       }
     >
+      {s.state === "invalid" && (
+        <p role="alert" className="text-[13px] text-critical">
+          The definition has fields to fix first; each is marked on the Definition tab.
+        </p>
+      )}
       {s.state === "failed" && (
         <p role="alert" className="text-[13px] text-critical">
           {s.failure.kind === "http" && s.failure.code === "planner_off" ? "This deployment can't plan routes (no secret store is set up)." : s.failure.message}
@@ -59,13 +66,15 @@ export function Compatibility({ name, draft }: { name: string; draft: () => Spec
             {usable.length
               ? `${usable.length} of ${report.providers.length} providers could make it.`
               : `No provider could make it; each row says why.`}{" "}
-            <label className="ml-3 inline-flex items-center gap-1.5 text-muted-foreground">
-              <input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /> Show the ones that can&apos;t
-            </label>
+            {usable.length > 0 && (
+              <label className="ml-3 inline-flex items-center gap-1.5 text-muted-foreground">
+                <input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /> Show the ones that can&apos;t
+              </label>
+            )}
           </p>
           {rows.length > 0 && (
-            <div className="rounded-xl border bg-card">
-              <Table>
+            <div className="rounded-xl border bg-card px-3">
+              <Table className="[&_td]:whitespace-normal">
                 <TableHeader>
                   <TableRow>
                     <TableHead>Provider</TableHead>
@@ -82,14 +91,14 @@ export function Compatibility({ name, draft }: { name: string; draft: () => Spec
                     <TableRow key={r.provider}>
                       <TableCell className="font-mono text-[12.5px]">{r.provider}</TableCell>
                       <TableCell className="text-[12.5px]">{startText(r.plan)}</TableCell>
-                      <TableCell className="text-[12.5px]">{networkText(r.plan)}</TableCell>
+                      <TableCell className="min-w-40 text-[12.5px]">{networkText(r.plan)}</TableCell>
                       <TableCell className="text-[12.5px]">{setupText(r.plan)}</TableCell>
                       <TableCell className="text-[12.5px]">{r.plan.repos.via === "none" ? "—" : r.plan.repos.via}</TableCell>
                       <TableCell className="text-[12.5px]">{r.plan.env.via === "create" ? "at create" : "per command"}</TableCell>
-                      <TableCell className="text-[12.5px]">
+                      <TableCell className="min-w-56 text-[12.5px]">
                         {r.skipped ? (
-                          <span className="inline-flex items-start gap-1 text-critical">
-                            <X className="mt-0.5 size-3.5 shrink-0" /> {r.skipped}
+                          <span className="flex items-start gap-1 text-critical">
+                            <X className="mt-0.5 size-3.5 shrink-0" /> <span className="min-w-0 [overflow-wrap:anywhere]">{r.skipped}</span>
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 text-brand-ink">

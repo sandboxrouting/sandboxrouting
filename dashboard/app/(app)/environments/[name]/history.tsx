@@ -84,7 +84,7 @@ export function History({ name, onChanged }: { name: string; onChanged: () => vo
   return (
     <>
       <Section title="Versions" description="Every saved version stays, so a box made from @n can always be traced back. Open one to compare it with the current version.">
-        <div className="rounded-xl border bg-card">
+        <div className="rounded-xl border bg-card px-3">
           <Table>
             <TableHeader>
               <TableRow>

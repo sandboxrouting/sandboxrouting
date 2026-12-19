@@ -20,6 +20,13 @@ No provider keys are needed: tests run against fake providers, mocked REST APIs,
 shell provider and Docker. `sbr check` runs a live create, exec and kill against providers
 you have keys for, which is worth doing for an adapter you touched.
 
+The image tier's registry test starts a local `registry:2` container when that image is
+present (`docker pull registry:2`), and skips otherwise. The dashboard has an opt-in browser
+smoke test of its Environments pages, outside `npm test`: in `dashboard/`, `npm run build` and
+then `npm run test:e2e` (it seeds PGlite, starts back and the built dashboard, and drives
+Chromium; it needs Playwright where Node can find it and skips without it;
+`E2E_SHOTS=<dir>` keeps a screenshot per step).
+
 ## Pull requests
 
 - Keep a change to one thing, and say in the description what it changes and why.

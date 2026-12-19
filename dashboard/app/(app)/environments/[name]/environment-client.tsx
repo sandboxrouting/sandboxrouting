@@ -97,7 +97,7 @@ export function EnvironmentClient({ name, initialTab, newScope }: { name: string
   const built = () => {
     const out = specFromForm(base?.spec ?? { name }, form);
     if (!out.ok) {
-      setPage({ ...page, errors: out.errors, save: { state: "failed", message: `${out.errors.length} field${out.errors.length === 1 ? " needs" : "s need"} fixing; each is marked below.` } });
+      setPage({ ...page, errors: out.errors, save: { state: "failed", message: `${out.errors.length} field${out.errors.length === 1 ? " needs" : "s need"} fixing; each is marked above.` } });
       return undefined;
     }
     return { ...out.spec, name };

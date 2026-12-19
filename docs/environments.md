@@ -281,6 +281,11 @@ const v = await router.environments.save("web", { image: "node:22" }, { baseVers
 await router.environments.save("web", { image: "node:24" }, { baseVersion: v.version });
 await router.environments.delete("web");
 await router.environments.promote("web");   // a draft a person reviewed (see MCP)
+
+// Checks (Network, "Checking it"): run, recorded; the latest per provider; the scheduled ones that are due.
+await router.environments.check("python-ci", { providers: ["e2b"] });
+await router.environments.checks({ provider: "e2b" });
+await router.environments.runScheduledChecks({ budgetMs: 10 * 60_000, maxProviders: 5 });
 ```
 
 `connectRouter()` (a router behind REST) has the same `environments.list/get/plan/save/delete`, and
@@ -299,10 +304,12 @@ sbr environment plan <name> [--explain] [spec flags]
 sbr environment delete <name>
 sbr environment promote <name>           # a draft becomes the definition (locally or over REST)
 sbr environment switch-network <sandbox> <env>   # a running box takes another environment's network
-sbr environment check <name> [--provider <id>]... [--json]   # a box per provider, probed from inside (Network)
+sbr environment check <name> [--provider <id>]... [--json] [--no-record]   # a box per provider, probed from inside (Network)
+sbr environment checks [--provider <id>] [--json]   # the latest recorded check per provider and facet
 sbr create --environment python-ci [spec flags]
 sbr run -E python-ci -- pytest -q
 sbr route --environment python-ci        # skip reasons include each provider's environment facets
+sbr route -E python-ci --explain         # every facet of every provider, and its last check
 ```
 
 - `create --from file` starts from a definition file (paths in it read relative to it); `--image`,
@@ -312,12 +319,14 @@ sbr route --environment python-ci        # skip reasons include each provider's 
   new version allows that the old one didn't (a host, a preset, a secret, a variable read from
   1Password, a weaker isolation floor, …). A broken edit is kept in a temp file, named in the error.
 - `diff` lists every field that changed, then what the second version allows that the first didn't.
-- `plan --explain` is the compatibility matrix: every provider, every facet (start, network, setup,
-  repositories, variables), and its place in the order or why it is skipped.
+- `plan --explain` (and `route -E <name> --explain`) is the compatibility matrix: every provider,
+  every facet (start, network, setup, repositories, variables), the date and network result of its
+  last recorded check (`never`, `2026-12-01 network pass`, `… (downgraded)`), and its place in the
+  order or why it is skipped.
 - `promote` shows the draft's diff against the current version and what it widens, then promotes
   exactly that draft: if someone replaced the draft meanwhile, it refuses (409 over REST) and says so.
 
-With `SBR_ROUTER_URL` set, every one of these but `check` and `create --from repo:` goes to that router
+With `SBR_ROUTER_URL` set, every one of these but `check`, `checks` and `create --from repo:` goes to that router
 over REST, and `create`/`run -E` make boxes there. Writes (`create`, `edit`, `delete`, `promote`) need
 a router that takes them: `sbr serve` with `environments.restWrites`, or the hosted router with an
 admin key (`SBR_TOKEN`), where they are saved as the dashboard saves them (versions are numbers there,
@@ -346,7 +355,8 @@ Not part of the stable contract ([rest.md](rest.md)); listed at the top of `src/
 | --- | --- |
 | `GET /v1/environments` | 200 `[{name, version, hash, description?}]` |
 | `GET /v1/environments/{name}[?version=]` | 200 `{name, version, hash, spec}`; `{name}` may be `name@version`; 404 `{error}` when there is none |
-| `POST /v1/environments/{name}/plan` `{spec?}` | 200 `{name, version, hash, providers: [{provider, plan, skipped?}], route}`; `spec` merges over the environment as a create would |
+| `POST /v1/environments/{name}/plan` `{spec?}` | 200 `{name, version, hash, providers: [{provider, plan, skipped?, lastCheck?}], route}`; `spec` merges over the environment as a create would; `lastCheck` is the provider's latest recorded check (Checking it) |
+| `GET /v1/environments/checks[?provider=&environment=]` | 200 `[record]`: the latest recorded check per provider and facet, newest first (Checking it). It shadows `GET` of an environment named `checks` |
 | `PUT /v1/environments/{name}` `{spec, baseVersion}` | 201 the new version. `baseVersion` is the version the change was made from (`null` or absent: a new one); 409 `{error, kind: "conflict", current}` when it isn't current any more |
 | `DELETE /v1/environments/{name}[?baseVersion=]` | 200 `{name, deleted: true}`; 404 when there is none; 409 when stale |
 | `GET /v1/environments/{name}/draft` | 200 the draft `{name, version, hash, spec}`; 404 when there is none |
@@ -461,6 +471,7 @@ failed create's attempts say why, prefixed `environment <name>: `.
 | `environment x: <field> is locked to …` / `… over maxTimeoutSec` / `network …` (400) | The request asked for more than the environment allows; a person edits the definition |
 | `environment x: <setup error> … (on <p>, sandbox <id>, now killed)` followed by the log's tail (400) | The setup script or readiness check failed; fix the script (no failover: the next provider would fail the same way) |
 | `<id> is still being set up` | The box is in bring-up; wait for the create to return |
+| `network "limited": its last network check failed on <date>: <row>` (also `"none"`) | A recorded `sbr environment check` found this provider's enforcement leaking (Checking it). Fix or report it, then run `sbr environment check <name> --provider <id>`: a pass clears it. A result older than `environments.checks.maxAgeDays` (default 30) stops counting on its own |
 
 ## Preparation
 
@@ -858,3 +869,62 @@ directly and through the box's proxy (where the narrowed policy is enforced); an
 variable is there. Rows pass, fail or skip with the reason (a box with no `python3`, `bash` or `nc`
 can't probe). It exits non-zero on any failure. The probes need no service of ours on the internet;
 an external canary that shows whether DNS leaks is for later.
+
+**Results are recorded, and routing reads them.** Each provider's result goes in the ledger as it
+finishes (`--no-record`, SDK `record: false`, doesn't), one record per provider, facet and
+environment, replaced by the next run: `start` (the box was made and brought up, or why not),
+`network` (the rows that show the policy is enforced: blocked, bypass, iptables, none, setup, with
+the enforcement and mode the box had), `reach` (allowed destinations) and `secrets` (brokered
+placeholders). A record keeps when it was checked, pass/fail, the failing rows (what was probed and
+what was expected, never a variable's or secret's value) and the environment version used.
+`sbr environment checks [--provider <id>]`, SDK `router.environments.checks()` and
+`GET /v1/environments/checks` list the latest per provider and facet.
+
+The downgrade is worked out on read, every time routing plans: when a provider's latest network
+check that passed or failed for an enforcement (`provider`: its own egress control; `router`: the
+router's proxy, or Docker's) **failed**, the provider isn't used for that enforcement. A failed
+`provider` check also rules out locking its egress to the router's proxy (the lock is the same
+control); a failed `router` check rules out the proxy paths only. `limited` and `none` then skip it
+with `its last network check failed on <date>: <row>`; `open` (nothing to enforce) and `advisory`
+(nothing enforced) are unaffected. A later check that passes for that enforcement, with any
+environment, clears it; a run that probed nothing doesn't. Results older than
+`environments.checks.maxAgeDays` (default 30) are ignored: not a downgrade. A check itself leaves
+recorded results out when it picks and makes its boxes, so a downgraded provider can always be
+checked again. A failed network check also takes `sealed` away (docs/brokered-secrets.md): through
+the router's proxy and through Docker's relay alike, the box is held to the broker by the egress
+control that failed. A provider whose latest `secrets` check (brokered placeholders) failed, within
+the same age, counts its brokered secrets as `injected` (a box saw something other than its
+placeholder) until a later check passes, so a request at the default `brokered` skips it with
+`secret protection injected is weaker than brokered (its last secrets check failed on <date>:
+<row>)`; native delivery isn't checked this way and keeps its level, and
+`providers.<id>.secretProtection` still overrides. `reach` failures are recorded and shown, never a
+downgrade: an over-blocking policy breaks a box but leaks nothing. `sbr route` shows the skip reason, `plan --explain` the date of each provider's last
+check, the dashboard's Compatibility tab a **Last check** column.
+
+**On a schedule.** Config `environments.checks.schedule` lists checks to run again:
+
+```json
+{ "environments": { "checks": { "maxAgeDays": 30, "schedule": [
+  { "environment": "python-ci", "everyHours": 24 },
+  { "environment": "locked-down", "providers": ["e2b", "daytona"], "everyHours": 12 }
+] } } }
+```
+
+A check is due when the environment's latest record on that provider is older than `everyHours`,
+or there is none (derived from the records; nothing else is stored). `providers` defaults to every
+provider routing would use for the environment now, a downgraded one included.
+`router.environments.runScheduledChecks({budgetMs, maxProviders})` runs the due ones, most overdue
+first, one at a time (one box per provider at a time even across processes: a check box is refused
+while another check's box is live on that provider, guarded in the write that reserves it), and none
+starts once `budgetMs` is spent or `maxProviders` ran; it answers `{ran, passed, failed, deferred,
+errors}`. Every box is killed whatever happens, and a check box lives at most 30 minutes unless the
+environment or request says otherwise, so a crashed run doesn't hold its provider's slot for long.
+`sbr serve` runs it every 10 minutes when a schedule is configured.
+
+The hosted router runs it from `POST /internal/checks` (the sweep token, like `/internal/sweep`;
+Cloud Scheduler calls both): for each active account whose config has a schedule, at most
+`checksPerAccount` (default 2) per call and none once the call is `checkBudgetMs` (default 20
+minutes) old, answering `{accounts, ran, passed, failed, deferred, errors}`. Each account's results
+go in its own ledger, so a provider is downgraded only for the account whose check failed. Hosted
+config takes `environments.checks` but refuses `everyHours` under 6, providers outside the hosted
+catalog, and more than 10 entries: each check makes a box on the account's own provider keys.

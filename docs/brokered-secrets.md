@@ -77,6 +77,11 @@ is also its password for the forward proxy. A box is `sealed` in one of two ways
   plus Docker's egress proxy when a network policy needs one, which must then allow only bound hosts
   (or nothing). Asking is what seals here: a Docker box that isn't asked keeps its network.
 
+Recorded checks count too (docs/environments.md, "Checking it"): while a provider's last network
+check failed, neither path is `sealed` there; while its last `secrets` check failed (a box saw
+something other than its placeholder), its brokered secrets count as `injected` until a later check
+passes. `providers.<id>.secretProtection` still overrides both.
+
 Anything else is `brokered`: an allowed host none of the box's secrets is bound to (at runtime or
 during setup), `open` with a `deny` list, DNS left open in the lock. A request for `sealed` skips
 the provider with the reason, naming what makes it brokered, for example "secret protection

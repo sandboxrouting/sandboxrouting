@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Check, Loader2, X } from "lucide-react";
 import type { EnvironmentPlanView } from "@sandboxrouting/back/api";
 import { api, type Failure } from "@/lib/api";
+import { lastCheckText, lastCheckTitle } from "@/lib/environment-checks";
 import type { Spec } from "@/lib/environment-form";
 import { Section } from "@/components/view";
 import { Button } from "@/components/ui/button";
@@ -83,6 +84,7 @@ export function Compatibility({ name, draft }: { name: string; draft: () => Spec
                     <TableHead>Setup</TableHead>
                     <TableHead>Repositories</TableHead>
                     <TableHead>Variables</TableHead>
+                    <TableHead>Last check</TableHead>
                     <TableHead>Verdict</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -95,6 +97,9 @@ export function Compatibility({ name, draft }: { name: string; draft: () => Spec
                       <TableCell className="text-[12.5px]">{setupText(r.plan)}</TableCell>
                       <TableCell className="text-[12.5px]">{r.plan.repos.via === "none" ? "—" : r.plan.repos.via}</TableCell>
                       <TableCell className="text-[12.5px]">{r.plan.env.via === "create" ? "at create" : "per command"}</TableCell>
+                      <TableCell className={`text-[12.5px] ${r.lastCheck?.downgraded ? "text-critical" : "text-muted-foreground"}`} title={lastCheckTitle(r.lastCheck)}>
+                        {lastCheckText(r.lastCheck)}
+                      </TableCell>
                       <TableCell className="min-w-56 text-[12.5px]">
                         {r.skipped ? (
                           <span className="flex items-start gap-1 text-critical">

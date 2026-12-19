@@ -206,6 +206,32 @@ const environmentsSchema = z
       })
       .strict()
       .default({}),
+    /**
+     * `sbr environment check` results (docs/environments.md, "Checking it"): how long a recorded
+     * result counts for routing, and checks to run on a schedule (`sbr serve`, the hosted router's
+     * POST /internal/checks, or `router.environments.runScheduledChecks()`).
+     */
+    checks: z
+      .object({
+        /** A recorded result older than this is ignored: a failed network check stops downgrading its provider. */
+        maxAgeDays: z.number().positive().default(30),
+        schedule: z
+          .array(
+            z
+              .object({
+                /** The environment to check (`name`; the current version at each run). */
+                environment: z.string().min(1),
+                /** Providers to check it on. Default: every provider routing would use for it (a downgraded one included). */
+                providers: z.array(z.string().min(1)).min(1).optional(),
+                /** Due once the environment's latest check on a provider is this old. */
+                everyHours: z.number().positive(),
+              })
+              .strict(),
+          )
+          .default([]),
+      })
+      .strict()
+      .default({}),
     /** Let `sbr serve` take writes to definitions over REST. Off: definitions are files. */
     restWrites: z.boolean().default(false),
     /**

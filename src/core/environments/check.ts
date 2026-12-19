@@ -15,7 +15,10 @@
 //   setup         a destination only the setup network allowed: blocked after bring-up
 //   variables     each of the environment's variables present (equal, unless a reference)
 //
-// Rows pass, fail or skip (with why); `--json` gives them for docs/environments-providers.md.
+// Rows pass, fail or skip (with why); `--json` gives them for docs/environments-providers.md. Each
+// provider's result is recorded in the ledger as it finishes (checks.ts; `record: false` doesn't),
+// and routing reads it: a failed network check downgrades the provider until one passes. The boxes
+// are made with recorded results left out, so a downgraded provider can be checked again.
 // Probing needs python3 in the box, else bash's /dev/tcp or nc (direct probes only).
 
 import { NoProviderAvailableError } from "../errors.js";
@@ -26,8 +29,12 @@ import type { Sandbox } from "../sandbox.js";
 import { compileNetwork } from "./compile.js";
 import { coveredBy, parseNetworkEntry } from "./entries.js";
 import { restricts } from "./network.js";
-import type { CompiledEntry, EnvironmentSpec, NetworkPlan, NetworkPolicy } from "./types.js";
+import type { CompiledEntry, EnvironmentSpec, NetworkPolicy } from "./types.js";
 import type { SandboxRouter } from "../router.js";
+import { checkRecords, type CheckResult, type CheckRow, type EnvironmentCheckReport, type ProviderCheck } from "./checks.js";
+
+/** A check box's lifetime when the request gives none: long enough for bring-up and the probes, short enough that a crashed check doesn't hold its provider's check slot for long. */
+const CHECK_BOX_TIMEOUT_SEC = 1800;
 
 export interface CheckOptions {
   /** Providers to check. Default: every provider the environment routes to now. */
@@ -44,39 +51,11 @@ export interface CheckOptions {
   probeTimeoutSec?: number;
   /** More request fields for the boxes (a size, an image). */
   spec?: SandboxSpec;
+  /** Record each provider's result in the ledger (checks.ts). Default true. */
+  record?: boolean;
 }
 
-export type CheckResult = "pass" | "fail" | "skip";
-
-export interface CheckRow {
-  check: "start" | "allow" | "blocked" | "bypass" | "credential" | "iptables" | "none" | "setup" | "variables";
-  target?: string;
-  expect: string;
-  result: CheckResult;
-  detail?: string;
-}
-
-export interface ProviderCheck {
-  provider: string;
-  /** `skipped`: routing refused it (the reason says why); `failed`: the create or bring-up failed. */
-  status: "checked" | "skipped" | "failed";
-  reason?: string;
-  sandbox?: string;
-  network?: Pick<NetworkPlan, "mode" | "enforcement">;
-  rows: CheckRow[];
-  passed: number;
-  failed: number;
-  skipped: number;
-}
-
-export interface EnvironmentCheckReport {
-  name: string;
-  version: string;
-  hash: string;
-  providers: ProviderCheck[];
-  passed: number;
-  failed: number;
-}
+export type { CheckResult, CheckRow, ProviderCheck, EnvironmentCheckReport } from "./checks.js";
 
 /** The probe: one function, run once per target in one script. Prints `reachable`, `blocked <why>` or `noprobe`. */
 const PROBE = String.raw`sbr_probe() {
@@ -200,10 +179,13 @@ const verdict = (answer: string | undefined): "reachable" | "blocked" | "noprobe
 export async function checkEnvironment(router: SandboxRouter, environment: string | EnvironmentSpec, opts: CheckOptions = {}): Promise<EnvironmentCheckReport> {
   const version = await router.lookupEnvironment(environment);
   const ref = typeof environment === "string" ? environment : environment;
-  const plan = await router.environments.plan(ref, opts.spec ?? {});
-  const providers = opts.providers?.length ? opts.providers : plan.providers.filter((p) => !p.skipped).map((p) => p.provider);
+  const providers = opts.providers?.length ? opts.providers : (await router.planForCheck(ref, opts.spec ?? {})).providers.filter((p) => !p.skipped).map((p) => p.provider);
   const results: ProviderCheck[] = [];
-  for (const provider of providers) results.push(await checkOne(router, ref, provider, version.spec, opts));
+  for (const provider of providers) {
+    const result = await checkOne(router, ref, provider, version.spec, opts);
+    results.push(result);
+    if (opts.record !== false) await router.recordCheckResult(checkRecords(version, result, new Date(router.now()).toISOString()));
+  }
   return {
     name: version.name,
     version: version.version,
@@ -220,10 +202,13 @@ function tally(p: Omit<ProviderCheck, "passed" | "failed" | "skipped">): Provide
 }
 
 async function checkOne(router: SandboxRouter, ref: string | EnvironmentSpec, provider: string, envSpec: EnvironmentSpec, opts: CheckOptions): Promise<ProviderCheck> {
-  const request: SandboxSpec = { ...opts.spec, environment: ref, providers: [provider] };
+  // A short life unless the environment or the request says otherwise (within every maximum).
+  const caps = [CHECK_BOX_TIMEOUT_SEC, router.providers().find((a) => a.info.id === provider)?.info.maxTimeoutSec, envSpec.maxTimeoutSec].filter((x): x is number => x !== undefined);
+  const life = envSpec.timeoutSec === undefined ? { timeoutSec: Math.min(...caps) } : {};
+  const request: SandboxSpec = { ...life, ...opts.spec, environment: ref, providers: [provider] };
   let sbx: Sandbox;
   try {
-    sbx = await router.create(request);
+    sbx = await router.createForCheck(request);
   } catch (err) {
     if (err instanceof NoProviderAvailableError) {
       const a = err.attempts.find((x) => x.provider === provider) ?? err.attempts[0];

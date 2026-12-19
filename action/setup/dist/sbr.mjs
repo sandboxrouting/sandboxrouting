@@ -4225,7 +4225,8 @@ function transition(rec, ev, now) {
         state: "running",
         providerSandboxId: ev.providerSandboxId,
         expiresAt: iso(now + ev.timeoutSec * 1e3),
-        segments: [{ start: iso(now) }]
+        segments: [{ start: iso(now) }],
+        ...ev.grantEnv ? { execEnv: { ...base74.execEnv ?? { env: {} }, grant: ev.grantEnv } } : {}
       };
     case "made":
       if (rec.state !== "creating") break;
@@ -5697,7 +5698,7 @@ var init_ledger = __esm({
     init_state();
     init_state2();
     init_builds();
-    emptyLedger = () => ({ version: 1, sandboxes: {}, marks: [], archivedUsd: {}, health: {}, jobs: {}, environmentBuilds: {} });
+    emptyLedger = () => ({ version: 1, sandboxes: {}, marks: [], archivedUsd: {}, health: {}, jobs: {}, environmentBuilds: {}, environmentChecks: {} });
     MemoryLedger = class {
       data = emptyLedger();
       queue = Promise.resolve();
@@ -5738,6 +5739,7 @@ var init_ledger = __esm({
         data3.health ??= {};
         data3.jobs ??= {};
         data3.environmentBuilds ??= {};
+        data3.environmentChecks ??= {};
         for (const rec of Object.values(data3.sandboxes)) {
           const problem = validateRecord(rec);
           if (problem) throw new Error(`${this.path}: sandbox ${rec.id}: ${problem}`);
@@ -6017,6 +6019,25 @@ var init_config = __esm({
         mayPropose: external_exports.boolean().default(false),
         /** Let an MCP client run `check_environment`, which creates a box per provider. Off by default. */
         mayCheck: external_exports.boolean().default(false)
+      }).strict().default({}),
+      /**
+       * `sbr environment check` results (docs/environments.md, "Checking it"): how long a recorded
+       * result counts for routing, and checks to run on a schedule (`sbr serve`, the hosted router's
+       * POST /internal/checks, or `router.environments.runScheduledChecks()`).
+       */
+      checks: external_exports.object({
+        /** A recorded result older than this is ignored: a failed network check stops downgrading its provider. */
+        maxAgeDays: external_exports.number().positive().default(30),
+        schedule: external_exports.array(
+          external_exports.object({
+            /** The environment to check (`name`; the current version at each run). */
+            environment: external_exports.string().min(1),
+            /** Providers to check it on. Default: every provider routing would use for it (a downgraded one included). */
+            providers: external_exports.array(external_exports.string().min(1)).min(1).optional(),
+            /** Due once the environment's latest check on a provider is this old. */
+            everyHours: external_exports.number().positive()
+          }).strict()
+        ).default([])
       }).strict().default({}),
       /** Let `sbr serve` take writes to definitions over REST. Off: definitions are files. */
       restWrites: external_exports.boolean().default(false),
@@ -6486,15 +6507,15 @@ function portProblem(id2, eg, e) {
   return `${id2} takes no port per destination, so ${e.text} can't be expressed`;
 }
 function entryProblem(id2, eg, e, all2) {
-  const refused14 = (m4) => eg.refused?.[m4];
+  const refused15 = (m4) => eg.refused?.[m4];
   switch (e.kind) {
     case "host": {
-      if (refused14("host")) return `${refused14("host")} (${e.text})`;
+      if (refused15("host")) return `${refused15("host")} (${e.text})`;
       if (!has(eg, "host")) return `${id2} takes only ${describeKinds(eg)}, not host names like ${e.text}`;
       return portProblem(id2, eg, e);
     }
     case "wildcard": {
-      const r = refused14("wildcard") ?? refused14("wildcard-apex") ?? refused14("wildcard-one-label");
+      const r = refused15("wildcard") ?? refused15("wildcard-apex") ?? refused15("wildcard-one-label");
       if (r) return `${r} (${e.text})`;
       if (has(eg, "wildcard")) return portProblem(id2, eg, e);
       if (has(eg, "wildcard-apex")) {
@@ -6510,7 +6531,7 @@ function entryProblem(id2, eg, e, all2) {
     case "ipv6": {
       const exact = e.kind === "ipv4" ? "ip" : "ipv6";
       const cidr = e.kind === "ipv4" ? "cidr4" : "cidr6";
-      const r = refused14(exact);
+      const r = refused15(exact);
       if (r) return `${r} (${e.text})`;
       if (!has(eg, exact) && !has(eg, cidr)) return `${id2} takes only ${describeKinds(eg)}, not ${e.kind === "ipv4" ? "IPv4" : "IPv6"} addresses like ${e.text}`;
       if (e.port !== void 0 && !has(eg, "port")) return `${id2} takes no port per destination, so ${e.text} can't be expressed`;
@@ -6519,7 +6540,7 @@ function entryProblem(id2, eg, e, all2) {
     }
     case "cidr4":
     case "cidr6": {
-      const r = refused14(e.kind);
+      const r = refused15(e.kind);
       if (r) return `${r} (${e.text})`;
       if (!has(eg, e.kind)) return `${id2} takes only ${describeKinds(eg)}, not ${e.kind === "cidr4" ? "IPv4" : "IPv6"} ranges like ${e.text}`;
       if (eg.blocksPrivate && isPrivate(e)) return `${id2} always blocks private addresses like ${e.text}`;
@@ -6695,7 +6716,8 @@ function planSecrets(adapter, bindings, caps) {
       levels[b.name] = "native";
     } else if (caps.broker && b.baseUrlEnv && !b.hosts[0].startsWith("*.")) {
       delivery[b.name] = "gateway";
-      levels[b.name] = locksEgress(info) && caps.seal && !caps.networkReach ? "sealed" : "brokered";
+      const sealed = caps.confinement ? caps.confinement.sealed : locksEgress(info) && caps.seal === true;
+      levels[b.name] = caps.checkFailure !== void 0 ? "injected" : sealed ? "sealed" : "brokered";
     } else if (!caps.broker && b.baseUrlEnv) {
       return { reason: `can't broker ${b.name}: it doesn't inject secrets itself, and ${caps.noBroker ?? "no broker is configured (secrets.broker.url)"}` };
     } else {
@@ -6737,6 +6759,148 @@ var init_bindings = __esm({
     PATH = /^(\/[A-Za-z0-9._~!$&'()*+,;=:@%-]*)*$/;
     invalid2 = (msg) => new SandboxRouterError("invalid", msg);
     SECRET_PROTECTIONS = Object.keys(SECRET_PROTECTION_STRENGTH);
+  }
+});
+
+// ../src/core/environments/checks.ts
+function failedRows(rows) {
+  const failed3 = rows.filter((r) => r.result === "fail");
+  if (!failed3.length) return void 0;
+  return failed3.slice(0, MAX_FAILED_ROWS).map((r) => ({ check: r.check, ...r.target ? { target: r.target } : {}, expect: r.expect, ...r.detail ? { detail: cut(r.detail) } : {} }));
+}
+function facetResult(rows) {
+  if (rows.some((r) => r.result === "fail")) return "fail";
+  return rows.some((r) => r.result === "pass") ? "pass" : "skip";
+}
+function checkRecords(report, p, checkedAt) {
+  const base74 = { provider: p.provider, environment: report.name, version: report.version, hash: report.hash, checkedAt, ...p.sandbox ? { sandbox: p.sandbox } : {} };
+  const startRows = p.rows.filter((r) => r.check === "start");
+  const start2 = {
+    ...base74,
+    facet: "start",
+    result: p.status === "skipped" ? "skip" : p.status === "failed" ? "fail" : facetResult(startRows),
+    ...p.reason ? { reason: cut(p.reason) } : {},
+    ...failedRows(startRows) ? { failed: failedRows(startRows) } : {}
+  };
+  if (p.status !== "checked") return [start2];
+  const out2 = [start2];
+  const groups = [
+    ["network", p.rows.filter((r) => NETWORK_ROWS.has(r.check))],
+    ["reach", p.rows.filter((r) => r.check === "allow")],
+    ["secrets", p.rows.filter((r) => r.check === "variables" && r.expect === "placeholder")]
+  ];
+  for (const [facet, rows] of groups) {
+    if (!rows.length) continue;
+    const failed3 = failedRows(rows);
+    out2.push({
+      ...base74,
+      facet,
+      result: facetResult(rows),
+      ...facet === "network" && p.network ? { enforcement: p.network.enforcement, mode: p.network.mode } : {},
+      ...failed3 ? { failed: failed3 } : {}
+    });
+  }
+  return out2;
+}
+function recordCheck(data3, records, now, maxAgeDays = 30) {
+  const checks = data3.environmentChecks ??= {};
+  const keep = Math.max(KEEP_DAYS, 2 * maxAgeDays) * DAY2;
+  for (const [k, r] of Object.entries(checks)) if (now - Date.parse(r.checkedAt) > keep) delete checks[k];
+  for (const r of records) {
+    const key4 = checkKey(r.provider, r.facet, r.environment);
+    const prev = checks[key4];
+    if (prev && Date.parse(prev.checkedAt) > Date.parse(r.checkedAt)) continue;
+    checks[key4] = r;
+  }
+}
+function latestChecks(data3, opts = {}) {
+  const best = /* @__PURE__ */ new Map();
+  for (const r of Object.values(data3.environmentChecks ?? {})) {
+    if (opts.provider && r.provider !== opts.provider) continue;
+    if (opts.environment && r.environment !== opts.environment) continue;
+    const k = `${r.provider}/${r.facet}`;
+    const b = best.get(k);
+    if (!b || Date.parse(r.checkedAt) > Date.parse(b.checkedAt)) best.set(k, r);
+  }
+  return [...best.values()].sort((a, b) => Date.parse(b.checkedAt) - Date.parse(a.checkedAt) || a.provider.localeCompare(b.provider) || CHECK_FACETS.indexOf(a.facet) - CHECK_FACETS.indexOf(b.facet));
+}
+function rowText(r) {
+  if (!r) return "a row failed";
+  return `${r.check}${r.target ? ` ${r.target}` : ""}: expected ${r.expect}`;
+}
+function networkCheckFailures(data3, provider, now, maxAgeDays) {
+  const latest = /* @__PURE__ */ new Map();
+  for (const r of Object.values(data3.environmentChecks ?? {})) {
+    if (r.provider !== provider || r.facet !== "network" || r.result === "skip") continue;
+    if (r.enforcement !== "provider" && r.enforcement !== "router") continue;
+    const b = latest.get(r.enforcement);
+    if (!b || Date.parse(r.checkedAt) > Date.parse(b.checkedAt)) latest.set(r.enforcement, r);
+  }
+  const out2 = [];
+  for (const [enforcement, r] of latest) {
+    if (r.result !== "fail" || now - Date.parse(r.checkedAt) > maxAgeDays * DAY2) continue;
+    out2.push({ enforcement, at: r.checkedAt, row: rowText(r.failed?.[0]) });
+  }
+  return out2;
+}
+function secretCheckFailure(data3, provider, now, maxAgeDays) {
+  let latest;
+  for (const r of Object.values(data3.environmentChecks ?? {})) {
+    if (r.provider !== provider || r.facet !== "secrets" || r.result === "skip") continue;
+    if (!latest || Date.parse(r.checkedAt) > Date.parse(latest.checkedAt)) latest = r;
+  }
+  if (!latest || latest.result !== "fail" || now - Date.parse(latest.checkedAt) > maxAgeDays * DAY2) return void 0;
+  return { at: latest.checkedAt, row: rowText(latest.failed?.[0]) };
+}
+function checkContext(data3, provider, now, maxAgeDays) {
+  const failures = networkCheckFailures(data3, provider, now, maxAgeDays);
+  const secrets = secretCheckFailure(data3, provider, now, maxAgeDays);
+  return { ...failures.length ? { networkChecks: { [provider]: failures } } : {}, ...secrets ? { secretChecks: { [provider]: secrets } } : {} };
+}
+function secretFailureText(f) {
+  return `its last secrets check failed on ${f.at.slice(0, 10)}: ${f.row}`;
+}
+function lastChecked(data3, provider, environment) {
+  let best;
+  for (const r of Object.values(data3.environmentChecks ?? {})) {
+    if (r.provider !== provider || environment !== void 0 && r.environment !== environment) continue;
+    if (!best || Date.parse(r.checkedAt) > Date.parse(best.checkedAt)) best = r;
+  }
+  return best;
+}
+function lastCheckOf(data3, provider, now, maxAgeDays) {
+  const last = lastChecked(data3, provider);
+  if (!last) return void 0;
+  const net2 = data3.environmentChecks?.[checkKey(provider, "network", last.environment)];
+  const failures = networkCheckFailures(data3, provider, now, maxAgeDays);
+  return {
+    checkedAt: last.checkedAt,
+    environment: last.environment,
+    ...net2 && net2.checkedAt === last.checkedAt ? { network: net2.result } : {},
+    ...failures.length ? { downgraded: failures.map((f) => failureText(f)).join("; ") } : {}
+  };
+}
+function failureText(f) {
+  return `its last network check failed on ${f.at.slice(0, 10)}: ${f.row}`;
+}
+function checkDue(data3, environment, provider, everyHours, now) {
+  const last = lastChecked(data3, provider, environment);
+  if (!last) return { due: true, overdueMs: Number.POSITIVE_INFINITY };
+  const overdueMs = now - Date.parse(last.checkedAt) - everyHours * 36e5;
+  return { due: overdueMs >= 0, last: last.checkedAt, overdueMs };
+}
+var CHECK_FACETS, NETWORK_ROWS, MAX_FAILED_ROWS, MAX_DETAIL, DAY2, KEEP_DAYS, checkKey, cut;
+var init_checks = __esm({
+  "../src/core/environments/checks.ts"() {
+    "use strict";
+    CHECK_FACETS = ["start", "network", "reach", "secrets"];
+    NETWORK_ROWS = /* @__PURE__ */ new Set(["blocked", "bypass", "iptables", "none", "setup"]);
+    MAX_FAILED_ROWS = 10;
+    MAX_DETAIL = 300;
+    DAY2 = 864e5;
+    KEEP_DAYS = 180;
+    checkKey = (provider, facet, environment) => `${provider}/${facet}/${environment}`;
+    cut = (s2) => s2 === void 0 ? void 0 : s2.length > MAX_DETAIL ? `${s2.slice(0, MAX_DETAIL)}\u2026` : s2;
   }
 });
 
@@ -7058,8 +7222,42 @@ var init_merge = __esm({
 function restricts(policy) {
   return policy !== void 0 && (policy.mode !== "open" || Boolean(policy.deny?.length));
 }
-function networkLeavesBox(...policies) {
-  return policies.some((p) => restricts(p) && compileNetwork(p).mode !== "none");
+function reachBeyondBound(boundHosts, ...policies) {
+  if (!policies.some((p) => restricts(p))) return void 0;
+  const bound = new Set(boundHosts.map((h) => h.toLowerCase()));
+  for (const p of policies) {
+    const n = compileNetwork(p);
+    if (n.mode === "open") return n.deny.some((d) => !d.implicit) ? "anything not on its deny list" : "anything";
+    for (const e of n.allow) if (e.kind !== "host" || !bound.has(e.host)) return e.text;
+  }
+  return void 0;
+}
+function secretConfinement(policy, adapter, ctx, setup, boundHosts, seal2) {
+  const withSetup = confinementFor(policy, adapter, ctx, setup, boundHosts, seal2);
+  if (!withSetup.sealed || setup === void 0) return withSetup;
+  return confinementFor(policy, adapter, ctx, void 0, boundHosts, seal2);
+}
+function confinementFor(policy, adapter, ctx, setup, boundHosts, seal2) {
+  const id2 = adapter.info.id;
+  const facet = resolveFacet(policy, adapter, ctx, setup);
+  if ("problem" in facet) return { sealed: false, why: facet.problem };
+  const reach2 = reachBeyondBound(boundHosts, policy, ...setup === void 0 ? [] : [setup]);
+  const beyond = (via) => `its network policy lets the box reach more than the broker and its secrets' hosts: ${reach2}${via}`;
+  if (facet.path === "proxy") {
+    if (!facet.lock) return { sealed: false, why: `its lock to the router's proxy is declared (providers.${id2}.network.declared), not one the router sets and confirms` };
+    if (facet.lock.dns) return { sealed: false, why: "its lock to the router's proxy leaves DNS open, a way out (dns: false in the network policy closes it; the proxy resolves names)" };
+    if (reach2) return { sealed: false, why: beyond(", through the router's proxy") };
+    return { sealed: true };
+  }
+  if (facet.path === "advisory") return { sealed: false, why: "nothing locks its egress (minEnforcement advisory: proxy variables only)" };
+  const nothing = [policy, ...setup === void 0 ? [] : [setup]].every((p) => restricts(p) && compileNetwork(p).mode === "none");
+  if (facet.path === "native" && nothing && facet.plan.enforcement === "provider" && ctx.declared?.[id2] === void 0) return { sealed: true };
+  if (!locksEgress(adapter.info)) return { sealed: false, why: "it can't lock egress to the broker" };
+  const failed3 = ctx.networkChecks?.[id2]?.[0];
+  if (failed3) return { sealed: false, why: failureText(failed3) };
+  if (!seal2) return { sealed: false, why: "sealed wasn't asked for, so its egress isn't locked to the broker" };
+  if (reach2) return { sealed: false, why: beyond("") };
+  return { sealed: true };
 }
 function nativePlan(n, adapter) {
   const problem = egressProblem(n, adapter.info);
@@ -7149,12 +7347,18 @@ function facetFor(policy, adapter, ctx, proxyOnly) {
   const min = policy.minEnforcement ?? DEFAULT_MIN_ENFORCEMENT2;
   const declared = ctx.declared?.[id2];
   const label2 = `network "${mode2}"`;
+  const failures = ctx.networkChecks?.[id2] ?? [];
+  const failedFor = (e) => failures.find((f) => f.enforcement === e);
   if (declared === "none") {
+    const f = failedFor("provider");
+    if (f && n.mode === "none") return { problem: `${label2}: ${failureText(f)}` };
     if (n.mode === "none") return { plan: { mode: mode2, enforcement: "provider", via: `declared (providers.${id2}.network.declared)` }, path: "native" };
     return { problem: `${label2}: ${id2} is declared with no egress at all (providers.${id2}.network.declared), which would break it` };
   }
   const native = proxyOnly ? { problem: `${id2} can't carry both the setup and the runtime network itself` } : nativePlan(n, adapter);
   if (!("problem" in native)) {
+    const f = failedFor(native.enforcement);
+    if (f) return { problem: `${label2}: ${failureText(f)}` };
     if (n.mode === "limited" && NETWORK_ENFORCEMENT_STRENGTH[native.enforcement] < NETWORK_ENFORCEMENT_STRENGTH[min]) {
       return { problem: `${label2}: ${id2} enforces it through ${native.via} (${native.enforcement}), weaker than minEnforcement "${min}"` };
     }
@@ -7174,6 +7378,8 @@ function facetFor(policy, adapter, ctx, proxyOnly) {
     } else canLock = couldLock(adapter);
   } else if (!canLock) canLock = couldLock(adapter);
   if (proxy2.available && canLock && NETWORK_ENFORCEMENT_STRENGTH.router >= NETWORK_ENFORCEMENT_STRENGTH[min]) {
+    const f = failedFor("router") ?? (declared === "egress-to-proxy" ? void 0 : failedFor("provider"));
+    if (f) return { problem: `${label2}: ${failureText(f)}` };
     return { plan: { mode: mode2, enforcement: "router", via: declared === "egress-to-proxy" ? "the router's proxy (declared)" : "the router's proxy" }, path: "proxy", ...lock ? { lock } : {} };
   }
   if (proxy2.available && min === "advisory" && n.mode === "limited") return { plan: { mode: mode2, enforcement: "advisory", via: "proxy variables only" }, path: "advisory" };
@@ -7224,6 +7430,7 @@ var init_network = __esm({
     "use strict";
     init_compile();
     init_egress();
+    init_checks();
     init_merge();
     init_types4();
     ROUTER_PROXY_UNAVAILABLE = "the router's proxy needs a broker with a forward proxy (secrets.broker.url and secrets.broker.proxyUrl)";
@@ -7371,15 +7578,19 @@ function assess(input, adapter, budget) {
       return { reason: `isolation ${isolation} is weaker than ${spec2.minIsolation}` };
     }
   }
+  const checks = input.ignoreChecks ? void 0 : checkContext(data3, id2, now, config2.environments.checks.maxAgeDays);
   if (spec2.secretBindings?.length) {
     const caps = input.secretCaps ?? { broker: false, nativeAllowed: true };
     const min = spec2.minSecretProtection ?? config2.secrets.broker.minProtection;
     const seal2 = SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed;
-    const networkReach = networkLeavesBox(spec2.network, spec2.environment?.setup?.network);
-    const sp = planSecrets(adapter, spec2.secretBindings, { ...caps, seal: seal2, networkReach, ...cfg?.secretProtection ? { override: cfg.secretProtection } : {} });
+    const envCaps = input.environmentCaps ?? { secretCaps: caps };
+    const confinement = secretConfinement(spec2.network, adapter, { ...envCaps, ...checks }, spec2.environment?.setup?.network, spec2.secretBindings.flatMap((b) => b.hosts), seal2);
+    const failed3 = checks?.secretChecks?.[id2];
+    const checkFailure = failed3 ? secretFailureText(failed3) : void 0;
+    const sp = planSecrets(adapter, spec2.secretBindings, { ...caps, seal: seal2, confinement, ...checkFailure ? { checkFailure } : {}, ...cfg?.secretProtection ? { override: cfg.secretProtection } : {} });
     if ("reason" in sp) return { reason: sp.reason };
     if (SECRET_PROTECTION_STRENGTH[sp.level] < SECRET_PROTECTION_STRENGTH[min]) {
-      const why = sp.level !== "brokered" ? "" : networkReach && locksEgress(info) ? " (its network policy lets the box reach more than the broker)" : " (it can't lock egress to the broker)";
+      const why = sp.level === "brokered" && confinement.why ? ` (${confinement.why})` : sp.level === "injected" && checkFailure ? ` (${checkFailure})` : "";
       return { reason: `secret protection ${sp.level} is weaker than ${min}${why}` };
     }
   }
@@ -7389,7 +7600,7 @@ function assess(input, adapter, budget) {
     const build = spec2.environment ? preparedBuild(data3, spec2, adapter, now) : void 0;
     prepared = build !== void 0;
     const caps = input.environmentCaps ?? (input.secretCaps ? { secretCaps: input.secretCaps } : {});
-    const ep = environmentPlan(spec2, adapter, { ...caps, ...build?.ref ? { prepared: build.ref } : {} });
+    const ep = environmentPlan(spec2, adapter, { ...caps, ...checks, ...build?.ref ? { prepared: build.ref } : {} });
     if (ep.problem) return { reason: ep.problem };
     setupMs = prepared || spec2.environment?.setup?.script === void 0 ? 0 : measuredSetupMs(data3, spec2.environment.name, id2);
   }
@@ -7552,8 +7763,8 @@ var init_candidates = __esm({
     init_bindings();
     init_plan();
     init_network();
-    init_egress();
     init_builds();
+    init_checks();
     HOUR2 = 36e5;
     iso4 = (ms5) => new Date(ms5).toISOString();
     fits = (left, need3) => left >= need3 - 1e-9;
@@ -7586,7 +7797,7 @@ function freeFirstScore(c, lane, now) {
   if (lane === "paid") return -c.ratePerSecondUsd;
   if (c.free.state !== "available") return 0;
   if (c.free.resetsAt === void 0) return c.free.fraction;
-  const daysLeft = Math.max((c.free.resetsAt - now) / DAY2, 1 / 24);
+  const daysLeft = Math.max((c.free.resetsAt - now) / DAY3, 1 / 24);
   return c.free.fraction / daysLeft;
 }
 function freeValues(candidates, lanes, now) {
@@ -7654,15 +7865,15 @@ function usageText(c, lane, now) {
   if (lane === "paid") return priceText(c);
   if (c.free.state !== "available") return "your hardware";
   const left = `${pct(c.free.fraction)} left`;
-  return c.free.resetsAt === void 0 ? left : `${left}, resets in ${((c.free.resetsAt - now) / DAY2).toFixed(1)} d`;
+  return c.free.resetsAt === void 0 ? left : `${left}, resets in ${((c.free.resetsAt - now) / DAY3).toFixed(1)} d`;
 }
-var DAY2, DEFAULT_CREATE_MS, freeFirst, cheapest, balanced, fastest, spread, billed, pct, perHour;
+var DAY3, DEFAULT_CREATE_MS, freeFirst, cheapest, balanced, fastest, spread, billed, pct, perHour;
 var init_strategies = __esm({
   "../src/core/routing/strategies.ts"() {
     "use strict";
     init_candidates();
     init_types6();
-    DAY2 = 864e5;
+    DAY3 = 864e5;
     DEFAULT_CREATE_MS = 1e4;
     freeFirst = {
       name: "free-first",
@@ -8437,6 +8648,11 @@ var init_sandbox = __esm({
       environment;
       commands;
       files;
+      /**
+       * What `connect` found wrong with the box, that doesn't stop it working: for now, variables that
+       * carry its broker grant which couldn't be rebuilt in this process (docs/brokered-secrets.md, "Reconnecting").
+       */
+      warnings = [];
       get adapter() {
         return this.router.adapter(this.provider);
       }
@@ -9218,10 +9434,10 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
       }
       /** A reason to leave a box that still works, or undefined to stay. */
       async betterPlace(box47, step3, data3, now) {
-        const refused14 = activeMarks(data3, box47.provider, now).find(
+        const refused15 = activeMarks(data3, box47.provider, now).find(
           (m4) => (m4.kind === "quota" || m4.kind === "auth") && Date.parse(m4.at) >= Date.parse(box47.placedAt)
         );
-        if (refused14) return { reason: "provider-refused", detail: `${box47.provider}: ${refused14.detail ?? refused14.kind}` };
+        if (refused15) return { reason: "provider-refused", detail: `${box47.provider}: ${refused15.detail ?? refused15.kind}` };
         const health = providerHealth(data3, box47.provider, now, this.router.config.routing.circuitBreaker);
         if (health.circuit === "open") return { reason: "circuit-open", detail: `${box47.provider} failed ${health.consecutiveFailures} times in a row` };
         const short = box47.billing === "free" && this.freeRunsShort(box47, step3, data3, now);
@@ -9755,6 +9971,10 @@ var init_client = __esm({
       async setNetwork(id2, network) {
         await this.call("PATCH", `/v1/grants/${encodeURIComponent(id2)}`, { network });
       }
+      async credential(id2) {
+        const out2 = await this.call("GET", `/v1/grants/${encodeURIComponent(id2)}/credential`);
+        return { token: out2.token };
+      }
     };
   }
 });
@@ -9912,8 +10132,8 @@ function widerNetwork(current, target2, table3) {
   const tgt = compileNetwork(target2);
   for (const d of cur.deny) {
     if (d.implicit) continue;
-    const refused14 = tgt.mode === "limited" ? !tgt.allow.some((a) => overlaps(a, d)) || tgt.deny.some((t) => covers(t, d)) : tgt.deny.some((t) => covers(t, d));
-    if (!refused14) return `${JSON.stringify(d.text)} is denied now and the new network wouldn't deny it`;
+    const refused15 = tgt.mode === "limited" ? !tgt.allow.some((a) => overlaps(a, d)) || tgt.deny.some((t) => covers(t, d)) : tgt.deny.some((t) => covers(t, d));
+    if (!refused15) return `${JSON.stringify(d.text)} is denied now and the new network wouldn't deny it`;
   }
   return void 0;
 }
@@ -9930,8 +10150,8 @@ var init_switch = __esm({
 
 // ../src/core/environments/image.ts
 import { spawn as spawn2 } from "node:child_process";
-import { mkdtemp, rm as rm4, writeFile as writeFile3 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdtemp, readFile as readFile5, rm as rm4, writeFile as writeFile3 } from "node:fs/promises";
+import { homedir as homedir2, tmpdir } from "node:os";
 import { join as join5 } from "node:path";
 function imageTag(artifact, registry2) {
   const m4 = /^(sbr-.+)-([0-9a-f]{12}-[0-9a-f]{8})$/.exec(artifact) ?? /^(sbr-.+)-([0-9a-f]{12})$/.exec(artifact);
@@ -9955,7 +10175,7 @@ function canUseImage(adapter, registry2) {
   if (!adapter.info.capabilities.includes("customImage")) return false;
   return registry2 !== void 0 || LOCAL_IMAGE_PROVIDERS.includes(adapter.info.id);
 }
-function imageBuilderTarget(opts, run8 = runDocker) {
+function imageBuilderTarget(opts, run8 = runDocker, fetchImpl = fetch) {
   const registry2 = opts.registry;
   return {
     info: {
@@ -9993,10 +10213,11 @@ function imageBuilderTarget(opts, run8 = runDocker) {
       }
       return { ref: tag, ...Number.isFinite(bytes) && bytes > 0 ? { bytes } : {} };
     },
-    // The local copy only: a registry keeps what was pushed until its own retention deletes it.
+    // The local copy, then the pushed one where the registry lets us (deleteFromRegistry).
     async deletePrepared(ref2) {
       const r = await run8(["rmi", "-f", ref2]);
       if (r.exitCode !== 0 && !/No such image/i.test(r.stderr)) throw new SandboxRouterError("transient", `docker rmi ${ref2}: ${r.stderr.trim()}`, IMAGE_TARGET);
+      if (registry2 && ref2.startsWith(`${registry2}/`)) await deleteFromRegistry(ref2, fetchImpl);
     },
     async listPrepared(prefix) {
       const r = await run8(["images", "--filter", `label=${IMAGE_LABEL}=1`, "--format", "{{.Repository}}:{{.Tag}}"]);
@@ -10020,7 +10241,92 @@ function imageTagOrUndefined(name2, registry2) {
     return void 0;
   }
 }
-var IMAGE_TARGET, IMAGE_BUILDER_VERSION, IMAGE_LABEL, LOCAL_IMAGE_PROVIDERS, runDocker, unsupported;
+function parseImageRef(ref2) {
+  const at3 = ref2.lastIndexOf(":");
+  const slash = ref2.indexOf("/");
+  if (at3 < 0 || at3 < ref2.lastIndexOf("/")) throw new SandboxRouterError("invalid", `${ref2} has no tag`, IMAGE_TARGET);
+  const first = slash < 0 ? "" : ref2.slice(0, slash);
+  const hasHost = first.includes(".") || first.includes(":") || first === "localhost";
+  const host = hasHost ? first : "registry-1.docker.io";
+  const repo = ref2.slice(hasHost ? slash + 1 : 0, at3);
+  const loopback = /^(localhost|127(\.\d+){3}|\[::1\])(:\d+)?$/.test(host);
+  return { host, base: `${loopback ? "http" : "https"}://${host}`, repo, tag: ref2.slice(at3 + 1) };
+}
+async function dockerLogin(host) {
+  const dir = process.env["DOCKER_CONFIG"] ?? join5(homedir2(), ".docker");
+  try {
+    const conf = JSON.parse(await readFile5(join5(dir, "config.json"), "utf8"));
+    const auths = conf.auths ?? {};
+    const keys = host === "registry-1.docker.io" ? ["https://index.docker.io/v1/", "docker.io", host] : [host, `https://${host}`];
+    for (const k of keys) if (auths[k]?.auth) return auths[k].auth;
+  } catch {
+  }
+  return void 0;
+}
+function registryClient(ref2, fetchImpl) {
+  let authorization;
+  let tried = false;
+  const call8 = async (method, path) => {
+    const url6 = `${ref2.base}/v2/${ref2.repo}${path}`;
+    let res;
+    try {
+      res = await fetchImpl(url6, { method, headers: { Accept: MANIFEST_TYPES, ...authorization ? { Authorization: authorization } : {} }, signal: AbortSignal.timeout(3e4) });
+    } catch (err) {
+      throw new SandboxRouterError("transient", `registry ${ref2.host}: ${err instanceof Error ? err.message : String(err)}`, IMAGE_TARGET);
+    }
+    if (res.status !== 401 || tried) return res;
+    tried = true;
+    const login = await dockerLogin(ref2.host);
+    const challenge = res.headers.get("www-authenticate") ?? "";
+    if (!login) return res;
+    if (/^basic/i.test(challenge)) authorization = `Basic ${login}`;
+    else if (/^bearer/i.test(challenge)) {
+      const params = Object.fromEntries([...challenge.matchAll(/(\w+)="([^"]*)"/g)].map((m4) => [m4[1].toLowerCase(), m4[2]]));
+      if (!params["realm"]) return res;
+      const realm = new URL(params["realm"]);
+      if (realm.protocol !== "https:" && realm.origin !== ref2.base) return res;
+      if (params["service"]) realm.searchParams.set("service", params["service"]);
+      realm.searchParams.set("scope", `repository:${ref2.repo}:pull,delete`);
+      const t = await fetchImpl(realm, { headers: { Authorization: `Basic ${login}` }, signal: AbortSignal.timeout(3e4) }).catch(() => void 0);
+      const body2 = t?.ok ? await t.json().catch(() => ({})) : {};
+      const token5 = body2.token ?? body2.access_token;
+      if (!token5) return res;
+      authorization = `Bearer ${token5}`;
+    } else return res;
+    return call8(method, path);
+  };
+  return call8;
+}
+async function deleteFromRegistry(tagRef, fetchImpl = fetch) {
+  const ref2 = parseImageRef(tagRef);
+  const call8 = registryClient(ref2, fetchImpl);
+  const digestOf = async (tag) => {
+    const res = await call8("HEAD", `/manifests/${tag}`);
+    if (res.status === 404) return void 0;
+    if (refused(res.status)) return "refused";
+    if (!res.ok) throw new SandboxRouterError("transient", `registry ${ref2.host}: HEAD ${ref2.repo}:${tag} answered ${res.status}`, IMAGE_TARGET);
+    return res.headers.get("docker-content-digest") ?? "refused";
+  };
+  const digest2 = await digestOf(ref2.tag);
+  if (digest2 === void 0) return "gone";
+  if (digest2 === "refused") return "refused";
+  const list2 = await call8("GET", "/tags/list");
+  if (refused(list2.status)) return "refused";
+  if (!list2.ok) throw new SandboxRouterError("transient", `registry ${ref2.host}: listing ${ref2.repo}'s tags answered ${list2.status}`, IMAGE_TARGET);
+  const tags = (await list2.json().catch(() => ({}))).tags ?? [];
+  for (const other of tags) {
+    if (other === ref2.tag) continue;
+    const d = await digestOf(other);
+    if (d === "refused") return "refused";
+    if (d === digest2) return "shared";
+  }
+  const del = await call8("DELETE", `/manifests/${digest2}`);
+  if (del.status === 202 || del.ok) return "deleted";
+  if (del.status === 404) return "gone";
+  if (refused(del.status)) return "refused";
+  throw new SandboxRouterError("transient", `registry ${ref2.host}: deleting ${ref2.repo}@${digest2} answered ${del.status}`, IMAGE_TARGET);
+}
+var IMAGE_TARGET, IMAGE_BUILDER_VERSION, IMAGE_LABEL, LOCAL_IMAGE_PROVIDERS, runDocker, unsupported, MANIFEST_TYPES, refused;
 var init_image = __esm({
   "../src/core/environments/image.ts"() {
     "use strict";
@@ -10049,6 +10355,13 @@ var init_image = __esm({
     unsupported = () => {
       throw new SandboxRouterError("unsupported", `${IMAGE_TARGET} builds images; it makes no sandboxes`, IMAGE_TARGET);
     };
+    MANIFEST_TYPES = [
+      "application/vnd.oci.image.index.v1+json",
+      "application/vnd.oci.image.manifest.v1+json",
+      "application/vnd.docker.distribution.manifest.list.v2+json",
+      "application/vnd.docker.distribution.manifest.v2+json"
+    ].join(", ");
+    refused = (status2) => status2 === 401 || status2 === 403 || status2 === 405 || status2 === 400;
   }
 });
 
@@ -10085,10 +10398,13 @@ function ipHost(e) {
 async function checkEnvironment(router2, environment, opts = {}) {
   const version2 = await router2.lookupEnvironment(environment);
   const ref2 = typeof environment === "string" ? environment : environment;
-  const plan3 = await router2.environments.plan(ref2, opts.spec ?? {});
-  const providers = opts.providers?.length ? opts.providers : plan3.providers.filter((p) => !p.skipped).map((p) => p.provider);
+  const providers = opts.providers?.length ? opts.providers : (await router2.planForCheck(ref2, opts.spec ?? {})).providers.filter((p) => !p.skipped).map((p) => p.provider);
   const results = [];
-  for (const provider of providers) results.push(await checkOne(router2, ref2, provider, version2.spec, opts));
+  for (const provider of providers) {
+    const result = await checkOne(router2, ref2, provider, version2.spec, opts);
+    results.push(result);
+    if (opts.record !== false) await router2.recordCheckResult(checkRecords(version2, result, new Date(router2.now()).toISOString()));
+  }
   return {
     name: version2.name,
     version: version2.version,
@@ -10103,10 +10419,12 @@ function tally(p) {
   return { ...p, passed: count("pass"), failed: count("fail"), skipped: count("skip") };
 }
 async function checkOne(router2, ref2, provider, envSpec, opts) {
-  const request = { ...opts.spec, environment: ref2, providers: [provider] };
+  const caps = [CHECK_BOX_TIMEOUT_SEC, router2.providers().find((a) => a.info.id === provider)?.info.maxTimeoutSec, envSpec.maxTimeoutSec].filter((x) => x !== void 0);
+  const life = envSpec.timeoutSec === void 0 ? { timeoutSec: Math.min(...caps) } : {};
+  const request = { ...life, ...opts.spec, environment: ref2, providers: [provider] };
   let sbx2;
   try {
-    sbx2 = await router2.create(request);
+    sbx2 = await router2.createForCheck(request);
   } catch (err) {
     if (err instanceof NoProviderAvailableError) {
       const a = err.attempts.find((x) => x.provider === provider) ?? err.attempts[0];
@@ -10269,7 +10587,7 @@ f=""; if command -v iptables >/dev/null 2>&1; then run iptables -F && f="$f ipta
     await sbx2.kill().catch(() => void 0);
   }
 }
-var PROBE, verdict;
+var CHECK_BOX_TIMEOUT_SEC, PROBE, verdict;
 var init_check = __esm({
   "../src/core/environments/check.ts"() {
     "use strict";
@@ -10278,6 +10596,8 @@ var init_check = __esm({
     init_compile();
     init_entries();
     init_network();
+    init_checks();
+    CHECK_BOX_TIMEOUT_SEC = 1800;
     PROBE = String.raw`sbr_probe() {
   h=$1; p=$2; tls=$3; t=$4; direct=$5
   if command -v python3 >/dev/null 2>&1; then
@@ -12621,7 +12941,7 @@ var init_boxd = __esm({
 });
 
 // ../src/providers/boxlite.ts
-import { mkdtemp as mkdtemp2, readFile as readFile5, rm as rm5, writeFile as writeFile4 } from "node:fs/promises";
+import { mkdtemp as mkdtemp2, readFile as readFile6, rm as rm5, writeFile as writeFile4 } from "node:fs/promises";
 import { tmpdir as tmpdir2 } from "node:os";
 import { join as join6 } from "node:path";
 async function rt(ctx) {
@@ -12733,7 +13053,7 @@ var init_boxlite = __esm({
         try {
           const local2 = join6(dir, "file");
           await (await get3(id2, ctx)).copyOut(path, local2);
-          return new Uint8Array(await readFile5(local2));
+          return new Uint8Array(await readFile6(local2));
         } finally {
           await rm5(dir, { recursive: true, force: true });
         }
@@ -14730,6 +15050,10 @@ async function decide(rawHost, port) {
   if (p.mode === "none") return { ok: false };
   const fam = net.isIP(host);
   if (!fam && p.deny.some((e) => nameMatch(e, host, port))) return { ok: false };
+  // A name no entry could allow is refused before it is looked up: a lookup is a way out (a query
+  // for <data>.attacker.example reaches that domain's servers), and only an address entry could
+  // allow what a name nothing covers resolves to.
+  if (!fam && p.mode !== "open" && !p.allow.some((e) => nameMatch(e, host, port)) && !p.allow.some((e) => e.block !== undefined)) return { ok: false };
   let addrs;
   if (fam) addrs = [{ address: host, family: fam }];
   else if (HOSTS[host]) addrs = [{ address: HOSTS[host], family: net.isIP(HOSTS[host]) }];
@@ -15031,8 +15355,8 @@ var init_docker = __esm({
         await must2(["exec", "-i", proxy2, "sh", "-c", `cat > ${POLICY_FILE}.new && mv ${POLICY_FILE}.new ${POLICY_FILE}`], { input: Buffer.from(want) });
         const got = (await must2(["exec", proxy2, "cat", POLICY_FILE])).stdout;
         if (got !== want) throw new SandboxRouterError("transient", `docker: the egress proxy of ${id2} didn't take the policy`, "docker");
-        const cut = await docker(["exec", proxy2, "node", "-e", `require("http").get("http://127.0.0.1:${PROXY_PORT}${RECHECK_PATH}",(r)=>process.exit(r.statusCode===200?0:1)).on("error",()=>process.exit(1))`]);
-        if (cut.exitCode !== 0) throw new SandboxRouterError("transient", `docker: the egress proxy of ${id2} didn't check its open connections against the policy`, "docker");
+        const cut2 = await docker(["exec", proxy2, "node", "-e", `require("http").get("http://127.0.0.1:${PROXY_PORT}${RECHECK_PATH}",(r)=>process.exit(r.statusCode===200?0:1)).on("error",()=>process.exit(1))`]);
+        if (cut2.exitCode !== 0) throw new SandboxRouterError("transient", `docker: the egress proxy of ${id2} didn't check its open connections against the policy`, "docker");
       },
       async exec(id2, command, opts) {
         const args = ["exec", "-i"];
@@ -15556,7 +15880,7 @@ var init_e2b = __esm({
 function eqvpsTariff(cpu, memoryMiB) {
   return TARIFFS.find((t) => t.cpu >= cpu && t.memoryMiB >= memoryMiB) ?? TARIFFS[TARIFFS.length - 1];
 }
-var base16, auth13, box8, SYNC_LIMIT_SEC, TARIFFS, refused, eqvpsProvider;
+var base16, auth13, box8, SYNC_LIMIT_SEC, TARIFFS, refused2, eqvpsProvider;
 var init_eqvps = __esm({
   "../src/providers/eqvps.ts"() {
     "use strict";
@@ -15575,7 +15899,7 @@ var init_eqvps = __esm({
       { tariff: "pro", cpu: 4, memoryMiB: 8192 },
       { tariff: "max", cpu: 8, memoryMiB: 16384 }
     ];
-    refused = refusals("eqvps", [{ status: 429, body: /budget_exceeded/, kind: "quota", why: "the account's spending cap is reached" }]);
+    refused2 = refusals("eqvps", [{ status: 429, body: /budget_exceeded/, kind: "quota", why: "the account's spending cap is reached" }]);
     eqvpsProvider = defineProvider({
       info: {
         id: "eqvps",
@@ -15603,7 +15927,7 @@ var init_eqvps = __esm({
           headers: auth13(ctx),
           body: { mode: "ephemeral", tariff: size.tariff, ttl, idle_timeout: Math.min(3600, ttl), env: spec2.env }
         }).catch((err) => {
-          throw refused(err);
+          throw refused2(err);
         });
         const id2 = s2.id;
         try {
@@ -16131,7 +16455,7 @@ async function settle2(id2, want, ctx) {
   }
   throw new Error(`groundbox sandbox ${id2} is still not ${want}`);
 }
-var base18, auth15, box9, gone5, metadata, DEAD3, MOVING, refused2, groundboxProvider;
+var base18, auth15, box9, gone5, metadata, DEAD3, MOVING, refused3, groundboxProvider;
 var init_groundbox = __esm({
   "../src/providers/groundbox.ts"() {
     "use strict";
@@ -16144,7 +16468,7 @@ var init_groundbox = __esm({
     metadata = (m4) => Object.fromEntries(Object.entries(m4).filter(([k, v]) => k.length >= 1 && k.length <= 64 && v.length <= 512));
     DEAD3 = ["failed", "stopped", "shutting_down", "shut_down", "stopping"];
     MOVING = ["queued", "starting", "pausing", "resuming"];
-    refused2 = refusals("groundbox", [
+    refused3 = refusals("groundbox", [
       { status: 402, body: /(?=[\s\S]*"code":\s*"trial_limit")(?=[\s\S]*"limit":\s*"live_sandboxes")/, kind: "rate_limit", why: "2 sandboxes at a time until a card is on file" },
       { status: 402, body: /"code":\s*"trial_limit"/, kind: "invalid", why: "past a free-plan limit for this request" }
     ]);
@@ -16185,7 +16509,7 @@ var init_groundbox = __esm({
           },
           timeoutMs: 3e5
         }).catch((err) => {
-          throw refused2(err);
+          throw refused3(err);
         });
         try {
           let state = r;
@@ -16240,7 +16564,7 @@ var init_groundbox = __esm({
       },
       async resume(id2, ctx) {
         await http(box9(ctx, id2, "/resume"), { method: "POST", headers: auth15(ctx) }).catch((err) => {
-          throw refused2(err);
+          throw refused3(err);
         });
         await settle2(id2, "running", ctx);
       },
@@ -17480,8 +17804,8 @@ var init_kubi = __esm({
 
 // ../src/providers/aws-sigv4.ts
 import { createHash as createHash10, createHmac } from "node:crypto";
-import { readFile as readFile6 } from "node:fs/promises";
-import { homedir as homedir2 } from "node:os";
+import { readFile as readFile7 } from "node:fs/promises";
+import { homedir as homedir3 } from "node:os";
 import { join as join7 } from "node:path";
 function canonicalPath(path) {
   const segments2 = [];
@@ -17545,7 +17869,7 @@ function signV4(req, opts) {
 async function readIni(path) {
   let text5;
   try {
-    text5 = await readFile6(path, "utf8");
+    text5 = await readFile7(path, "utf8");
   } catch {
     return {};
   }
@@ -17566,7 +17890,7 @@ async function readIni(path) {
 }
 async function profileSettings(env) {
   const name2 = env["AWS_PROFILE"] || "default";
-  const home = env["HOME"] || env["USERPROFILE"] || homedir2();
+  const home = env["HOME"] || env["USERPROFILE"] || homedir3();
   const [config2, credentials] = await Promise.all([
     readIni(env["AWS_CONFIG_FILE"] || join7(home, ".aws", "config")),
     readIni(env["AWS_SHARED_CREDENTIALS_FILE"] || join7(home, ".aws", "credentials"))
@@ -18904,8 +19228,8 @@ var init_munito = __esm({
 });
 
 // ../src/providers/namespace.ts
-import { access as access2, readFile as readFile7 } from "node:fs/promises";
-import { homedir as homedir3, platform } from "node:os";
+import { access as access2, readFile as readFile8 } from "node:fs/promises";
+import { homedir as homedir4, platform } from "node:os";
 import { dirname as dirname4, join as join8 } from "node:path";
 function claims2(token5) {
   const payload = token5.replace(/^(st_|nsct_|nscw_|oidc_|cognito_)/, "").split(".");
@@ -18921,7 +19245,7 @@ async function tokenFile(ctx) {
   const workload = "/var/run/nsc/token.json";
   if (await access2(workload).then(() => true, () => false)) return workload;
   const os = platform();
-  const config2 = os === "darwin" ? join8(homedir3(), "Library/Application Support") : os === "win32" ? ctx.env["APPDATA"] || join8(homedir3(), "AppData/Roaming") : ctx.env["XDG_CONFIG_HOME"] || join8(homedir3(), ".config");
+  const config2 = os === "darwin" ? join8(homedir4(), "Library/Application Support") : os === "win32" ? ctx.env["APPDATA"] || join8(homedir4(), "AppData/Roaming") : ctx.env["XDG_CONFIG_HOME"] || join8(homedir4(), ".config");
   return join8(config2, "ns/token.json");
 }
 async function tokenFromFile(ctx, path) {
@@ -18929,7 +19253,7 @@ async function tokenFromFile(ctx, path) {
   if (hit && fresh(hit)) return hit;
   let file2;
   try {
-    file2 = JSON.parse(await readFile7(path, "utf8"));
+    file2 = JSON.parse(await readFile8(path, "utf8"));
   } catch (err) {
     if (err.code === "ENOENT") {
       throw new SandboxRouterError("auth", "namespace: you are not logged in to Namespace; set NSC_TOKEN or run `nsc login`", "namespace", { cause: err });
@@ -18939,7 +19263,7 @@ async function tokenFromFile(ctx, path) {
   let token5;
   if (file2.session_token) {
     const session4 = file2.session_token;
-    const cached4 = await readFile7(join8(dirname4(path), "token.cache"), "utf8").catch(() => "");
+    const cached4 = await readFile8(join8(dirname4(path), "token.cache"), "utf8").catch(() => "");
     const c = claims2(cached4);
     if (c.tenant_id && c.tenant_id === claims2(session4).tenant_id && (c.exp ?? 0) * 1e3 > Date.now() + MIN_VALIDITY_MS) token5 = cached4;
     else {
@@ -20372,7 +20696,7 @@ async function call4(url6, opts = {}) {
   try {
     return await http(url6, opts);
   } catch (err) {
-    throw refused3(err);
+    throw refused4(err);
   }
 }
 async function edge(ctx, id2) {
@@ -20383,7 +20707,7 @@ async function edge(ctx, id2) {
   edges.set(id2, sandbox.toolboxBase.replace(/\/+$/, ""));
   return edges.get(id2);
 }
-var base33, auth32, box19, ROOT, refused3, callJson, edges, prizedProvider;
+var base33, auth32, box19, ROOT, refused4, callJson, edges, prizedProvider;
 var init_prized = __esm({
   "../src/providers/prized.ts"() {
     "use strict";
@@ -20393,7 +20717,7 @@ var init_prized = __esm({
     auth32 = (ctx) => ({ authorization: `Bearer ${ctx.env["PRIZED_API_KEY"]}` });
     box19 = (ctx, id2, path = "") => `${base33(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
     ROOT = "/home/prized";
-    refused3 = refusals("prized", [
+    refused4 = refusals("prized", [
       { status: 409, body: /"error"\s*:\s*"(insufficient_balance|paid_balance_required)"/, kind: "quota", why: "no balance left" }
     ]);
     callJson = async (url6, opts = {}) => {
@@ -22833,7 +23157,7 @@ var init_tensorlake = __esm({
 
 // ../src/providers/thunder.ts
 import { spawn as spawn5 } from "node:child_process";
-import { mkdtemp as mkdtemp3, readFile as readFile8, writeFile as writeFile5 } from "node:fs/promises";
+import { mkdtemp as mkdtemp3, readFile as readFile9, writeFile as writeFile5 } from "node:fs/promises";
 import { tmpdir as tmpdir3 } from "node:os";
 import { join as join9 } from "node:path";
 function thunderSshArgs(o) {
@@ -22884,7 +23208,7 @@ async function sshIdentity(ctx) {
     const gen = await run4("ssh-keygen", ["-t", "ed25519", "-N", "", "-f", keyPath, "-q"]);
     if (gen.code !== 0) throw new Error(`ssh-keygen failed: ${gen.stderr}`);
   }
-  const pub = (await readFile8(`${keyPath}.pub`, "utf8")).trim();
+  const pub = (await readFile9(`${keyPath}.pub`, "utf8")).trim();
   const cert = await httpJson(`${base44(ctx)}/sandboxes/ssh-certificate`, {
     headers: auth43(ctx),
     body: { ssh_public_key: pub, workspace_id: ctx.env["TNR_WORKSPACE"] }
@@ -23124,10 +23448,10 @@ function tarGz(name2, data3, mode2 = 420) {
     let prefix = "";
     let base74 = entryName;
     if (enc2.encode(entryName).length > 100) {
-      const cut = entryName.lastIndexOf("/", entryName.length - 1);
-      if (cut > 0 && cut <= 155 && enc2.encode(entryName.slice(cut + 1)).length <= 100) {
-        prefix = entryName.slice(0, cut);
-        base74 = entryName.slice(cut + 1);
+      const cut2 = entryName.lastIndexOf("/", entryName.length - 1);
+      if (cut2 > 0 && cut2 <= 155 && enc2.encode(entryName.slice(cut2 + 1)).length <= 100) {
+        prefix = entryName.slice(0, cut2);
+        base74 = entryName.slice(cut2 + 1);
       } else base74 = entryName.slice(0, 100);
     }
     const put = (s2, at3, len2) => h.write(s2, at3, Math.min(len2, Buffer.byteLength(s2)), "utf8");
@@ -23801,7 +24125,7 @@ async function waitReady4(ctx, id2) {
     return httpJson(box29(ctx, id2), { headers: auth44(ctx) });
   }
 }
-var base46, auth44, box29, TIERS3, idOf2, STUCK, access4, refused4, zipboxProvider;
+var base46, auth44, box29, TIERS3, idOf2, STUCK, access4, refused5, zipboxProvider;
 var init_zipbox = __esm({
   "../src/providers/zipbox.ts"() {
     "use strict";
@@ -23819,7 +24143,7 @@ var init_zipbox = __esm({
     idOf2 = (b) => b.sandboxId ?? b.id;
     STUCK = /* @__PURE__ */ new Set(["paused", "start_failed", "deleting", "gone"]);
     access4 = grantCache();
-    refused4 = refusals("zipbox", [{ status: 403, body: /machine_limit_reached/, kind: "quota", why: "the account's 250 box names are used up" }]);
+    refused5 = refusals("zipbox", [{ status: 403, body: /machine_limit_reached/, kind: "quota", why: "the account's 250 box names are used up" }]);
     zipboxProvider = defineProvider({
       info: {
         id: "zipbox",
@@ -23856,7 +24180,7 @@ var init_zipbox = __esm({
             break;
           } catch (err) {
             if (err instanceof HttpError && err.status === 409) continue;
-            throw refused4(err);
+            throw refused5(err);
           }
         }
         if (!made) throw new HttpError(429, "zipbox: every name in the pool has a box (too many sandboxes at once; raise options.pool)");
@@ -23901,9 +24225,9 @@ var init_zipbox = __esm({
         return new Uint8Array(await (await onBox2(ctx, id2, `/files/download?path=${encodeURIComponent(path)}`, {})).arrayBuffer());
       },
       async writeFile(id2, path, data3, ctx) {
-        const cut = path.lastIndexOf("/");
-        const dir = cut > 0 ? path.slice(0, cut) : "/";
-        const name2 = path.slice(cut + 1);
+        const cut2 = path.lastIndexOf("/");
+        const dir = cut2 > 0 ? path.slice(0, cut2) : "/";
+        const name2 = path.slice(cut2 + 1);
         await onBox2(ctx, id2, "/files/mutate", { body: { action: "mkdir", path: dir } }).catch(() => void 0);
         await onBox2(ctx, id2, `/files/write?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name2)}`, {
           method: "POST",
@@ -24085,7 +24409,7 @@ function oblienNetwork(n) {
   if (n.mode === "open") return { allow_internet: true, egress: [] };
   return { allow_internet: true, egress: cidrs(n.allow, { v4: true }) };
 }
-var api11, gateway2, auth46, vmUrl, gone11, refused5, tokens3, vmOf2, provisioning, isReady2, oblienProvider;
+var api11, gateway2, auth46, vmUrl, gone11, refused6, tokens3, vmOf2, provisioning, isReady2, oblienProvider;
 var init_oblien = __esm({
   "../src/providers/oblien.ts"() {
     "use strict";
@@ -24097,7 +24421,7 @@ var init_oblien = __esm({
     auth46 = (ctx) => ({ "x-client-id": String(ctx.env["OBLIEN_CLIENT_ID"]), "x-client-secret": String(ctx.env["OBLIEN_CLIENT_SECRET"]) });
     vmUrl = (ctx, id2, path = "", version2 = "v1") => `${api11(ctx)}/${version2}/vms/${encodeURIComponent(id2)}${path}`;
     gone11 = (err) => err instanceof HttpError && (err.status === 404 || err.status === 410);
-    refused5 = refusals("oblien", [
+    refused6 = refusals("oblien", [
       { status: 402, body: /SANDBOX_LIMIT_REACHED|RUNNING_POOL_REACHED/, kind: "rate_limit", why: "plan limit on VMs at once" },
       { status: 403, body: /RESOURCE_NOT_ALLOWED/, kind: "quota", why: "size over the plan's limit" }
     ]);
@@ -24160,7 +24484,7 @@ var init_oblien = __esm({
             })
           );
         } catch (err) {
-          throw refused5(err);
+          throw refused6(err);
         }
         const id2 = first.id;
         try {
@@ -24282,7 +24606,7 @@ async function guarded(ctx, id2, send4) {
     }
   }
 }
-var base48, auth47, rt2, gone12, refused6, FAILED, CLIENT_TIMEOUT_MS, MAX_OUTPUT_BYTES, read, destroy3, runtaProvider;
+var base48, auth47, rt2, gone12, refused7, FAILED, CLIENT_TIMEOUT_MS, MAX_OUTPUT_BYTES, read, destroy3, runtaProvider;
 var init_runta = __esm({
   "../src/providers/runta.ts"() {
     "use strict";
@@ -24293,7 +24617,7 @@ var init_runta = __esm({
     auth47 = (ctx) => ({ authorization: `Bearer ${ctx.env["RUNTA_API_KEY"]}` });
     rt2 = (ctx, id2, path = "") => `${base48(ctx)}/v2/runtimes/${encodeURIComponent(id2)}${path}`;
     gone12 = (err) => err instanceof HttpError && (err.status === 404 || err.status === 410);
-    refused6 = refusals("runta", [{ status: 403, body: /tenant_blocked/, kind: "quota", why: "account blocked (billing)" }]);
+    refused7 = refusals("runta", [{ status: 403, body: /tenant_blocked/, kind: "quota", why: "account blocked (billing)" }]);
     FAILED = ["error", "crashed", "deleting", "shutdown"];
     CLIENT_TIMEOUT_MS = 3e4;
     MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -24339,7 +24663,7 @@ var init_runta = __esm({
             timeoutMs: 3e5
           })).data;
         } catch (err) {
-          throw refused6(err);
+          throw refused7(err);
         }
         try {
           let cur = made;
@@ -25011,7 +25335,7 @@ async function runCommand(dataPlane2, token5, command, o) {
     await ws.close().catch(() => void 0);
   }
 }
-var base53, auth52, sb4, gone17, refused7, sandboxOf2, idOf3, DEAD7, SOCKET_TIMEOUT_MS, KEEPALIVE_MS, RECONNECTS, DEFAULT_COMMAND_MS, WAIT_GRACE_MS, exitOf, watasuProvider;
+var base53, auth52, sb4, gone17, refused8, sandboxOf2, idOf3, DEAD7, SOCKET_TIMEOUT_MS, KEEPALIVE_MS, RECONNECTS, DEFAULT_COMMAND_MS, WAIT_GRACE_MS, exitOf, watasuProvider;
 var init_watasu = __esm({
   "../src/providers/watasu.ts"() {
     "use strict";
@@ -25023,7 +25347,7 @@ var init_watasu = __esm({
     auth52 = (ctx) => ({ authorization: `Bearer ${ctx.env["WATASU_API_KEY"]}` });
     sb4 = (ctx, id2, path = "") => `${base53(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
     gone17 = (err) => err instanceof HttpError && (err.status === 404 || err.status === 410);
-    refused7 = refusals("watasu", [{ status: 422, body: /sandbox_quota_exceeded/, kind: "rate_limit", why: "team sandbox quota (running sandboxes, vCPU or memory)" }]);
+    refused8 = refusals("watasu", [{ status: 422, body: /sandbox_quota_exceeded/, kind: "rate_limit", why: "team sandbox quota (running sandboxes, vCPU or memory)" }]);
     sandboxOf2 = (r) => r.sandbox ?? r;
     idOf3 = (s2) => String(s2.id ?? s2.sandbox_id ?? "");
     DEAD7 = ["failed", "lost", "destroyed", "destroying", "killed", "stopped", "stopping"];
@@ -25079,7 +25403,7 @@ var init_watasu = __esm({
             })
           );
         } catch (err) {
-          throw refused7(err);
+          throw refused8(err);
         }
         const id2 = idOf3(made);
         if (!id2) throw new Error("watasu create returned no sandbox id");
@@ -25162,7 +25486,7 @@ function kelnNetwork(n) {
   const deny = cidrs(n.deny, { v4: true });
   return { internet: false, allow: cidrs(n.allow, { v4: true }), ...deny.length ? { deny } : {} };
 }
-var base54, auth53, box32, gone18, refused8, metadata2, kelnProvider;
+var base54, auth53, box32, gone18, refused9, metadata2, kelnProvider;
 var init_keln = __esm({
   "../src/providers/keln.ts"() {
     "use strict";
@@ -25173,7 +25497,7 @@ var init_keln = __esm({
     auth53 = (ctx) => ({ authorization: `Bearer ${ctx.env["KELN_API_KEY"]}` });
     box32 = (ctx, id2, path = "") => `${base54(ctx)}/v1/sandboxes/${encodeURIComponent(id2)}${path}`;
     gone18 = (err) => err instanceof HttpError && (err.status === 404 || err.status === 410);
-    refused8 = refusals("keln", [{ status: 429, body: /daily_limit/, kind: "quota", why: "sandbox time for the day used up" }]);
+    refused9 = refusals("keln", [{ status: 429, body: /daily_limit/, kind: "quota", why: "sandbox time for the day used up" }]);
     metadata2 = (m4) => Object.fromEntries(
       Object.entries(m4).filter(([k, v]) => k.length <= 40 && v.length <= 500).slice(0, 50)
     );
@@ -25232,7 +25556,7 @@ var init_keln = __esm({
             timeoutMs: 3e5
           });
         } catch (err) {
-          throw refused8(err);
+          throw refused9(err);
         }
         try {
           let cur = r;
@@ -25325,7 +25649,7 @@ var init_keln = __esm({
       },
       async resume(id2, ctx) {
         await http(box32(ctx, id2, "/resume"), { method: "POST", headers: auth53(ctx) }).catch((err) => {
-          throw refused8(err);
+          throw refused9(err);
         });
       },
       async kill(id2, ctx) {
@@ -27307,7 +27631,7 @@ function agentalSize(cpu, memoryMiB) {
 function agentalMetadata(metadata3) {
   return Object.fromEntries(Object.entries(metadata3).filter(([k, v]) => /^[a-z0-9_.-]{1,40}$/.test(k) && v.length <= 500).slice(0, 50));
 }
-var ID4, base66, auth64, box42, refused9, SIZES8, idemKey, agentalProvider;
+var ID4, base66, auth64, box42, refused10, SIZES8, idemKey, agentalProvider;
 var init_agental = __esm({
   "../src/providers/agental.ts"() {
     "use strict";
@@ -27317,7 +27641,7 @@ var init_agental = __esm({
     base66 = (ctx) => String(ctx.env["AGENTAL_API_URL"] ?? "https://agental.io").replace(/\/+$/, "");
     auth64 = (ctx) => ({ authorization: `Bearer ${ctx.env["AGENTAL_API_KEY"]}` });
     box42 = (ctx, id2, path = "") => `${base66(ctx)}/v1/sandboxes/${encodeURIComponent(id2)}${path}`;
-    refused9 = refusals(ID4, [
+    refused10 = refusals(ID4, [
       { status: 429, body: /burst_budget_reached/, kind: "quota", why: "this month's burst-fee budget is spent" },
       { status: 409, body: /account_limit_reached/, kind: "rate_limit", why: "the account holds as many sandboxes as it may" }
     ]);
@@ -27369,7 +27693,7 @@ var init_agental = __esm({
             if (res.status === 202) await sleep(pollMs(ctx, 1e4));
             else sbx2 = await res.json();
           } catch (err) {
-            if (!(err instanceof HttpError && err.status === 503 && /admission_unavailable/.test(err.message))) throw refused9(err);
+            if (!(err instanceof HttpError && err.status === 503 && /admission_unavailable/.test(err.message))) throw refused10(err);
             await sleep(pollMs(ctx, 1e3));
           }
         }
@@ -27447,7 +27771,7 @@ var init_agental = __esm({
         try {
           await http(box42(ctx, id2, "/start"), { method: "POST", headers: auth64(ctx) });
         } catch (err) {
-          throw refused9(err);
+          throw refused10(err);
         }
         for (let i = 0; i < 180; i++) {
           const s2 = await httpJson(box42(ctx, id2), { headers: auth64(ctx) });
@@ -27529,7 +27853,7 @@ async function run6(ctx, id2, command, o = {}) {
     timeoutMs: (timeout + 30) * 1e3
   });
 }
-var ID5, base67, auth65, box43, refused10, rayrunProvider;
+var ID5, base67, auth65, box43, refused11, rayrunProvider;
 var init_rayrun = __esm({
   "../src/providers/rayrun.ts"() {
     "use strict";
@@ -27540,7 +27864,7 @@ var init_rayrun = __esm({
     base67 = (ctx) => String(ctx.env["RAYRUN_API_URL"] ?? "https://api.rayrunos.com/v1").replace(/\/+$/, "");
     auth65 = (ctx) => ({ authorization: `Bearer ${ctx.env["RAYRUN_TOKEN"]}` });
     box43 = (ctx, id2, path = "") => `${base67(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
-    refused10 = refusals(ID5, [{ status: 403, body: /insufficient_balance|arrears/, kind: "quota", why: "balance used up" }]);
+    refused11 = refusals(ID5, [{ status: 403, body: /insufficient_balance|arrears/, kind: "quota", why: "balance used up" }]);
     rayrunProvider = defineProvider({
       info: {
         id: ID5,
@@ -27580,7 +27904,7 @@ var init_rayrun = __esm({
             timeoutMs: 12e4
           });
         } catch (err) {
-          if (!(err instanceof HttpError && err.status === 409 && /name_conflict/.test(err.message))) throw refused10(err);
+          if (!(err instanceof HttpError && err.status === 409 && /name_conflict/.test(err.message))) throw refused11(err);
           const label2 = spec2.metadata["sandboxrouting.id"];
           const q = label2 ? `?label=${encodeURIComponent(`sandboxrouting.id=${label2}`)}` : "";
           const found = (await httpJson(`${base67(ctx)}/sandboxes${q}`, { headers: auth65(ctx) })).sandboxes.find(
@@ -27626,7 +27950,7 @@ var init_rayrun = __esm({
         try {
           await http(box43(ctx, id2, "/resume"), { method: "POST", headers: auth65(ctx) });
         } catch (err) {
-          throw refused10(err);
+          throw refused11(err);
         }
       },
       async kill(id2, ctx) {
@@ -28012,7 +28336,7 @@ async function run7(ctx, routerId, body2, timeoutMs) {
     return (await send4()).data;
   }
 }
-var CYQLE_PLANS, override, regionBase, auth68, session3, routerIdOf, refused11, cyqleProvider;
+var CYQLE_PLANS, override, regionBase, auth68, session3, routerIdOf, refused12, cyqleProvider;
 var init_cyqle = __esm({
   "../src/providers/cyqle.ts"() {
     "use strict";
@@ -28033,7 +28357,7 @@ var init_cyqle = __esm({
       return `${url6}/sessions/${encodeURIComponent(id2)}${path}`;
     };
     routerIdOf = (s2) => s2.region ? `${s2.region}:${s2.id}` : s2.id;
-    refused11 = refusals("cyqle", [
+    refused12 = refusals("cyqle", [
       { status: 429, body: /DAILY_LIMIT_EXCEEDED|SUBSCRIPTION_EXPIRED/, kind: "quota", why: "the plan's allowance is used up" }
     ]);
     cyqleProvider = defineProvider({
@@ -28066,7 +28390,7 @@ var init_cyqle = __esm({
         try {
           created = (await httpJson(`${regionBase(ctx, spec2.region)}/sessions`, { headers: auth68(ctx), body: { slotId, snapshotId: spec2.nativeTemplate } })).data;
         } catch (err) {
-          throw refused11(err);
+          throw refused12(err);
         }
         const id2 = routerIdOf(created);
         try {
@@ -28279,7 +28603,7 @@ async function auth70(ctx) {
   });
   return { authorization: `Bearer ${token5}` };
 }
-var control2, compute, box46, sessions3, refused12, isloProvider;
+var control2, compute, box46, sessions3, refused13, isloProvider;
 var init_islo = __esm({
   "../src/providers/islo.ts"() {
     "use strict";
@@ -28290,7 +28614,7 @@ var init_islo = __esm({
     compute = (ctx) => String(ctx.env["ISLO_COMPUTE_URL"] ?? "https://ca.compute.islo.dev").replace(/\/+$/, "");
     box46 = (ctx, name2, path = "") => `${compute(ctx)}/sandboxes/${encodeURIComponent(name2)}${path}`;
     sessions3 = grantCache();
-    refused12 = refusals("islo", [
+    refused13 = refusals("islo", [
       { status: 400, body: /BILLING_NOT_ALLOWED/, kind: "quota", why: "billing refused" },
       { status: 400, body: /RATE_LIMITED/, kind: "rate_limit" },
       { status: 409, body: /RATE_LIMITED/, kind: "rate_limit" },
@@ -28337,7 +28661,7 @@ var init_islo = __esm({
         } catch (err) {
           if (err instanceof HttpError && err.status === 409 && /SANDBOX_ALREADY_EXISTS/.test(err.message)) {
             s2 = await httpJson(box46(ctx, name2), { headers: headers9 });
-          } else throw refused12(err);
+          } else throw refused13(err);
         }
         try {
           for (let i = 0; i < 300 && s2.status !== "running"; i++) {
@@ -28387,7 +28711,7 @@ var init_islo = __esm({
         try {
           await http(box46(ctx, id2, "/resume"), { method: "POST", headers: await auth70(ctx) });
         } catch (err) {
-          throw refused12(err);
+          throw refused13(err);
         }
       },
       async kill(id2, ctx) {
@@ -28683,7 +29007,7 @@ function relPath(path) {
   }
   return path;
 }
-var base73, auth72, sbx, refused13, ENV_NAME2, offstageProvider;
+var base73, auth72, sbx, refused14, ENV_NAME2, offstageProvider;
 var init_offstage = __esm({
   "../src/providers/offstage.ts"() {
     "use strict";
@@ -28693,7 +29017,7 @@ var init_offstage = __esm({
     base73 = (ctx) => String(ctx.env["OFFSTAGE_API_URL"] ?? "https://api.offstage.cloud/v1").replace(/\/+$/, "");
     auth72 = (ctx) => ({ authorization: `Bearer ${ctx.env["OFFSTAGE_API_KEY"]}` });
     sbx = (ctx, id2, path = "") => `${base73(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
-    refused13 = refusals("offstage", [{ status: 409, body: /no-capacity|gui-paused/, kind: "rate_limit", why: "no Mac slot free" }]);
+    refused14 = refusals("offstage", [{ status: 409, body: /no-capacity|gui-paused/, kind: "rate_limit", why: "no Mac slot free" }]);
     ENV_NAME2 = /^[A-Z_][A-Z0-9_]*$/;
     offstageProvider = defineProvider({
       info: {
@@ -28728,7 +29052,7 @@ var init_offstage = __esm({
             body: { session: String(ctx.options["session"] ?? "headless"), timeoutMs, idleTimeoutMs: timeoutMs }
           });
         } catch (err) {
-          throw refused13(err);
+          throw refused14(err);
         }
         try {
           for (let i = 0; i < 1e3 && s2.state === "pending"; i++) {
@@ -29151,7 +29475,7 @@ var init_providers = __esm({
 });
 
 // ../src/report/outbox.ts
-import { mkdir as mkdir5, open as open3, readFile as readFile9, rename as rename4, rm as rm6, stat as stat2, writeFile as writeFile6 } from "node:fs/promises";
+import { mkdir as mkdir5, open as open3, readFile as readFile10, rename as rename4, rm as rm6, stat as stat2, writeFile as writeFile6 } from "node:fs/promises";
 import { dirname as dirname5 } from "node:path";
 import { randomBytes as randomBytes12 } from "node:crypto";
 function parse(raw) {
@@ -29197,7 +29521,7 @@ var init_outbox = __esm({
       async read() {
         let raw;
         try {
-          raw = await readFile9(this.path, "utf8");
+          raw = await readFile10(this.path, "utf8");
         } catch (err) {
           if (err.code === "ENOENT") return newOutbox();
           throw err;
@@ -29890,6 +30214,15 @@ function preparedApplied(applied) {
   }
   return out2;
 }
+function grantTemplates(before2, after2, token5, bindings) {
+  const names = new Set(bindings.map((b) => b.name));
+  const out2 = {};
+  for (const [k, v] of Object.entries(after2)) {
+    if (names.has(k) || before2[k] === v) continue;
+    out2[k] = v.split(token5).join(GRANT_MARK);
+  }
+  return Object.keys(out2).length ? out2 : void 0;
+}
 function withExecEnv(sbx2, env) {
   if (!env) return sbx2;
   const wrapped = Object.create(sbx2);
@@ -29934,7 +30267,7 @@ async function createRouter(opts = {}) {
   });
   return router2;
 }
-var ROUTER_METADATA_PREFIX, OWNER_KEY, IDEMPOTENCY_KEY, SECRETS_KEY, SECRET_PROTECTION_KEY, BROKER_KEY, ENVIRONMENT_KEY, PURPOSE_KEY, GRANT_SLACK_MS, IDEMPOTENCY_WINDOW_MS, IDEMPOTENCY_KEY_SHAPE, DAY3, until, errText, LEDGER_ID_LENGTH, SandboxRouter;
+var ROUTER_METADATA_PREFIX, OWNER_KEY, IDEMPOTENCY_KEY, SECRETS_KEY, SECRET_PROTECTION_KEY, BROKER_KEY, ENVIRONMENT_KEY, PURPOSE_KEY, GRANT_SLACK_MS, IDEMPOTENCY_WINDOW_MS, IDEMPOTENCY_KEY_SHAPE, DAY4, until, errText, LEDGER_ID_LENGTH, GRANT_MARK, CREDENTIAL_RETRY_MS, SandboxRouter;
 var init_router = __esm({
   "../src/core/router.ts"() {
     "use strict";
@@ -29967,6 +30300,7 @@ var init_router = __esm({
     init_image();
     init_presets();
     init_check();
+    init_checks();
     init_schema();
     init_bringup();
     init_store();
@@ -29983,10 +30317,12 @@ var init_router = __esm({
     GRANT_SLACK_MS = 6e4;
     IDEMPOTENCY_WINDOW_MS = 24 * 36e5;
     IDEMPOTENCY_KEY_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
-    DAY3 = 864e5;
+    DAY4 = 864e5;
     until = (t) => t === void 0 ? {} : { until: t };
     errText = (err) => err instanceof Error ? err.message : String(err);
     LEDGER_ID_LENGTH = 8;
+    GRANT_MARK = "{grant}";
+    CREDENTIAL_RETRY_MS = 3e4;
     SandboxRouter = class {
       config;
       ledger;
@@ -30018,6 +30354,11 @@ var init_router = __esm({
        * router adds to every command. In this process's memory only; the record keeps them unresolved.
        */
       execEnvs = /* @__PURE__ */ new Map();
+      /**
+       * Per box whose grant-bearing variables couldn't be rebuilt on reconnect: why, and whether (and
+       * when) to ask the broker again. Warned about once per box in this process.
+       */
+      grantProblems = /* @__PURE__ */ new Map();
       /** `environments.prepare` when config leaves it unset. */
       prepareDefault;
       /** Who holds the leases on builds this router runs. */
@@ -30036,7 +30377,7 @@ var init_router = __esm({
         for (const k of Object.keys(this.stamp)) {
           if (k.startsWith(ROUTER_METADATA_PREFIX)) throw new Error(`stamp key ${k} is in the router's own namespace`);
         }
-        this.compactAfterMs = (opts.compactAfterDays ?? 62) * DAY3;
+        this.compactAfterMs = (opts.compactAfterDays ?? 62) * DAY4;
         const sc = this.config.secrets;
         this.secrets = opts.secrets ?? new Secrets({
           resolver: onePasswordResolver(sc.onepassword, this.env, packageVersion),
@@ -30114,8 +30455,73 @@ var init_router = __esm({
           prepare: (environment, opts = {}) => this.prepareEnvironment(environment, opts),
           builds: (environment) => this.environmentBuilds(environment),
           runBuilds: (opts = {}) => this.runBuilds(opts),
-          check: (environment, opts = {}) => checkEnvironment(this, environment, opts)
+          check: (environment, opts = {}) => checkEnvironment(this, environment, opts),
+          checks: async (opts = {}) => latestChecks(await this.ledger.read(), opts),
+          runScheduledChecks: (opts = {}) => this.runScheduledChecks(opts)
         };
+      }
+      /** For check.ts only: the environment's plan with recorded check results left out, so a downgraded provider can be checked again. */
+      planForCheck(environment, spec2) {
+        return this.planEnvironment(environment, spec2, true);
+      }
+      /** For check.ts only: a box made the way a check makes it (see `BoxPurpose.check`). */
+      createForCheck(spec2) {
+        return this.createBox({ ...spec2, metadata: { ...spec2.metadata, [PURPOSE_KEY]: "check" } }, {}, { check: true });
+      }
+      /** For check.ts only: records what a check found on one provider (environments/checks.ts). */
+      async recordCheckResult(records) {
+        if (!records.length) return;
+        await this.ledger.update((data3) => recordCheck(data3, records, this.now(), this.config.environments.checks.maxAgeDays));
+      }
+      async runScheduledChecks(opts) {
+        const startedAt = this.now();
+        const report = { ran: [], passed: 0, failed: 0, deferred: 0, errors: [] };
+        const schedule = this.config.environments.checks.schedule;
+        if (!schedule.length) return report;
+        const data3 = await this.ledger.read();
+        const due = /* @__PURE__ */ new Map();
+        for (const entry of schedule) {
+          let name2;
+          let providers = entry.providers;
+          try {
+            name2 = (await this.lookupEnvironment(entry.environment)).name;
+            providers ??= (await this.planEnvironment(entry.environment, {}, true)).route.ordered.map((e) => e.provider);
+          } catch (err) {
+            report.errors.push({ environment: entry.environment, error: errText(err) });
+            continue;
+          }
+          for (const provider of providers) {
+            const d = checkDue(data3, name2, provider, entry.everyHours, startedAt);
+            const key4 = `${name2}/${provider}`;
+            const prev = due.get(key4);
+            if (d.due && (!prev || prev.everyHours > entry.everyHours)) due.set(key4, { environment: entry.environment, provider, everyHours: entry.everyHours, overdueMs: d.overdueMs });
+          }
+        }
+        const order = [...due.values()].sort((a, b) => b.overdueMs - a.overdueMs || a.provider.localeCompare(b.provider));
+        const budgetMs = opts.budgetMs ?? Number.POSITIVE_INFINITY;
+        const max = opts.maxProviders ?? Number.POSITIVE_INFINITY;
+        for (const d of order) {
+          if (report.ran.length >= max || this.now() - startedAt >= budgetMs) {
+            report.deferred++;
+            continue;
+          }
+          const fresh2 = await this.ledger.read();
+          const name2 = (await this.lookupEnvironment(d.environment).catch(() => void 0))?.name;
+          if (!name2 || !checkDue(fresh2, name2, d.provider, d.everyHours, this.now()).due) continue;
+          let r;
+          try {
+            r = await checkEnvironment(this, d.environment, { ...opts.check, providers: [d.provider] });
+          } catch (err) {
+            report.errors.push({ environment: d.environment, error: errText(err) });
+            continue;
+          }
+          const p = r.providers[0];
+          if (!p) continue;
+          report.ran.push({ environment: r.name, version: r.version, provider: p.provider, status: p.status, passed: p.passed, failed: p.failed, ...p.reason ? { reason: p.reason } : {} });
+          if (p.status === "failed" || p.failed > 0) report.failed++;
+          else if (p.status === "checked") report.passed++;
+        }
+        return report;
       }
       writableStore() {
         if (!isWritable(this.environmentStore)) throw new SandboxRouterError("unsupported", "this router's environments can't be written to");
@@ -30129,11 +30535,11 @@ var init_router = __esm({
       get prepareMode() {
         return this.config.environments.prepare ?? this.prepareDefault;
       }
-      async planEnvironment(environment, spec2) {
+      async planEnvironment(environment, spec2, ignoreChecks = false) {
         const resolved = await this.resolveRequest({ ...spec2, environment });
         const applied = resolved.environment;
         const data3 = await this.ledger.read();
-        const route = this.planWith(data3, resolved);
+        const route = this.planWith(data3, resolved, ignoreChecks);
         const skipped = new Map(route.skipped.map((s2) => [s2.provider, s2.reason]));
         const now = this.now();
         const ctx = this.environmentCaps();
@@ -30144,8 +30550,11 @@ var init_router = __esm({
           providers: this.providers().map((a) => {
             const reason = skipped.get(a.info.id);
             const build = preparedBuild(data3, resolved, a, now);
-            const plan3 = environmentPlan(resolved, a, { ...ctx, ...build?.ref ? { prepared: build.ref } : {} });
-            return { provider: a.info.id, plan: plan3, ...reason === void 0 ? {} : { skipped: reason } };
+            const maxAgeDays = this.config.environments.checks.maxAgeDays;
+            const checks = ignoreChecks ? {} : checkContext(data3, a.info.id, now, maxAgeDays);
+            const plan3 = environmentPlan(resolved, a, { ...ctx, ...checks, ...build?.ref ? { prepared: build.ref } : {} });
+            const lastCheck = lastCheckOf(data3, a.info.id, now, maxAgeDays);
+            return { provider: a.info.id, plan: plan3, ...reason === void 0 ? {} : { skipped: reason }, ...lastCheck ? { lastCheck } : {} };
           }),
           route
         };
@@ -30297,15 +30706,19 @@ var init_router = __esm({
         return networkSteps(spec2.network, adapter, this.environmentCaps(), prepared ? void 0 : spec2.environment?.setup?.network);
       }
       /** How `adapter` would carry `spec`'s brokered secrets (routing already checked it can). */
-      secretPlan(spec2, adapter) {
+      secretPlan(spec2, adapter, data3) {
         const bindings = spec2.secretBindings;
         if (!bindings?.length) return void 0;
         const min = spec2.minSecretProtection ?? this.config.secrets.broker.minProtection;
         const override2 = this.config.providers[adapter.info.id]?.secretProtection;
+        const seal2 = SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed;
+        const checks = data3 ? checkContext(data3, adapter.info.id, this.now(), this.config.environments.checks.maxAgeDays) : {};
+        const failed3 = checks.secretChecks?.[adapter.info.id];
         const sp = planSecrets(adapter, bindings, {
           ...this.secretCaps(),
-          seal: SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed,
-          networkReach: networkLeavesBox(spec2.network, spec2.environment?.setup?.network),
+          seal: seal2,
+          confinement: secretConfinement(spec2.network, adapter, { ...this.environmentCaps(), ...checks }, spec2.environment?.setup?.network, bindings.flatMap((b) => b.hosts), seal2),
+          ...failed3 ? { checkFailure: secretFailureText(failed3) } : {},
           ...override2 ? { override: override2 } : {}
         });
         if ("reason" in sp) throw new SandboxRouterError("invalid", `${adapter.info.id}: ${sp.reason}`);
@@ -30340,9 +30753,11 @@ var init_router = __esm({
       /**
        * Puts brokered secrets in a provider's spec: each variable holds its placeholder; native ones
        * go to the adapter resolved, gateway ones get a grant on the broker and their base-URL
-       * variable pointing at it. Returns whether a grant was made (so a failed create revokes it).
+       * variable pointing at it. Returns the grant's token when one was made (so a failed create
+       * revokes it, and a box that takes its variables per command records where the token goes).
+       * `readable`: the broker keeps the token so a process that reconnects can read it back.
        */
-      async applySecrets(spec2, bindings, sp, id2, values2, proxy2) {
+      async applySecrets(spec2, bindings, sp, id2, values2, proxy2, readable = false) {
         const env = { ...spec2.env };
         const native = [];
         const gateway3 = [];
@@ -30354,7 +30769,7 @@ var init_router = __esm({
           } else gateway3.push(b);
         }
         if (native.length) spec2.nativeSecrets = native;
-        let granted = false;
+        let granted;
         if (gateway3.length || proxy2) {
           const broker = this.broker;
           const byRouter = !broker.resolves || this.config.secrets.broker.resolve === "router";
@@ -30371,9 +30786,10 @@ var init_router = __esm({
             id: id2,
             expiresAt: this.now() + spec2.timeoutSec * 1e3 + GRANT_SLACK_MS,
             secrets,
-            ...proxy2 ? { network: toWireNetwork(proxy2.network), proxy: true } : {}
+            ...proxy2 ? { network: toWireNetwork(proxy2.network), proxy: true } : {},
+            ...readable ? { readable: true } : {}
           });
-          granted = true;
+          granted = token5;
           for (const b of gateway3) env[b.baseUrlEnv] = `${broker.url}/g/${token5}/${b.name}${b.baseUrlPath}`;
           if (proxy2) {
             const u = new URL(proxy2.info.url);
@@ -30420,7 +30836,7 @@ var init_router = __esm({
         const data3 = await this.ledger.read();
         return this.planWith(data3, resolved);
       }
-      policyInput(data3, spec2) {
+      policyInput(data3, spec2, ignoreChecks = false) {
         const sized = { ...spec2, cpu: spec2.cpu || 2, memoryMiB: spec2.memoryMiB || 2048 };
         return {
           adapters: this.providers(),
@@ -30432,11 +30848,12 @@ var init_router = __esm({
           ctxFor: (a) => this.ctxFor(a),
           reported: Object.fromEntries([...this.usageCache].map(([k, v]) => [k, v.usage])),
           secretCaps: this.secretCaps(),
-          environmentCaps: this.environmentCaps()
+          environmentCaps: this.environmentCaps(),
+          ...ignoreChecks ? { ignoreChecks } : {}
         };
       }
-      planWith(data3, spec2) {
-        return plan({ ...this.policyInput(data3, spec2), strategy: this.strategyFor(spec2) });
+      planWith(data3, spec2, ignoreChecks = false) {
+        return plan({ ...this.policyInput(data3, spec2, ignoreChecks), strategy: this.strategyFor(spec2) });
       }
       async create(spec2 = {}, opts = {}) {
         return this.createBox(spec2, opts, {});
@@ -30455,7 +30872,7 @@ var init_router = __esm({
           const reused = this.reuse(snapshot, key4);
           if (reused) return reused;
         }
-        const first = this.planWith(snapshot, resolved);
+        const first = this.planWith(snapshot, resolved, purpose.check === true);
         const attempts = first.skipped.map((s2) => ({ provider: s2.provider, outcome: "skipped", detail: s2.reason, ...until(s2.until) }));
         const keep = this.config.routing.healthSamples;
         const unresolved = { env: { ...resolved.env }, ...resolved.envFrom?.length ? { envFrom: resolved.envFrom } : {} };
@@ -30483,7 +30900,7 @@ var init_router = __esm({
         for (const entry of first.ordered) {
           const adapter = this.adapter(entry.provider);
           const id2 = newSandboxId();
-          const sp = this.secretPlan(resolved, adapter);
+          const sp = this.secretPlan(resolved, adapter, purpose.check ? void 0 : snapshot);
           const forProvider = this.resolveFor(resolved, adapter, id2, sp);
           const recordExecEnv = adapter.info.envAtCreate === false ? this.execEnvRecord(unresolved, bindings) : void 0;
           let startRef;
@@ -30503,8 +30920,13 @@ var init_router = __esm({
               const live = Object.values(data3.sandboxes).filter((r) => isLive(r, now)).length;
               if (live >= this.maxLive) throw new SandboxRouterError("quota", `${live} sandboxes are live, and this account may have at most ${this.maxLive} at once; kill one first`);
             }
-            const again = eligibility(this.policyInput(data3, resolved), entry.provider);
+            const again = eligibility(this.policyInput(data3, resolved, purpose.check === true), entry.provider);
             if (!again.ok) return again;
+            if (purpose.check) {
+              const now = this.now();
+              const busy = Object.values(data3.sandboxes).find((r) => r.provider === entry.provider && r.metadata[PURPOSE_KEY] === "check" && isLive(r, now));
+              if (busy) return { reason: `a check is already running on ${entry.provider} (sandbox ${busy.id})` };
+            }
             const problem2 = billingProblem(again.candidate, entry.billing);
             if (problem2) return { reason: `planned as ${entry.billing}, but ${problem2}`, until: this.now() };
             if (resolved.environment) {
@@ -30550,6 +30972,7 @@ var init_router = __esm({
           delete forProvider.compiledNetwork;
           if (net2.create) forProvider.compiledNetwork = net2.create;
           let granted = false;
+          let grantEnv;
           let proxyInfo;
           if (sp || net2.proxy) {
             try {
@@ -30557,7 +30980,19 @@ var init_router = __esm({
                 if (!this.broker?.proxyInfo) throw new SandboxRouterError("invalid", "the broker can't say where its forward proxy is");
                 proxyInfo = await this.broker.proxyInfo();
               }
-              granted = await this.applySecrets(forProvider, bindings, sp, id2, values2, proxyInfo && net2.proxy ? { network: net2.proxy.initial, info: proxyInfo, reachAt: net2.proxy.reachAt } : void 0);
+              const perExec = adapter.info.envAtCreate === false && !purpose.build;
+              const before2 = forProvider.env;
+              const token5 = await this.applySecrets(
+                forProvider,
+                bindings,
+                sp,
+                id2,
+                values2,
+                proxyInfo && net2.proxy ? { network: net2.proxy.initial, info: proxyInfo, reachAt: net2.proxy.reachAt } : void 0,
+                perExec && Boolean(this.broker?.credential)
+              );
+              granted = token5 !== void 0;
+              if (token5 !== void 0 && perExec) grantEnv = grantTemplates(before2, forProvider.env, token5, bindings);
             } catch (err) {
               await this.ledger.update((data3) => {
                 const rec = data3.sandboxes[id2];
@@ -30640,7 +31075,7 @@ var init_router = __esm({
                 const now = this.now();
                 data3.sandboxes[id2] = transition(
                   rec,
-                  { type: "created", providerSandboxId: made.providerSandboxId, timeoutSec: forProvider.timeoutSec, cpu: made.cpu, memoryMiB: made.memoryMiB },
+                  { type: "created", providerSandboxId: made.providerSandboxId, timeoutSec: forProvider.timeoutSec, cpu: made.cpu, memoryMiB: made.memoryMiB, ...grantEnv ? { grantEnv } : {} },
                   now
                 );
                 recordHealth(data3, entry.provider, { at: new Date(now).toISOString(), op: "create", ok: true, ms: Math.max(0, now - started) }, keep);
@@ -30672,7 +31107,7 @@ var init_router = __esm({
               if (lifetimeSec > requestedSec) await this.restoreLifetime(adapter, id2, made.providerSandboxId, requestedSec);
             }
             attempts.push({ provider: entry.provider, outcome: "created", detail: entry.lane, lane: entry.lane, billing: entry.billing });
-            if (!baked && !purpose.build && !purpose.verify && resolved.environment && this.prepareMode === "lazy") await this.queueLazy(resolved, adapter);
+            if (!baked && !purpose.build && !purpose.verify && !purpose.check && resolved.environment && this.prepareMode === "lazy") await this.queueLazy(resolved, adapter);
             return new Sandbox(this, id2, entry.provider, made.providerSandboxId, attempts, false, environment);
           }
           const error2 = `created ${made.providerSandboxId}, but ${problem}`;
@@ -30685,8 +31120,8 @@ var init_router = __esm({
       /**
        * What the record of a box on a provider that takes no variables at create keeps of them: the
        * request's variables and envFrom as given, plus brokered placeholders (not secret). Not the
-       * broker's base URLs: they carry the grant's token, so a box reached from another process has
-       * its brokered variables' placeholders but not the URLs that use them.
+       * grant's token: the variables that carry it (gateway base URLs, the proxy URL) are recorded by
+       * `created` with the token written as `{grant}` (`grantTemplates`), and filled in from the broker.
        */
       execEnvRecord(unresolved, bindings) {
         const env = { ...unresolved.env };
@@ -30697,7 +31132,15 @@ var init_router = __esm({
       /**
        * The variables to add to every command in a box on a provider that takes none at create:
        * this process's own copy when it made the box, else the record's, references read again (and
-       * checked against the allow list, as at create). Undefined for every other provider.
+       * checked against the allow list, as at create), and the grant-bearing ones rebuilt with the
+       * grant's credential read from the broker (`BrokerClient.credential`). Undefined for every other
+       * provider.
+       *
+       * When the credential can't be had (the grant was revoked or has expired, the broker can't be
+       * reached or can't read credentials back), commands still run, without the variables that need
+       * it: a process warning says so once per box, and `grantProblem` (and `connect`'s `warnings`)
+       * give the reason. A broker that couldn't be reached is asked again after 30 seconds; a refusal
+       * stands.
        */
       async execEnvFor(id2, provider) {
         if (this.adapters.get(provider)?.info.envAtCreate !== false) return void 0;
@@ -30708,9 +31151,48 @@ var init_router = __esm({
           this.execEnvs.set(id2, {});
           return void 0;
         }
-        const env = hasSecretRefs(src.env) || src.envFrom?.length ? await this.secrets.callerEnv(src.env, src.envFrom) : src.env;
+        const base74 = hasSecretRefs(src.env) || src.envFrom?.length ? await this.secrets.callerEnv(src.env, src.envFrom) : src.env;
+        if (!src.grant) {
+          this.execEnvs.set(id2, base74);
+          return base74;
+        }
+        const held3 = this.grantProblems.get(id2);
+        let token5;
+        let problem = held3 && (held3.retryAt === void 0 || held3.retryAt > this.now()) ? held3.problem : void 0;
+        if (problem === void 0) {
+          try {
+            if (!this.broker) throw new SandboxRouterError("invalid", this.brokerProblem ? `no broker: ${this.brokerProblem}` : "no broker is configured (secrets.broker.url)");
+            if (!this.broker.credential) throw new SandboxRouterError("invalid", "this router's broker can't read a grant's credential back");
+            token5 = (await this.broker.credential(id2)).token;
+          } catch (err) {
+            const e = classify(err, "broker");
+            problem = e.message.replace(/^broker: /, "");
+            this.grantProblems.set(id2, { problem, ...e.kind === "transient" || e.kind === "rate_limit" ? { retryAt: this.now() + CREDENTIAL_RETRY_MS } : {} });
+            if (!held3) {
+              const names = Object.entries(src.grant).filter(([, v]) => v.includes(GRANT_MARK)).map(([k]) => k);
+              process.emitWarning(`sandboxrouting: ${id2}: commands run without ${names.join(", ")}, which carry its broker grant: ${problem}`);
+            }
+          }
+        }
+        const env = { ...base74 };
+        for (const [k, v] of Object.entries(src.grant)) {
+          if (!v.includes(GRANT_MARK)) env[k] = v;
+          else if (token5 !== void 0) env[k] = v.split(GRANT_MARK).join(token5);
+        }
+        if (token5 === void 0) {
+          if (this.grantProblems.get(id2)?.retryAt === void 0) this.execEnvs.set(id2, env);
+          return env;
+        }
+        this.grantProblems.delete(id2);
         this.execEnvs.set(id2, env);
         return env;
+      }
+      /**
+       * Why a box's grant-bearing variables are missing from its commands in this process (see
+       * `execEnvFor`), or undefined when they aren't.
+       */
+      grantProblem(id2) {
+        return this.grantProblems.get(id2)?.problem;
       }
       // ------------------------------------------------------------------ preparation
       /** A build's target: a provider, or the image tier's pseudo-provider. */
@@ -31285,7 +31767,13 @@ ${err.logTail}` : "";
           if (rec.state === "creating") throw new SandboxRouterError("invalid", `${id2} is still being created`);
           if (inBringUp(rec)) throw new SandboxRouterError("invalid", `${id2} is still being set up (environment ${rec.environment.name})`);
           if (!rec.providerSandboxId) throw new SandboxRouterError("not_found", `${id2} never started (${rec.state})`);
-          return new Sandbox(this, id2, rec.provider, rec.providerSandboxId, [], false, rec.environment);
+          const sbx2 = new Sandbox(this, id2, rec.provider, rec.providerSandboxId, [], false, rec.environment);
+          if (rec.execEnv?.grant && isLive(rec, this.now()) && this.adapters.get(rec.provider)?.info.envAtCreate === false) {
+            await this.execEnvFor(id2, rec.provider);
+            const problem = this.grantProblem(id2);
+            if (problem) sbx2.warnings.push(`commands run without the variables that carry its broker grant (${Object.keys(rec.execEnv.grant).filter((k) => rec.execEnv.grant[k].includes(GRANT_MARK)).join(", ")}): ${problem}`);
+          }
+          return sbx2;
         }
         const sep2 = id2.indexOf(":");
         if (sep2 > 0) {
@@ -31371,7 +31859,8 @@ ${err.logTail}` : "";
         const eg = adapter.info.egress;
         if (!eg?.liveUpdate || !adapter.setNetwork) throw new SandboxRouterError("unsupported", `${rec.provider} can't change a running box's network`, rec.provider);
         if (eg.liveUpdate === "unconfirmed") throw new SandboxRouterError("unsupported", `${rec.provider} can't confirm a running box's new network (its API doesn't read the policy back), so the router won't say the box has it`, rec.provider);
-        const facet = networkFacet(restricts(policy) ? policy : void 0, adapter, this.environmentCaps());
+        const checks = checkContext(await this.ledger.read(), rec.provider, this.now(), this.config.environments.checks.maxAgeDays);
+        const facet = networkFacet(restricts(policy) ? policy : void 0, adapter, { ...this.environmentCaps(), ...checks });
         if ("problem" in facet) throw new SandboxRouterError("invalid", `${rec.provider} can't take that network: ${facet.problem}`, rec.provider);
         if (facet.enforcement === "advisory" || facet.enforcement === "router" && eg.control !== "force-proxy" || this.config.providers[rec.provider]?.network?.declared) {
           throw new SandboxRouterError("unsupported", `${rec.provider} would enforce that network through ${facet.via ?? facet.enforcement}, which a live switch can't change`, rec.provider);
@@ -31462,6 +31951,7 @@ ${err.logTail}` : "";
       /** Records a kill: a running or paused sandbox becomes stopped ("killed"); any other stays as it is. */
       async recordKill(id2) {
         this.execEnvs.delete(id2);
+        this.grantProblems.delete(id2);
         const rec = await this.ledger.update((data3) => {
           const rec2 = data3.sandboxes[id2];
           if (rec2?.state === "running" || rec2?.state === "paused") data3.sandboxes[id2] = transition(rec2, { type: "stopped", reason: "killed" }, this.now());
@@ -31536,6 +32026,7 @@ ${err.logTail}` : "";
        */
       async markGone(id2) {
         this.execEnvs.delete(id2);
+        this.grantProblems.delete(id2);
         await this.ledger.update((data3) => {
           const rec = data3.sandboxes[id2];
           if (!rec || rec.state === "creating" || rec.state === "stopped" || rec.state === "failed") return;
@@ -32335,6 +32826,11 @@ async function handleRequest(router2, req, res, opts = {}) {
       if (!withJobs) return send2(res, 200, { sandboxes });
       return send2(res, 200, { sandboxes, jobs: await jobs().sweep({ resumeOrphans: true }) });
     }
+    if (resource === "environments" && id2 === "checks" && !sub && method === "GET") {
+      const provider = url6.searchParams.get("provider");
+      const environment = url6.searchParams.get("environment");
+      return send2(res, 200, await router2.environments.checks({ ...provider ? { provider } : {}, ...environment ? { environment } : {} }));
+    }
     if (resource === "environments" && id2 && !subsub && (sub === "builds" || sub === "prepare")) {
       if (sub === "builds" && method === "GET") return send2(res, 200, await router2.environments.builds(id2));
       if (sub === "prepare" && method === "POST") {
@@ -32648,7 +33144,7 @@ __export(ca_exports, {
   loadOrCreateCa: () => loadOrCreateCa
 });
 import { createHash as createHash20, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes as randomBytes15, sign, X509Certificate } from "node:crypto";
-import { chmod, mkdir as mkdir6, readFile as readFile12, writeFile as writeFile8 } from "node:fs/promises";
+import { chmod, mkdir as mkdir6, readFile as readFile13, writeFile as writeFile8 } from "node:fs/promises";
 import { isIP as isIP2 } from "node:net";
 import { join as join14 } from "node:path";
 function len(n) {
@@ -32752,7 +33248,7 @@ async function loadOrCreateCa(dir) {
   const certPath = join14(dir, "ca.crt");
   const keyPath = join14(dir, "ca.key");
   try {
-    const [cert, key4] = await Promise.all([readFile12(certPath, "utf8"), readFile12(keyPath, "utf8")]);
+    const [cert, key4] = await Promise.all([readFile13(certPath, "utf8"), readFile13(keyPath, "utf8")]);
     return { cert, key: key4 };
   } catch (err) {
     if (err.code !== "ENOENT") throw err;
@@ -32948,11 +33444,11 @@ var init_proxy = __esm({
        * policy as it is now: a policy replaced while `decide` was resolving the name applies here.
        * Answers false (nothing kept) when that policy refuses it.
        */
-      track(grant2, host, port2, address2, cut, closed) {
+      track(grant2, host, port2, address2, cut2, closed) {
         if (!stillAllowed(grant2.network, host, port2, address2)) return false;
         let set2 = this.live.get(grant2.id);
         if (!set2) this.live.set(grant2.id, set2 = /* @__PURE__ */ new Set());
-        const entry = { grant: grant2, host, port: port2, address: address2, cut };
+        const entry = { grant: grant2, host, port: port2, address: address2, cut: cut2 };
         set2.add(entry);
         closed.once("close", () => {
           set2.delete(entry);
@@ -33155,6 +33651,12 @@ ${body2}`);
       async intercepted(req, res) {
         const t = this.tunnels.get(req.socket);
         if (!t) return sendJson(res, 400, { error: "not an intercepted tunnel" });
+        const path = req.url ?? "/";
+        if (!path.startsWith("/") && !(path === "*" && req.method === "OPTIONS")) {
+          this.refuse("an intercepted request must give a path, not an absolute URI", `${shown(t.host, t.port)} ${path.split("?")[0].slice(0, 200)}`, t.grant.id);
+          req.resume();
+          return sendJson(res, 400, { error: "send the request with a path (origin form): an absolute URI isn't forwarded here" });
+        }
         const bound = t.grant.secrets.filter((s2) => s2.hosts.includes(t.host));
         const injections = await Promise.all(bound.map(async (secret) => ({ secret, value: await t.grant.value(secret.name) })));
         const pinned = (_name, options, cb) => {
@@ -33162,7 +33664,6 @@ ${body2}`);
           if (options.all) cb(null, [{ address: t.address, family }]);
           else cb(null, t.address, family);
         };
-        const path = req.url ?? "/";
         const status2 = await forwardWithSecrets(req, res, t.host, injections, path, { lookup: pinned, port: t.port, ...this.opts.upstream ? { upstream: this.opts.upstream } : {} });
         for (const s2 of bound) this.opts.audit?.({ type: "request", id: t.grant.id, name: s2.name, host: t.host, method: req.method ?? "GET", path: path.split("?")[0], status: status2 });
       }
@@ -33191,6 +33692,7 @@ function checkGrant(req) {
   if (typeof req.id !== "string" || !ID9.test(req.id)) throw new BrokerError(400, "id must be 1 to 200 letters, digits, '.', '_', ':' or '-'");
   if (typeof req.expiresAt !== "number" || !Number.isFinite(req.expiresAt)) throw new BrokerError(400, "expiresAt must be a time in ms");
   if (req.proxy !== void 0 && typeof req.proxy !== "boolean") throw new BrokerError(400, "proxy must be true or false");
+  if (req.readable !== void 0 && typeof req.readable !== "boolean") throw new BrokerError(400, "readable must be true or false");
   if (req.network !== void 0) {
     const problem = wireNetworkProblem(req.network);
     if (problem) throw new BrokerError(400, problem);
@@ -33234,6 +33736,7 @@ var init_server = __esm({
   "../src/broker/server.ts"() {
     "use strict";
     init_types5();
+    init_errors2();
     init_gateway();
     init_ca();
     init_proxy();
@@ -33374,7 +33877,14 @@ var init_server = __esm({
         if (network && !this.forward) throw new BrokerError(400, "this broker doesn't run the forward proxy (start it with a CA)");
         this.revoke(req.id, true);
         const token5 = `sbr_gt_${randomBytes16(24).toString("base64url")}`;
-        const g = { id: req.id, tokenHash: hash(token5), expiresAt: req.expiresAt, secrets: new Map(req.secrets.map((s2) => [s2.name, s2])), ...network ? { network } : {} };
+        const g = {
+          id: req.id,
+          tokenHash: hash(token5),
+          expiresAt: req.expiresAt,
+          secrets: new Map(req.secrets.map((s2) => [s2.name, s2])),
+          ...network ? { network } : {},
+          ...req.readable ? { token: token5 } : {}
+        };
         this.grants.set(g.id, g);
         this.byToken.set(g.tokenHash, g.id);
         this.opts.audit?.({ type: "grant", id: g.id, names: [...g.secrets.keys()], expiresAt: g.expiresAt, ...network ? { network: network.mode, proxy: true } : {} });
@@ -33391,6 +33901,23 @@ var init_server = __esm({
         this.opts.audit?.({ type: "network", id: id2, mode: g.network.mode });
         this.forward?.recheck(id2);
         return true;
+      }
+      /**
+       * A live grant's box-side credential, for a router that reconnects to a box whose variables go
+       * with every command. Only a grant made `readable`; refused once it is revoked or past its
+       * deadline. One audit line either way, never the token.
+       */
+      credential(id2) {
+        const g = this.grants.get(id2);
+        const refuse = (status2, reason) => {
+          this.opts.audit?.({ type: "refused", reason, path: `/v1/grants/${id2}/credential`, id: id2 });
+          throw new BrokerError(status2, reason);
+        };
+        if (!g) return refuse(404, `no grant ${id2}: revoked, or never made`);
+        if (g.expiresAt <= this.now()) return refuse(410, `grant ${id2} has expired`);
+        if (!g.token) return refuse(409, `grant ${id2} wasn't made readable`);
+        this.opts.audit?.({ type: "credential", id: id2 });
+        return { id: id2, token: g.token, expiresAt: g.expiresAt };
       }
       extend(id2, expiresAt) {
         const g = this.grants.get(id2);
@@ -33454,6 +33981,8 @@ var init_server = __esm({
             const body2 = await readJson(req);
             return send3(res, 201, await this.grant(body2));
           }
+          const c = /^\/v1\/grants\/([^/?]+)\/credential$/.exec(path);
+          if (c && req.method === "GET") return send3(res, 200, this.credential(decodeURIComponent(c[1])));
           const m4 = /^\/v1\/grants\/([^/?]+)$/.exec(path);
           if (m4) {
             const id2 = decodeURIComponent(m4[1]);
@@ -33537,6 +34066,14 @@ var init_server = __esm({
       }
       async setNetwork(id2, network) {
         if (!this.broker.setNetwork(id2, network)) throw new BrokerError(404, `no grant ${id2}`);
+      }
+      async credential(id2) {
+        try {
+          return { token: this.broker.credential(id2).token };
+        } catch (err) {
+          if (err instanceof BrokerError) throw new SandboxRouterError("invalid", `broker: ${err.message}`);
+          throw err;
+        }
       }
     };
   }
@@ -34346,7 +34883,7 @@ var init_regexes = __esm({
 
 // ../node_modules/zod/v4/core/checks.js
 var $ZodCheck, numericOriginMap, $ZodCheckLessThan, $ZodCheckGreaterThan, $ZodCheckMultipleOf, $ZodCheckNumberFormat, $ZodCheckMaxLength, $ZodCheckMinLength, $ZodCheckLengthEquals, $ZodCheckStringFormat, $ZodCheckRegex, $ZodCheckLowerCase, $ZodCheckUpperCase, $ZodCheckIncludes, $ZodCheckStartsWith, $ZodCheckEndsWith, $ZodCheckOverwrite;
-var init_checks = __esm({
+var init_checks2 = __esm({
   "../node_modules/zod/v4/core/checks.js"() {
     init_core();
     init_regexes();
@@ -34982,7 +35519,7 @@ function handleRefineResult(result, payload, input, inst2) {
 var $ZodType, $ZodString, $ZodStringFormat, $ZodGUID, $ZodUUID, $ZodEmail, $ZodURL, $ZodEmoji, $ZodNanoID, $ZodCUID, $ZodCUID2, $ZodULID, $ZodXID, $ZodKSUID, $ZodISODateTime, $ZodISODate, $ZodISOTime, $ZodISODuration, $ZodIPv4, $ZodIPv6, $ZodCIDRv4, $ZodCIDRv6, $ZodBase64, $ZodBase64URL, $ZodE164, $ZodJWT, $ZodNumber, $ZodNumberFormat, $ZodBoolean, $ZodNull, $ZodUnknown, $ZodNever, $ZodArray, $ZodObject, $ZodUnion, $ZodDiscriminatedUnion, $ZodIntersection, $ZodRecord, $ZodEnum, $ZodLiteral, $ZodTransform, $ZodOptional, $ZodNullable, $ZodDefault, $ZodPrefault, $ZodNonOptional, $ZodCatch, $ZodPipe, $ZodReadonly, $ZodCustom;
 var init_schemas = __esm({
   "../node_modules/zod/v4/core/schemas.js"() {
-    init_checks();
+    init_checks2();
     init_core();
     init_doc();
     init_parse();
@@ -36664,7 +37201,7 @@ function _refine(Class2, fn, _params) {
 }
 var init_api = __esm({
   "../node_modules/zod/v4/core/api.js"() {
-    init_checks();
+    init_checks2();
     init_util3();
   }
 });
@@ -37462,7 +37999,7 @@ var init_core2 = __esm({
     init_parse();
     init_errors3();
     init_schemas();
-    init_checks();
+    init_checks2();
     init_versions();
     init_util3();
     init_regexes();
@@ -37538,7 +38075,7 @@ var init_schemas2 = __esm({
 });
 
 // ../node_modules/zod/v4/mini/checks.js
-var init_checks2 = __esm({
+var init_checks3 = __esm({
   "../node_modules/zod/v4/mini/checks.js"() {
   }
 });
@@ -37561,7 +38098,7 @@ var init_external2 = __esm({
     init_core2();
     init_parse2();
     init_schemas2();
-    init_checks2();
+    init_checks3();
     init_core2();
     init_locales();
     init_iso();
@@ -37750,7 +38287,7 @@ var init_zod_compat = __esm({
 });
 
 // ../node_modules/zod/v4/classic/checks.js
-var init_checks3 = __esm({
+var init_checks4 = __esm({
   "../node_modules/zod/v4/classic/checks.js"() {
     init_core2();
   }
@@ -38056,7 +38593,7 @@ var init_schemas3 = __esm({
   "../node_modules/zod/v4/classic/schemas.js"() {
     init_core2();
     init_core2();
-    init_checks3();
+    init_checks4();
     init_iso2();
     init_parse3();
     ZodType2 = /* @__PURE__ */ $constructor("ZodType", (inst2, def) => {
@@ -38496,7 +39033,7 @@ var init_external3 = __esm({
   "../node_modules/zod/v4/classic/external.js"() {
     init_core2();
     init_schemas3();
-    init_checks3();
+    init_checks4();
     init_errors4();
     init_parse3();
     init_compat();
@@ -52261,7 +52798,7 @@ init_remote();
 init_transfer();
 init_github();
 import { parseArgs } from "node:util";
-import { readFile as readFile13, rename as rename5, rm as rm9, writeFile as writeFile9 } from "node:fs/promises";
+import { readFile as readFile14, rename as rename5, rm as rm9, writeFile as writeFile9 } from "node:fs/promises";
 
 // ../src/cli-environment.ts
 init_router();
@@ -52269,7 +52806,7 @@ init_errors2();
 init_diff();
 init_store();
 import { spawnSync } from "node:child_process";
-import { mkdtemp as mkdtemp5, readFile as readFile11, rm as rm8, writeFile as writeFile7 } from "node:fs/promises";
+import { mkdtemp as mkdtemp5, readFile as readFile12, rm as rm8, writeFile as writeFile7 } from "node:fs/promises";
 import { tmpdir as tmpdir5 } from "node:os";
 import { dirname as dirname7, join as join13 } from "node:path";
 
@@ -52279,7 +52816,7 @@ init_bringup();
 init_plan();
 init_store();
 import { spawn as spawn6 } from "node:child_process";
-import { mkdtemp as mkdtemp4, readdir as readdir3, readFile as readFile10, rm as rm7 } from "node:fs/promises";
+import { mkdtemp as mkdtemp4, readdir as readdir3, readFile as readFile11, rm as rm7 } from "node:fs/promises";
 import { tmpdir as tmpdir4 } from "node:os";
 import { join as join12 } from "node:path";
 var REPO_DEFINITION = ".sandboxrouting/environment.json";
@@ -52320,7 +52857,7 @@ async function importFromRepo(source, o) {
     }
     let raw;
     try {
-      raw = JSON.parse(await readFile10(join12(root, REPO_DEFINITION), "utf8"));
+      raw = JSON.parse(await readFile11(join12(root, REPO_DEFINITION), "utf8"));
     } catch (err) {
       const e = err;
       throw invalid4(e.code === "ENOENT" ? `${where}: not found (a repository commits its definition there)` : `${where}: ${e.message}`);
@@ -52351,7 +52888,8 @@ var ENVIRONMENT_HELP = `Environments (docs/environments.md), alias sbr environme
                                      what changed between two versions (or two environments)
   sbr environment plan <name> [--explain] [spec flags]
                                      which providers can make it, and how; --explain: every facet
-                                     of every provider (same as sbr route --environment)
+                                     of every provider and its last check (same as
+                                     sbr route --environment <name> --explain)
   sbr environment delete <name>      remove its definition (boxes made from it keep their version)
   sbr environment promote <name>     make a proposed draft (<name>.draft.json, from an MCP client's
                                      propose_environment_change) its definition; shows what it widens
@@ -52373,6 +52911,10 @@ function defaultEditor(path) {
   const editor = process.env["VISUAL"] || process.env["EDITOR"] || "vi";
   const r = spawnSync(`${editor} '${path.replace(/'/g, `'\\''`)}'`, { shell: true, stdio: "inherit" });
   return r.status ?? 1;
+}
+function checkedText(c) {
+  if (!c) return "never";
+  return `${c.checkedAt.slice(0, 10)}${c.network ? ` network ${c.network}` : ""}${c.downgraded ? " (downgraded)" : ""}`;
 }
 function table(rows) {
   const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => (r[i] ?? "").length)));
@@ -52441,12 +52983,12 @@ ${vb.name}@${vb.version} allows what ${va.name}@${va.version} didn't:`);
       if (flags.json) return io.out(r), 0;
       io.out(`environment ${r.name}@${r.version} \xB7 strategy ${r.route.strategy}`);
       if (flags.explain) {
-        const rows = [["PROVIDER", "START", "NETWORK", "SETUP", "REPOS", "ENV", "VERDICT"]];
+        const rows = [["PROVIDER", "START", "NETWORK", "SETUP", "REPOS", "ENV", "CHECKED", "VERDICT"]];
         const order = new Map(r.route.ordered.map((e, i) => [e.provider, i + 1]));
         const sorted = [...r.providers].sort((x, y) => (order.get(x.provider) ?? 1e9) - (order.get(y.provider) ?? 1e9) || x.provider.localeCompare(y.provider));
         for (const p of sorted) {
           const n = order.get(p.provider);
-          rows.push([p.provider, ...facets(p.plan), n !== void 0 ? `#${n}` : `skip: ${p.skipped ?? p.plan.problem ?? "?"}`]);
+          rows.push([p.provider, ...facets(p.plan), checkedText(p.lastCheck), n !== void 0 ? `#${n}` : `skip: ${p.skipped ?? p.plan.problem ?? "?"}`]);
         }
         io.out(table(rows));
       } else {
@@ -52521,7 +53063,7 @@ async function definitionFromFlags(name2, flags) {
   if (flags.from) {
     let raw;
     try {
-      raw = JSON.parse(await readFile11(flags.from, "utf8"));
+      raw = JSON.parse(await readFile12(flags.from, "utf8"));
     } catch (err) {
       throw new SandboxRouterError("invalid", `${flags.from}: ${err.message}`);
     }
@@ -52540,7 +53082,7 @@ async function definitionFromFlags(name2, flags) {
   if (flags.setupFile) {
     let script;
     try {
-      script = await readFile11(flags.setupFile, "utf8");
+      script = await readFile12(flags.setupFile, "utf8");
     } catch (err) {
       throw new SandboxRouterError("invalid", `--setup-file ${flags.setupFile}: ${err.message}`);
     }
@@ -52578,7 +53120,7 @@ async function edit(router2, name2, io) {
     await writeFile7(tmp, text5);
     const status2 = editor(tmp);
     if (status2 !== 0) throw new SandboxRouterError("invalid", `the editor exited ${status2}; nothing saved`);
-    const edited = await readFile11(tmp, "utf8");
+    const edited = await readFile12(tmp, "utf8");
     if (edited === text5) return io.err(`no changes to ${name2}`), 0;
     keep = true;
     let after2;
@@ -52634,6 +53176,7 @@ function summary2(p) {
 
 // ../src/cli.ts
 init_config();
+init_checks();
 init_errors2();
 init_state2();
 var HELP = `sbr: one router for every sandbox provider, free tiers first
@@ -52643,6 +53186,8 @@ Usage:
   sbr strategies                     routing strategies; * marks the configured one
   sbr route [spec flags]             which provider a new sandbox would go to, and why
   sbr route --compare [spec flags]   the plan under every strategy
+  sbr route -E <name> --explain      every facet of every provider for an environment, and each
+                                     provider's last recorded check
   sbr create [spec flags]            create a sandbox; prints its id
   sbr run [spec flags] -- <command>  create, run one command, kill (exit code passes through)
   sbr exec <id> [--env K=V] -- <cmd> run a command in a sandbox
@@ -52679,10 +53224,14 @@ Usage:
                                      detached process that lives --hold s (default 90), outbound
                                      HTTPS (default https://example.com), files, a 6 h 15 min life.
                                      docs/runner-hosts.md
-  sbr environment check <ref> [--provider <id>]... [--json]
+  sbr environment check <ref> [--provider <id>]... [--json] [--no-record]
                                      make a box from the environment on each provider and probe it:
                                      allowed destinations reachable, others blocked (also after root
-                                     flushes the firewall), variables present. docs/environments.md
+                                     flushes the firewall), variables present. docs/environments.md.
+                                     Recorded: a failed network check downgrades the provider in
+                                     routing until a check passes (--no-record: don't record)
+  sbr environment checks [--provider <id>] [--json]
+                                     the latest recorded check per provider and facet
   sbr sweep                          reconcile with providers (close what's gone) and reap boxes
                                      left behind by jobs
   sbr reset <provider>               clear quota/rate-limit/auth marks on a provider
@@ -52774,6 +53323,7 @@ var { values, positionals } = parseOrExit(() => parseArgs({
     "proxy-url": { type: "string" },
     "ca-dir": { type: "string" },
     "no-forward-proxy": { type: "boolean" },
+    "no-record": { type: "boolean" },
     needs: { type: "string", multiple: true },
     strategy: { type: "string" },
     "min-isolation": { type: "string" },
@@ -52905,6 +53455,7 @@ async function main(router2) {
   const [cmd, a1, a2] = positionals;
   if (cmd === "environment" && (a1 === "prepare" || a1 === "builds")) return environmentBuilds(localOnly(router2, `environment ${a1}`), a1, need2(a2, "environment"));
   if (cmd === "environment" && a1 === "check") return environmentCheck(localOnly(router2, "environment check"), need2(a2, "environment"));
+  if (cmd === "environment" && a1 === "checks") return environmentChecks(localOnly(router2, "environment checks"));
   switch (cmd) {
     case "providers": {
       const status2 = await router2.status({ refreshUsage: values.refresh });
@@ -52932,6 +53483,10 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
     }
     case "route": {
       const s2 = spec();
+      if (values.explain && typeof s2.environment === "string" && s2.environment) {
+        const rest = Object.fromEntries(Object.entries(s2).filter(([k, v]) => v !== void 0 && k !== "environment" && k !== "metadata"));
+        return environmentCommand(router2, ["plan", s2.environment], { json: values.json, explain: true }, { out, err: (line) => console.error(line) }, () => rest);
+      }
       if (values.compare) {
         const mine = (await router2.plan(s2)).strategy;
         const plans = await router2.planAll(s2);
@@ -53011,7 +53566,7 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
       return 0;
     }
     case "write": {
-      const data3 = values.in ? await readFile13(values.in) : await readStdin();
+      const data3 = values.in ? await readFile14(values.in) : await readStdin();
       await (await router2.connect(need2(a1, "sandbox id"))).files.write(need2(a2, "path"), new Uint8Array(data3));
       return 0;
     }
@@ -53180,6 +53735,17 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
         void local2.environments.runBuilds().catch((e) => console.error(`[sbr] builds: ${e.message}`)).finally(() => building = false);
       }, 3e4);
       builds.unref();
+      if (local2.config.environments.checks.schedule.length) {
+        let checking = false;
+        const checks = setInterval(() => {
+          if (checking) return;
+          checking = true;
+          void local2.environments.runScheduledChecks({ budgetMs: 10 * 6e4 }).then((r) => {
+            if (r.ran.length || r.errors.length) console.error(`[sbr] scheduled checks: ${r.passed} passed, ${r.failed} failed, ${r.deferred} deferred${r.errors.length ? `; ${r.errors.map((e) => `${e.environment}: ${e.error}`).join("; ")}` : ""}`);
+          }).catch((e) => console.error(`[sbr] scheduled checks: ${e.message}`)).finally(() => checking = false);
+        }, 10 * 6e4);
+        checks.unref();
+      }
       await new Promise(() => void 0);
       return 0;
     }
@@ -53218,7 +53784,7 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
   }
 }
 async function environmentCheck(router2, ref2) {
-  const report = await router2.environments.check(ref2, { providers: values.provider });
+  const report = await router2.environments.check(ref2, { providers: values.provider, record: !values["no-record"] });
   if (values.json) return out(report), report.failed ? 1 : 0;
   out(`environment ${report.name}@${report.version}: ${report.passed} passed, ${report.failed} failed`);
   for (const p of report.providers) {
@@ -53228,6 +53794,23 @@ ${p.provider}: ${p.status}${p.reason ? ` (${p.reason})` : ""}${net2}`);
     if (p.rows.length) out(table2([["CHECK", "TARGET", "EXPECT", "RESULT", "DETAIL"], ...p.rows.map((r) => [r.check, r.target ?? "", r.expect, r.result, r.detail ?? ""])]));
   }
   return report.failed || report.providers.some((p) => p.status === "failed") ? 1 : 0;
+}
+async function environmentChecks(router2) {
+  const provider = values.provider?.[0];
+  const list2 = await router2.environments.checks(provider ? { provider } : {});
+  if (values.json) return out(list2), 0;
+  if (!list2.length) return out(`no recorded checks${provider ? ` on ${provider}` : ""} (run sbr environment check <name>)`), 0;
+  const maxAgeDays = router2.config.environments.checks.maxAgeDays;
+  const now = router2.now();
+  const rows = [["PROVIDER", "FACET", "RESULT", "CHECKED", "ENVIRONMENT", "NOTE"]];
+  for (const r of list2) {
+    const old = now - Date.parse(r.checkedAt) > maxAgeDays * 864e5;
+    const what = r.facet === "network" && r.enforcement ? `${r.mode ?? ""} (${r.enforcement})` : "";
+    const note = [what, r.reason ?? "", r.failed?.[0] ? rowText(r.failed[0]) : "", old ? `older than ${maxAgeDays} days: ignored` : ""].filter(Boolean).join(" \xB7 ");
+    rows.push([r.provider, r.facet, r.result, at2(r.checkedAt), `${r.environment}@${r.version}`, note]);
+  }
+  out(table2(rows));
+  return 0;
 }
 async function job(router2, sub, id2) {
   const jobs = router2.jobs;
@@ -53293,7 +53876,7 @@ async function job(router2, sub, id2) {
 async function jobSpec() {
   let base74 = {};
   if (values.file) {
-    const raw = await readFile13(values.file, "utf8");
+    const raw = await readFile14(values.file, "utf8");
     try {
       base74 = JSON.parse(raw);
     } catch (err) {

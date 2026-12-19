@@ -38,6 +38,7 @@ import { OPEN_NETWORK, widerNetwork } from "./environments/switch.js";
 import { canUseImage, IMAGE_TARGET, imageBuilderTarget, imageBuildProblem } from "./environments/image.js";
 import { expandPresets, presetTable, type NetworkPreset } from "./environments/presets.js";
 import { checkEnvironment, type CheckOptions, type EnvironmentCheckReport } from "./environments/check.js";
+import { checkContext, secretFailureText, checkDue, lastCheckOf, latestChecks, recordCheck, type CheckRecord, type LastCheck } from "./environments/checks.js";
 import { networkPolicySchema, formatIssues } from "./environments/schema.js";
 import { bringUp, BringUpError, bringUpTimeoutSec, fetchRepoArchive, installProxyCa, needsBringUp, proxyVariables, type BringUpNetwork, type BringUpTransport } from "./environments/bringup.js";
 import { parseEnvironmentRef } from "./environments/store.js";
@@ -259,7 +260,7 @@ export interface EnvironmentPlanReport {
   version: string;
   hash: string;
   /** Every provider: its facets (with `problem` when a facet rules it out), and why routing skips it, if it does. */
-  providers: { provider: string; plan: EnvironmentPlan; skipped?: string }[];
+  providers: { provider: string; plan: EnvironmentPlan; skipped?: string; lastCheck?: LastCheck }[];
   /** The ranked plan for a request with this environment (and the request's own fields). */
   route: Plan;
 }
@@ -298,8 +299,40 @@ export interface EnvironmentsApi {
    * per-account cap), the rest wait for the next one.
    */
   runBuilds(opts?: { keys?: string[]; max?: number }): Promise<BuildView[]>;
-  /** Creates a box per provider from the environment and probes it from inside (`sbr environment check`). */
+  /**
+   * Creates a box per provider from the environment and probes it from inside (`sbr environment
+   * check`). Records each provider's result in the ledger unless `record: false`.
+   */
   check(environment: string | EnvironmentSpec, opts?: CheckOptions): Promise<EnvironmentCheckReport>;
+  /** The latest recorded check per provider and facet, newest first (`sbr environment checks`). */
+  checks(opts?: { provider?: string; environment?: string }): Promise<CheckRecord[]>;
+  /**
+   * Runs the checks config `environments.checks.schedule` makes due (the environment's latest record
+   * on a provider older than `everyHours`, or none), most overdue first, one at a time: none starts
+   * once `budgetMs` is spent or `maxProviders` ran; those are `deferred`. `sbr serve` and the hosted
+   * router's POST /internal/checks call it.
+   */
+  runScheduledChecks(opts?: ScheduledChecksOptions): Promise<ScheduledChecksReport>;
+}
+
+export interface ScheduledChecksOptions {
+  /** No check starts after this many ms into the call (one that started runs to its end). Default no limit; 0 runs none and counts what is due. */
+  budgetMs?: number;
+  /** Checks (environment and provider) this call runs, at most. Default no limit. */
+  maxProviders?: number;
+  /** Probe options for every check (canary, timeouts, box spec). Tests point the canary at their own server. */
+  check?: Omit<CheckOptions, "providers" | "record">;
+}
+
+export interface ScheduledChecksReport {
+  ran: { environment: string; version: string; provider: string; status: "checked" | "skipped" | "failed"; passed: number; failed: number; reason?: string }[];
+  /** Checks that ran with no failing row; and that failed (a row, or the box itself). */
+  passed: number;
+  failed: number;
+  /** Due checks left for the next call (the budget or `maxProviders` ran out). */
+  deferred: number;
+  /** Schedule entries that couldn't be planned (an environment that no longer exists). */
+  errors: { environment: string; error: string }[];
 }
 
 /** What `environments.prepare` did: the builds it queued (or found), and the providers it couldn't use, with why. */
@@ -320,6 +353,11 @@ interface BoxPurpose {
   };
   /** A check box: started from this artifact (setup skipped, as any create from it). */
   verify?: { ref: string };
+  /**
+   * A box `sbr environment check` probes: routing leaves recorded check results out (so a check can
+   * clear a downgrade), one at a time per provider (guarded in the reservation write), no lazy build.
+   */
+  check?: true;
 }
 
 const DAY = 86_400_000;
@@ -536,7 +574,78 @@ export class SandboxRouter implements RouterApi {
       builds: (environment) => this.environmentBuilds(environment),
       runBuilds: (opts = {}) => this.runBuilds(opts),
       check: (environment, opts = {}) => checkEnvironment(this, environment, opts),
+      checks: async (opts = {}) => latestChecks(await this.ledger.read(), opts),
+      runScheduledChecks: (opts = {}) => this.runScheduledChecks(opts),
     };
+  }
+
+  /** For check.ts only: the environment's plan with recorded check results left out, so a downgraded provider can be checked again. */
+  planForCheck(environment: string | EnvironmentSpec, spec: SandboxSpec): Promise<EnvironmentPlanReport> {
+    return this.planEnvironment(environment, spec, true);
+  }
+
+  /** For check.ts only: a box made the way a check makes it (see `BoxPurpose.check`). */
+  createForCheck(spec: SandboxSpec): Promise<Sandbox> {
+    return this.createBox({ ...spec, metadata: { ...spec.metadata, [PURPOSE_KEY]: "check" } }, {}, { check: true });
+  }
+
+  /** For check.ts only: records what a check found on one provider (environments/checks.ts). */
+  async recordCheckResult(records: CheckRecord[]): Promise<void> {
+    if (!records.length) return;
+    await this.ledger.update((data) => recordCheck(data, records, this.now(), this.config.environments.checks.maxAgeDays));
+  }
+
+  private async runScheduledChecks(opts: ScheduledChecksOptions): Promise<ScheduledChecksReport> {
+    const startedAt = this.now();
+    const report: ScheduledChecksReport = { ran: [], passed: 0, failed: 0, deferred: 0, errors: [] };
+    const schedule = this.config.environments.checks.schedule;
+    if (!schedule.length) return report;
+    const data = await this.ledger.read();
+    // Due pairs, each once (the shortest interval wins when two entries name the same pair).
+    const due = new Map<string, { environment: string; provider: string; everyHours: number; overdueMs: number }>();
+    for (const entry of schedule) {
+      let name: string;
+      let providers = entry.providers;
+      try {
+        name = (await this.lookupEnvironment(entry.environment)).name;
+        providers ??= (await this.planEnvironment(entry.environment, {}, true)).route.ordered.map((e) => e.provider);
+      } catch (err) {
+        report.errors.push({ environment: entry.environment, error: errText(err) });
+        continue;
+      }
+      for (const provider of providers) {
+        const d = checkDue(data, name, provider, entry.everyHours, startedAt);
+        const key = `${name}/${provider}`;
+        const prev = due.get(key);
+        if (d.due && (!prev || prev.everyHours > entry.everyHours)) due.set(key, { environment: entry.environment, provider, everyHours: entry.everyHours, overdueMs: d.overdueMs });
+      }
+    }
+    const order = [...due.values()].sort((a, b) => b.overdueMs - a.overdueMs || a.provider.localeCompare(b.provider));
+    const budgetMs = opts.budgetMs ?? Number.POSITIVE_INFINITY;
+    const max = opts.maxProviders ?? Number.POSITIVE_INFINITY;
+    for (const d of order) {
+      if (report.ran.length >= max || this.now() - startedAt >= budgetMs) {
+        report.deferred++;
+        continue;
+      }
+      // Again on fresh data: another router (or an earlier call) may have checked it meanwhile.
+      const fresh = await this.ledger.read();
+      const name = (await this.lookupEnvironment(d.environment).catch(() => undefined))?.name;
+      if (!name || !checkDue(fresh, name, d.provider, d.everyHours, this.now()).due) continue;
+      let r: EnvironmentCheckReport;
+      try {
+        r = await checkEnvironment(this, d.environment, { ...opts.check, providers: [d.provider] });
+      } catch (err) {
+        report.errors.push({ environment: d.environment, error: errText(err) });
+        continue;
+      }
+      const p = r.providers[0];
+      if (!p) continue;
+      report.ran.push({ environment: r.name, version: r.version, provider: p.provider, status: p.status, passed: p.passed, failed: p.failed, ...(p.reason ? { reason: p.reason } : {}) });
+      if (p.status === "failed" || p.failed > 0) report.failed++;
+      else if (p.status === "checked") report.passed++;
+    }
+    return report;
   }
 
   private writableStore(): WritableEnvironmentStore {
@@ -554,11 +663,11 @@ export class SandboxRouter implements RouterApi {
     return this.config.environments.prepare ?? this.prepareDefault;
   }
 
-  private async planEnvironment(environment: string | EnvironmentSpec, spec: SandboxSpec): Promise<EnvironmentPlanReport> {
+  private async planEnvironment(environment: string | EnvironmentSpec, spec: SandboxSpec, ignoreChecks = false): Promise<EnvironmentPlanReport> {
     const resolved = await this.resolveRequest({ ...spec, environment });
     const applied = resolved.environment!;
     const data = await this.ledger.read();
-    const route = this.planWith(data, resolved);
+    const route = this.planWith(data, resolved, ignoreChecks);
     const skipped = new Map(route.skipped.map((s) => [s.provider, s.reason]));
     const now = this.now();
     const ctx = this.environmentCaps();
@@ -569,8 +678,11 @@ export class SandboxRouter implements RouterApi {
       providers: this.providers().map((a) => {
         const reason = skipped.get(a.info.id);
         const build = preparedBuild(data, resolved, a, now);
-        const plan = environmentPlan(resolved, a, { ...ctx, ...(build?.ref ? { prepared: build.ref } : {}) });
-        return { provider: a.info.id, plan, ...(reason === undefined ? {} : { skipped: reason }) };
+        const maxAgeDays = this.config.environments.checks.maxAgeDays;
+        const checks = ignoreChecks ? {} : checkContext(data, a.info.id, now, maxAgeDays);
+        const plan = environmentPlan(resolved, a, { ...ctx, ...checks, ...(build?.ref ? { prepared: build.ref } : {}) });
+        const lastCheck = lastCheckOf(data, a.info.id, now, maxAgeDays);
+        return { provider: a.info.id, plan, ...(reason === undefined ? {} : { skipped: reason }), ...(lastCheck ? { lastCheck } : {}) };
       }),
       route,
     };
@@ -740,16 +852,21 @@ export class SandboxRouter implements RouterApi {
   }
 
   /** How `adapter` would carry `spec`'s brokered secrets (routing already checked it can). */
-  private secretPlan(spec: ResolvedSpec, adapter: ProviderAdapter): SecretPlan | undefined {
+  private secretPlan(spec: ResolvedSpec, adapter: ProviderAdapter, data?: LedgerData): SecretPlan | undefined {
     const bindings = spec.secretBindings;
     if (!bindings?.length) return undefined;
     const min = spec.minSecretProtection ?? this.config.secrets.broker.minProtection;
     const override = this.config.providers[adapter.info.id]?.secretProtection;
     const seal = SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed;
+    // The same recorded check results routing read (none for a check's own box), so the level
+    // recorded on the box is the one routing judged.
+    const checks = data ? checkContext(data, adapter.info.id, this.now(), this.config.environments.checks.maxAgeDays) : {};
+    const failed = checks.secretChecks?.[adapter.info.id];
     const sp = planSecrets(adapter, bindings, {
       ...this.secretCaps(),
       seal,
-      confinement: secretConfinement(spec.network, adapter, this.environmentCaps(), spec.environment?.setup?.network, bindings.flatMap((b) => b.hosts), seal),
+      confinement: secretConfinement(spec.network, adapter, { ...this.environmentCaps(), ...checks }, spec.environment?.setup?.network, bindings.flatMap((b) => b.hosts), seal),
+      ...(failed ? { checkFailure: secretFailureText(failed) } : {}),
       ...(override ? { override } : {}),
     });
     if ("reason" in sp) throw new SandboxRouterError("invalid", `${adapter.info.id}: ${sp.reason}`);
@@ -891,7 +1008,7 @@ export class SandboxRouter implements RouterApi {
     return this.planWith(data, resolved);
   }
 
-  private policyInput(data: LedgerData, spec: ResolvedSpec): PolicyInput {
+  private policyInput(data: LedgerData, spec: ResolvedSpec, ignoreChecks = false): PolicyInput {
     // Size-dependent ranking needs a size; use a common one when the request leaves it unset.
     const sized = { ...spec, cpu: spec.cpu || 2, memoryMiB: spec.memoryMiB || 2048 };
     return {
@@ -905,11 +1022,12 @@ export class SandboxRouter implements RouterApi {
       reported: Object.fromEntries([...this.usageCache].map(([k, v]) => [k, v.usage])),
       secretCaps: this.secretCaps(),
       environmentCaps: this.environmentCaps(),
+      ...(ignoreChecks ? { ignoreChecks } : {}),
     };
   }
 
-  private planWith(data: LedgerData, spec: ResolvedSpec): Plan {
-    return plan({ ...this.policyInput(data, spec), strategy: this.strategyFor(spec) });
+  private planWith(data: LedgerData, spec: ResolvedSpec, ignoreChecks = false): Plan {
+    return plan({ ...this.policyInput(data, spec, ignoreChecks), strategy: this.strategyFor(spec) });
   }
 
   async create(spec: SandboxSpec = {}, opts: CreateOptions = {}): Promise<Sandbox> {
@@ -932,7 +1050,7 @@ export class SandboxRouter implements RouterApi {
       const reused = this.reuse(snapshot, key);
       if (reused) return reused;
     }
-    const first = this.planWith(snapshot, resolved);
+    const first = this.planWith(snapshot, resolved, purpose.check === true);
     const attempts: RouteAttempt[] = first.skipped.map((s) => ({ provider: s.provider, outcome: "skipped", detail: s.reason, ...until(s.until) }));
     const keep = this.config.routing.healthSamples;
     // Providers that take no variables at create get them on every command instead; their records
@@ -968,7 +1086,7 @@ export class SandboxRouter implements RouterApi {
     for (const entry of first.ordered) {
       const adapter = this.adapter(entry.provider);
       const id = newSandboxId();
-      const sp = this.secretPlan(resolved, adapter);
+      const sp = this.secretPlan(resolved, adapter, purpose.check ? undefined : snapshot);
       const forProvider = this.resolveFor(resolved, adapter, id, sp);
       const recordExecEnv = adapter.info.envAtCreate === false ? this.execEnvRecord(unresolved, bindings) : undefined;
       // What the box starts from is decided in the reservation write below: a prepared build that is
@@ -1000,8 +1118,14 @@ export class SandboxRouter implements RouterApi {
           // Not this provider's refusal, so no mark: nothing changes until a sandbox ends.
           if (live >= this.maxLive) throw new SandboxRouterError("quota", `${live} sandboxes are live, and this account may have at most ${this.maxLive} at once; kill one first`);
         }
-        const again = eligibility(this.policyInput(data, resolved), entry.provider);
+        const again = eligibility(this.policyInput(data, resolved, purpose.check === true), entry.provider);
         if (!again.ok) return again;
+        // One check box per provider at a time, whoever started it (another process, a schedule).
+        if (purpose.check) {
+          const now = this.now();
+          const busy = Object.values(data.sandboxes).find((r) => r.provider === entry.provider && r.metadata[PURPOSE_KEY] === "check" && isLive(r, now));
+          if (busy) return { reason: `a check is already running on ${entry.provider} (sandbox ${busy.id})` };
+        }
         const problem = billingProblem(again.candidate, entry.billing);
         // Lost to a parallel request: capacity that may come back at any time.
         if (problem) return { reason: `planned as ${entry.billing}, but ${problem}`, until: this.now() };
@@ -1218,7 +1342,7 @@ export class SandboxRouter implements RouterApi {
         }
         attempts.push({ provider: entry.provider, outcome: "created", detail: entry.lane, lane: entry.lane, billing: entry.billing });
         // Lazy preparation: set up on create this time, so queue a build here for next time.
-        if (!baked && !purpose.build && !purpose.verify && resolved.environment && this.prepareMode === "lazy") await this.queueLazy(resolved, adapter);
+        if (!baked && !purpose.build && !purpose.verify && !purpose.check && resolved.environment && this.prepareMode === "lazy") await this.queueLazy(resolved, adapter);
         return new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts, false, environment);
       }
       const error = `created ${made.providerSandboxId}, but ${problem}`;
@@ -2082,7 +2206,8 @@ export class SandboxRouter implements RouterApi {
     const eg = adapter.info.egress;
     if (!eg?.liveUpdate || !adapter.setNetwork) throw new SandboxRouterError("unsupported", `${rec.provider} can't change a running box's network`, rec.provider);
     if (eg.liveUpdate === "unconfirmed") throw new SandboxRouterError("unsupported", `${rec.provider} can't confirm a running box's new network (its API doesn't read the policy back), so the router won't say the box has it`, rec.provider);
-    const facet = networkFacet(restricts(policy) ? policy : undefined, adapter, this.environmentCaps());
+    const checks = checkContext(await this.ledger.read(), rec.provider, this.now(), this.config.environments.checks.maxAgeDays);
+    const facet = networkFacet(restricts(policy) ? policy : undefined, adapter, { ...this.environmentCaps(), ...checks });
     if ("problem" in facet) throw new SandboxRouterError("invalid", `${rec.provider} can't take that network: ${facet.problem}`, rec.provider);
     if (facet.enforcement === "advisory" || (facet.enforcement === "router" && eg.control !== "force-proxy") || this.config.providers[rec.provider]?.network?.declared) {
       throw new SandboxRouterError("unsupported", `${rec.provider} would enforce that network through ${facet.via ?? facet.enforcement}, which a live switch can't change`, rec.provider);

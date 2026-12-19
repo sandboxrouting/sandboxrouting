@@ -839,9 +839,24 @@ That runs Postgres, back on port 8787 and the dashboard on port 3000. Sign in wi
 |---|---|
 | `DATABASE_URL` | back's database (required). It never migrates; it refuses to start while one is pending. |
 | `SBR_SECRETS_KEY` or `SBR_KMS_KEY` | The same key back seals saved provider keys with (required): this service opens them. |
-| `SBR_SWEEP_TOKEN` | Lets a cron call `POST /internal/sweep`: deletes sandboxes past deadlines their provider doesn't enforce, and boxes the ledger closed that still run; runs queued prepared builds of environments (a few per account per run). Run it every few minutes. |
+| `SBR_SWEEP_TOKEN` | Lets a cron call `POST /internal/sweep`: deletes sandboxes past deadlines their provider doesn't enforce, and boxes the ledger closed that still run; runs queued prepared builds of environments (a few per account per run). Run it every few minutes. The same token lets it call `POST /internal/checks`, which runs the environment checks accounts scheduled (`environments.checks.schedule`; a few per account per call, none after 20 minutes into it): run it hourly. |
 | `SBR_HOSTED_MAX_LIVE` | Live sandboxes an account may have at once. Default 10. |
 | `PORT` | Default 8788. |
+
+On Cloud Run, two Cloud Scheduler jobs drive it (nothing runs between requests), both with the
+sweep token as a bearer header:
+
+```bash
+gcloud scheduler jobs create http sbr-router-sweep --schedule "*/5 * * * *" --http-method POST \
+  --uri "$ROUTER_URL/internal/sweep" --headers "Authorization=Bearer $SBR_SWEEP_TOKEN" --attempt-deadline 30m
+gcloud scheduler jobs create http sbr-router-checks --schedule "17 * * * *" --http-method POST \
+  --uri "$ROUTER_URL/internal/checks" --headers "Authorization=Bearer $SBR_SWEEP_TOKEN" --attempt-deadline 30m
+```
+
+The checks job answers `{accounts, ran, passed, failed, deferred, errors}`: a failed network check
+downgrades that provider in that account's routing until a check passes
+([docs/environments.md](docs/environments.md), "Checking it"). `deferred` counts due checks left for
+the next hour. The compose file's `sweep` profile calls both.
 
 The hosted router serves `POST /mcp` (MCP over streamable HTTP, stateless) and the router's REST
 API under `/v1` (no jobs: they need a process that stays up), to router keys made on the API keys

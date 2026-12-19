@@ -50,6 +50,16 @@ template or account, `minEnforcement`, or a setup network wider than the runtime
 that can't narrow it after setup. A provider whose policy is set after create gets it, confirmed,
 before bring-up starts; a failure there is the provider's (a health sample and failover).
 
+The network facet also reads recorded `sbr environment check` results (`LedgerData.environmentChecks`,
+[environments.md](environments.md), "Checking it"), on read like health and marks: a provider whose
+latest network check for an enforcement it would use (`provider`, its own egress control; `router`,
+a proxy) **failed** within `environments.checks.maxAgeDays` (default 30) is downgraded for it. A
+failed `provider` check rules out both its own control and a lock to the router's proxy (the same
+control); a failed `router` check rules out the proxy paths. `limited` and `none` then skip it with
+`its last network check failed on <date>: <row>` until a later check of that enforcement passes;
+`open` is unaffected, and so is a result past its maximum age. A check's own boxes are planned
+without the recorded results, so a downgraded provider can be checked again.
+
 Filter 12 also decides the *billing* of every surviving candidate: `free` (a free tier
 covers it), `self-hosted` (your hardware) or `paid`.
 

@@ -13,7 +13,7 @@ The other routes (`/v1/providers`, `/v1/route`, `/v1/strategies`, `/v1/secrets`,
 `pause`, `resume`, `move`, `/v1/jobs`, `/v1/sweep`, and the environment routes `GET /v1/environments`,
 `GET /v1/environments/{name}[?version=]`, `POST /v1/environments/{name}/plan`, `PUT /v1/environments/{name}`,
 `DELETE /v1/environments/{name}`, `GET /v1/environments/{name}/draft`, `POST /v1/environments/{name}/promote`,
-`GET /v1/environments/{ref}/builds` and `POST /v1/environments/{ref}/prepare`, and `POST /v1/sandboxes/{id}/network`,
+`GET /v1/environments/{ref}/builds`, `POST /v1/environments/{ref}/prepare` and `GET /v1/environments/checks`, and `POST /v1/sandboxes/{id}/network`,
 which switches a running sandbox's network) are listed at the top of `src/server/http.ts` and are not part of this
 contract. The environment routes are described in [environments.md](environments.md#rest); their writes (`PUT`,
 `DELETE`, `promote`) answer `405` unless the server's config sets `environments.restWrites` (the hosted router takes

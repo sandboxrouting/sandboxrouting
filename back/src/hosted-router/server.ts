@@ -16,6 +16,10 @@
 //                                  to run, retire or delete; runs queued builds, a few per account
 //                                  and none once the run's time budget is spent; then the broker's
 //                                  grants (revokes those whose sandbox ended, deletes old ones)
+//   POST /internal/checks          sweep token: runs the `sbr environment check`s that accounts'
+//                                  config environments.checks.schedule makes due, a few per account
+//                                  and none once the run's time budget is spent; results are
+//                                  recorded in each account's ledger, where its routing reads them
 //   GET  /health                   checks the database
 //   GET  /robots.txt               no crawler. This host is an API on the Search Console domain,
 //                                  and a 401 or a 404 there is an indexing error.
@@ -26,7 +30,7 @@
 // With brokerUrl, brokered secrets that no provider injects itself go through the hosted broker
 // (back/src/hosted-broker/): this service writes the grants, the broker reads them.
 //
-// Nothing runs between requests: Cloud Scheduler calls the sweep.
+// Nothing runs between requests: Cloud Scheduler calls the sweep and the checks.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -62,6 +66,10 @@ export interface HostedOptions {
    * its lease runs out and the next sweep queues it again); none starts after. Default 15 minutes.
    */
   buildBudgetMs?: number;
+  /** Scheduled checks one /internal/checks call runs per account, at most. Default 2. */
+  checksPerAccount?: number;
+  /** How long into a /internal/checks call a check may still start, in ms. Default 20 minutes. */
+  checkBudgetMs?: number;
   /** The providers it runs. Default: the hosted catalog's. */
   adapters?: () => ProviderAdapter[];
   version?: string;
@@ -118,6 +126,19 @@ export interface SweepResult {
   grants: { revoked: number; forgotten: number };
   /** Prepared builds this sweep ran (by how they ended), and accounts whose queued builds wait for the next one (the time budget ran out). */
   builds: { ran: number; ready: number; failed: number; deferred: number };
+}
+
+/** What one /internal/checks call did. */
+export interface ChecksResult {
+  /** Accounts with a schedule. */
+  accounts: number;
+  /** Checks that ran, and how they ended (`failed`: a failing row, or the box itself). */
+  ran: number;
+  passed: number;
+  failed: number;
+  /** Due checks left for the next call (the account's cap or the call's time budget). */
+  deferred: number;
+  errors: number;
 }
 
 /** What every account router this service builds shares. */
@@ -275,6 +296,42 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
     return out;
   }
 
+  /**
+   * Scheduled checks, account by account: each account's due checks (derived from its recorded
+   * results) up to `checksPerAccount`, none starting once the call's budget is spent (they count as
+   * deferred). Each check makes its boxes on the account's own keys and kills them on every path.
+   */
+  async function checkAll(): Promise<ChecksResult> {
+    const startedAt = Date.now();
+    const perAccount = opts.checksPerAccount ?? 2;
+    const budgetMs = opts.checkBudgetMs ?? 20 * 60_000;
+    const { rows } = await db.query<{ account_id: string }>(
+      `SELECT c.account_id FROM account_router_config c JOIN accounts a ON a.id = c.account_id
+       WHERE a.status = 'active'
+         AND jsonb_typeof(c.config->'environments'->'checks'->'schedule') = 'array'
+         AND jsonb_array_length(c.config->'environments'->'checks'->'schedule') > 0
+       ORDER BY c.account_id`,
+    );
+    const out: ChecksResult = { accounts: rows.length, ran: 0, passed: 0, failed: 0, deferred: 0, errors: 0 };
+    for (const { account_id } of rows) {
+      try {
+        const router = await accountRouter(deps, { sweep: true, accountId: account_id });
+        const left = Math.max(0, budgetMs - (Date.now() - startedAt));
+        const r = await router.environments.runScheduledChecks({ budgetMs: perAccount > 0 ? left : 0, maxProviders: perAccount });
+        out.ran += r.ran.length;
+        out.passed += r.passed;
+        out.failed += r.failed;
+        out.deferred += r.deferred;
+        out.errors += r.errors.length;
+        for (const e of r.errors) log(`hosted: account ${account_id}: scheduled check of ${e.environment}: ${e.error}`);
+      } catch (err) {
+        out.errors++;
+        log(`hosted: scheduled checks for account ${account_id} failed`, err);
+      }
+    }
+    return out;
+  }
+
   async function hasQueuedBuilds(accountId: string): Promise<boolean> {
     const { rows } = await db.query("SELECT 1 FROM environment_builds WHERE account_id = $1 AND state = 'queued' LIMIT 1", [accountId]);
     return rows.length > 0;
@@ -308,6 +365,12 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
         const token = bearer(req);
         if (!opts.sweepToken || !token || !sameSecret(token, opts.sweepToken)) return send(res, 401, { error: "send the sweep token" });
         return send(res, 200, await sweepAll());
+      }
+      if (path === "/internal/checks") {
+        if (method !== "POST") return send(res, 405, { error: "POST" }, { allow: "POST" });
+        const token = bearer(req);
+        if (!opts.sweepToken || !token || !sameSecret(token, opts.sweepToken)) return send(res, 401, { error: "send the sweep token" });
+        return send(res, 200, await checkAll());
       }
       if (path === "/mcp") {
         // Stateless: there is no session to stream to (GET) or to end (DELETE).

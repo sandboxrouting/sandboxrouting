@@ -32,6 +32,7 @@ import {
   type ProviderEgress,
   type ResolvedSpec,
 } from "../src/index.js";
+import { recordCheck, secretCheckFailure, type CheckRecord } from "../src/core/environments/checks.js";
 import { reachBeyondBound, secretConfinement } from "../src/core/environments/network.js";
 import { PROXY_SCRIPT, proxyPolicy } from "../src/providers/docker-egress.js";
 
@@ -182,6 +183,58 @@ describe("routing and the record", () => {
     );
     const brokered = await r.create({ network: wider, secrets: OPENAI });
     expect((await r.ledger.read()).sandboxes[brokered.id]!.metadata["sandboxrouting.secretProtection"]).toBe("brokered");
+  });
+});
+
+describe("recorded checks lower the level, derived on read", () => {
+  const DAY = 86_400_000;
+  const secretsRec = (provider: string, ms: number, result: CheckRecord["result"]): CheckRecord => ({
+    provider,
+    facet: "secrets",
+    environment: "llm",
+    version: "1",
+    hash: "h",
+    checkedAt: new Date(ms).toISOString(),
+    result,
+    ...(result === "fail" ? { failed: [{ check: "variables", target: "OPENAI_API_KEY", expect: "placeholder", detail: "not a placeholder: the value may be in the box" }] } : {}),
+  });
+
+  it("a failed secrets check counts as injected until a later pass or maxAgeDays; a skip doesn't clear it", () => {
+    const t = Date.parse("2026-12-01T10:00:00.000Z");
+    const data = { environmentChecks: {} } as Parameters<typeof secretCheckFailure>[0];
+    recordCheck(data, [secretsRec("p", t, "fail")], t);
+    expect(secretCheckFailure(data, "p", t, 30)).toEqual({ at: "2026-12-01T10:00:00.000Z", row: "variables OPENAI_API_KEY: expected placeholder" });
+    expect(secretCheckFailure(data, "q", t, 30)).toBeUndefined();
+    expect(secretCheckFailure(data, "p", t + 31 * DAY, 30)).toBeUndefined();
+    recordCheck(data, [{ ...secretsRec("p", t + 1000, "skip"), environment: "other" }], t);
+    expect(secretCheckFailure(data, "p", t + 2000, 30)).toBeDefined();
+    recordCheck(data, [{ ...secretsRec("p", t + 3000, "pass"), environment: "other" }], t);
+    expect(secretCheckFailure(data, "p", t + 4000, 30)).toBeUndefined();
+  });
+
+  it("routing skips a provider whose secrets check failed and says when; a pass makes it sealed again", async () => {
+    const { broker } = await proxyBroker();
+    const p = recorder("p", LOCKABLE);
+    const r = routerWith([p], new LocalBrokerClient(broker));
+    await r.ledger.update((d) => recordCheck(d, [secretsRec("p", Date.now() - 1000, "fail")], Date.now()));
+    const plan = await r.plan({ network: BOUND_ONLY, secrets: OPENAI });
+    expect(plan.skipped.find((s) => s.provider === "p")?.reason).toMatch(
+      /^secret protection injected is weaker than brokered \(its last secrets check failed on \d{4}-\d{2}-\d{2}: variables OPENAI_API_KEY: expected placeholder\)$/,
+    );
+    await r.ledger.update((d) => recordCheck(d, [secretsRec("p", Date.now(), "pass")], Date.now()));
+    const box = await r.create({ network: BOUND_ONLY, secrets: OPENAI, minSecretProtection: "sealed" });
+    expect((await r.ledger.read()).sandboxes[box.id]!.metadata["sandboxrouting.secretProtection"]).toBe("sealed");
+  });
+
+  it("a failed network check takes sealed away on both paths: the router's proxy and Docker's relay", () => {
+    const bindings = normalizeSecrets(OPENAI);
+    const hosts = bindings.flatMap((b) => b.hosts);
+    const ctx = { routerProxy: { available: true as const, endpoint: { host: "127.0.0.1", port: 7788 } }, secretCaps: { broker: true, nativeAllowed: true } };
+    const fail = (id: string, enforcement: "provider" | "router") => ({ networkChecks: { [id]: [{ enforcement, at: "2026-12-01T10:00:00.000Z", row: "blocked example.com:443: expected blocked" }] } });
+    expect(secretConfinement(BOUND_ONLY, recorder("p", LOCKABLE), { ...ctx, ...fail("p", "provider") }, undefined, hosts, false)).toMatchObject({ sealed: false, why: expect.stringMatching(/its last network check failed on 2026-12-01/) });
+    const d = recorder("docker", DOCKER);
+    expect(secretConfinement(undefined, d, ctx, undefined, hosts, true).sealed).toBe(true);
+    expect(secretConfinement(undefined, d, { ...ctx, ...fail("docker", "router") }, undefined, hosts, true)).toEqual({ sealed: false, why: "its last network check failed on 2026-12-01: blocked example.com:443: expected blocked" });
   });
 });
 

@@ -179,4 +179,6 @@ export interface PolicyInput {
   secretCaps?: { broker: boolean; nativeAllowed: boolean; noBroker?: string };
   /** What the environment facets may know about the router (the router's proxy, declared egress). Absent: built from `secretCaps`. */
   environmentCaps?: EnvironmentPlanContext;
+  /** Leave recorded check results out (the box a check makes, which may clear a downgrade). */
+  ignoreChecks?: boolean;
 }

@@ -27,6 +27,7 @@ import { planSecrets } from "../secrets/bindings.js";
 import { environmentPlan, needsEnvironmentPlan } from "../environments/plan.js";
 import { secretConfinement } from "../environments/network.js";
 import { measuredSetupMs, preparedBuild } from "../environments/builds.js";
+import { checkContext, secretFailureText } from "../environments/checks.js";
 import type { Billing, Candidate, PolicyInput, Skip } from "./types.js";
 
 const HOUR = 3_600_000;
@@ -144,16 +145,20 @@ function assess(input: PolicyInput, adapter: ProviderAdapter, budget: Budget | u
       return { reason: `isolation ${isolation} is weaker than ${spec.minIsolation}` };
     }
   }
+  // A failed check (still within environments.checks.maxAgeDays) rules out the enforcement or the secret level it failed for.
+  const checks = input.ignoreChecks ? undefined : checkContext(data, id, now, config.environments.checks.maxAgeDays);
   if (spec.secretBindings?.length) {
     const caps = input.secretCaps ?? { broker: false, nativeAllowed: true };
     const min = spec.minSecretProtection ?? config.secrets.broker.minProtection;
     const seal = SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed;
     const envCaps = input.environmentCaps ?? { secretCaps: caps };
-    const confinement = secretConfinement(spec.network, adapter, envCaps, spec.environment?.setup?.network, spec.secretBindings.flatMap((b) => b.hosts), seal);
-    const sp = planSecrets(adapter, spec.secretBindings, { ...caps, seal, confinement, ...(cfg?.secretProtection ? { override: cfg.secretProtection } : {}) });
+    const confinement = secretConfinement(spec.network, adapter, { ...envCaps, ...checks }, spec.environment?.setup?.network, spec.secretBindings.flatMap((b) => b.hosts), seal);
+    const failed = checks?.secretChecks?.[id];
+    const checkFailure = failed ? secretFailureText(failed) : undefined;
+    const sp = planSecrets(adapter, spec.secretBindings, { ...caps, seal, confinement, ...(checkFailure ? { checkFailure } : {}), ...(cfg?.secretProtection ? { override: cfg.secretProtection } : {}) });
     if ("reason" in sp) return { reason: sp.reason };
     if (SECRET_PROTECTION_STRENGTH[sp.level] < SECRET_PROTECTION_STRENGTH[min]) {
-      const why = sp.level === "brokered" && confinement.why ? ` (${confinement.why})` : "";
+      const why = sp.level === "brokered" && confinement.why ? ` (${confinement.why})` : sp.level === "injected" && checkFailure ? ` (${checkFailure})` : "";
       return { reason: `secret protection ${sp.level} is weaker than ${min}${why}` };
     }
   }
@@ -165,7 +170,7 @@ function assess(input: PolicyInput, adapter: ProviderAdapter, budget: Budget | u
     prepared = build !== undefined;
     // The environment's facets (start, network, setup, repos), on the merged spec.
     const caps = input.environmentCaps ?? (input.secretCaps ? { secretCaps: input.secretCaps } : {});
-    const ep = environmentPlan(spec, adapter, { ...caps, ...(build?.ref ? { prepared: build.ref } : {}) });
+    const ep = environmentPlan(spec, adapter, { ...caps, ...checks, ...(build?.ref ? { prepared: build.ref } : {}) });
     if (ep.problem) return { reason: ep.problem };
     setupMs = prepared || spec.environment?.setup?.script === undefined ? 0 : measuredSetupMs(data, spec.environment.name, id);
   }

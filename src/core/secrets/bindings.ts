@@ -182,6 +182,12 @@ export interface SecretCapabilities {
    * secrets is bound to makes it `brokered`. Absent: an adapter that locks egress, asked for sealed.
    */
   confinement?: { sealed: boolean; why?: string };
+  /**
+   * Set while the provider's last `secrets` check failed (a box saw something other than its
+   * placeholder): its gateway delivery counts as `injected`, whatever the confinement, until a later
+   * check passes. Native delivery isn't checked this way and keeps its level.
+   */
+  checkFailure?: string;
   /** Config override for this provider's level (`providers.<id>.secretProtection`). */
   override?: SecretProtection;
 }
@@ -202,7 +208,7 @@ export function planSecrets(adapter: ProviderAdapter, bindings: Binding[], caps:
     } else if (caps.broker && b.baseUrlEnv && !b.hosts[0]!.startsWith("*.")) {
       delivery[b.name] = "gateway";
       const sealed = caps.confinement ? caps.confinement.sealed : locksEgress(info) && caps.seal === true;
-      levels[b.name] = sealed ? "sealed" : "brokered";
+      levels[b.name] = caps.checkFailure !== undefined ? "injected" : sealed ? "sealed" : "brokered";
     } else if (!caps.broker && b.baseUrlEnv) {
       return { reason: `can't broker ${b.name}: it doesn't inject secrets itself, and ${caps.noBroker ?? "no broker is configured (secrets.broker.url)"}` };
     } else {

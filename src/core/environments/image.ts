@@ -114,7 +114,7 @@ export function imageBuilderTarget(opts: ImageBuilderOptions, run: Run = runDock
     kill: unsupported,
 
     async buildPrepared(req: PrepareRequest) {
-      const network = buildNetwork(req.setupNetwork);
+      const network = buildNetwork(compileNetwork(req.setupNetwork));
       if (typeof network === "object") throw new SandboxRouterError("invalid", network.problem, IMAGE_TARGET);
       const tag = imageTag(req.name, registry);
       const dir = await mkdtemp(join(tmpdir(), "sbr-image-"));

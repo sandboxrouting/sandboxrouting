@@ -14,6 +14,7 @@ import * as m0004 from "./migrations/0004_hosted_router.js";
 import * as m0005 from "./migrations/0005_secret_sources.js";
 import * as m0006 from "./migrations/0006_broker_grants.js";
 import * as m0007 from "./migrations/0007_environments.js";
+import * as m0008 from "./migrations/0008_environment_builds.js";
 
 export interface Migration {
   version: number;
@@ -29,6 +30,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 5, name: m0005.name, sql: m0005.sql },
   { version: 6, name: m0006.name, sql: m0006.sql },
   { version: 7, name: m0007.name, sql: m0007.sql },
+  { version: 8, name: m0008.name, sql: m0008.sql },
 ];
 
 /** Any 64-bit number unique to this purpose. */

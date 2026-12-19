@@ -1139,8 +1139,8 @@ N providers" with a number we measured.
 | 2. Network, provider-enforced | built (wave 1); live `check` on cloud providers not yet run |
 | 3. Network through the router's proxy | not started (shares brokered secrets phase 4) |
 | 4. Preparation | built: docker for real, the other adapters against mocked wire or SDK; live cloud builds not yet run |
-| 5. Hosted and dashboard | built (see below); build rows and the ledger mapping not yet done |
-| 6. The rest | GitHub Action `environment` input, drafts with `propose_environment_change` and `sbr environment promote` done; the rest not started |
+| 5. Hosted and dashboard | built (see below); build rows and the ledger mapping came with phase 6 |
+| 6. The rest | built (see below): promote over REST, hosted builds, MCP build tools and `check_environment`, live network switching, the OCI image tier, repository import; scheduled checks on the hosted catalog not started |
 | 7. Hardening | not started |
 
 Phase 1 core, as built (the recommended default of every decision in section 13; decision 6 ships as
@@ -1260,3 +1260,49 @@ Phase 5, as built:
 - Not yet: a 1Password item picker in the editor (references are typed), build history in the
   dashboard (phase 4). Self-hosted routers that report must list `sandboxrouting.environment` in
   `report.metadataKeys` for the Environment column to fill in.
+
+Phase 6, as built:
+
+- Promote everywhere: `GET /v1/environments/{name}/draft` and `POST …/promote {draft?}` on `sbr serve`
+  (promote behind `restWrites`, 405 otherwise; 409 `{current}` when the draft isn't the one a person
+  reviewed: `checkReviewedDraft` in `store.ts`, in the file store under its write lock); remote
+  `environments.draft/promote`; `sbr environment promote` works over a remote router.
+- Hosted builds: back migration 8 drops 0007's placeholder `environment_builds` (its columns didn't
+  hold a build record, and its CHECKs disagreed with the lifecycle: a building build may know its
+  ref, a retired one keeps it) and makes it again with the record's fields and the lifecycle's
+  invariants as CHECKs. `PostgresLedger` reads builds with the ledger and writes what an update
+  changed in its transaction; the JSON keeps an empty map (a ledger saved before moves its builds
+  over at its next write). Hosted `prepare` is `lazy`; `POST /internal/sweep` runs
+  `router.environments.runBuilds({max})` per account after `sweep({remote, builds: false})`, with
+  `buildsPerAccount` and `buildBudgetMs`. back `GET /v1/environments/:name/builds`,
+  `POST /v1/environments/:name/prepare` (admin) through `environmentBuilder` (hosted-router/server.ts);
+  the dashboard's Builds tab.
+- MCP `prepare_environment`, `environment_builds` (the hosted router's MCP gets them too, `wait`
+  ignored there), `switch_sandbox_network` (narrow only), and `check_environment` behind
+  `environments.mcp.mayCheck` (default false).
+- Live network switching: `router.switchNetwork(id, env | {environment} | {network}, {mayWiden})`
+  through `adapter.setNetwork` where `egress.liveUpdate`, refused when the facet can't express the
+  target exactly; `widerNetwork()` (`switch.ts`) decides widening (a person surface only: SDK, CLI,
+  REST with `restWrites`); recorded on `EnvironmentRecord.network` by the `networkSwitched` transition
+  (guard in the write; on a lost race the provider gets the record's network back). CLI
+  `sbr environment switch-network`, REST `POST /v1/sandboxes/{id}/network` (not stable).
+- The OCI image tier (7.3) behind `environments.imageBuilder {via: "docker", registry?}`
+  (`image.ts`). Design: rather than a second store of images, the image is a build for a pseudo
+  provider, the build target `oci-image` (`imageBuilderTarget()`: an adapter with `buildPrepared`,
+  `deletePrepared` and `listPrepared` only), so it shares the build record, key, lifecycle, queue,
+  leases, `prepare`/`builds` and the sweep with provider builds: one home. Its `prepareVersion`
+  includes the registry, so changing registries rebuilds. A create's reservation picks the
+  provider's own usable build first, else a usable image build when the provider takes
+  `customImage` and can reach the tag (`canUseImage`: with no registry, docker only), records
+  `start: "image"` and `build`, and skips setup. Refused (`imageBuildProblem`): no image to start
+  from, repositories (never baked into an image a registry serves), a `limited` setup network or a
+  `deny` list (`docker build` can't enforce them). Hosted config refuses `imageBuilder`.
+- Repository import: `importFromRepo()` (`import.ts`) reads `.sandboxrouting/environment.json` from a
+  local path (reads confined to the repository by realpath) or a GitHub URL (the archive, only that
+  directory extracted), and `sbr environment create --from repo:` saves it as a draft only, printing
+  what it would allow. The dashboard's Import (History tab) pastes the file and saves a draft.
+- Tests: `test/environments-switch-network.test.ts` (fake providers and real Docker),
+  `test/environments-image.test.ts` (real Docker, a local image), `test/environments-drafts-builds.test.ts`,
+  `back/test/hosted-builds.test.ts` (PGlite, fake adapters), `dashboard/test/environment-import.test.ts`.
+- Not yet: scheduled checks on the hosted catalog; pushing to a registry tested only by its code
+  path (no registry in the test environment); live network switching tested on docker only.

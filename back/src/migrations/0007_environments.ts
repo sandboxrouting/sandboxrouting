@@ -14,10 +14,8 @@
 // CHECK refuses a secret binding with a value, as broker_grants does.
 //
 // environment_builds: prepared artifacts per provider (plan section 7.4), the hosted form of the
-// ledger's environmentBuilds. TODO(environments phase 4 integration): the router-side build
-// lifecycle (src/core/environments/builds.ts) is written separately; mapping it onto this table
-// (PostgresLedger, back/src/hosted-router/ledger.ts) and running builds from the hosted sweep is
-// integration work. Nothing writes it yet.
+// ledger's environmentBuilds. Replaced by 0008_environment_builds, which gives it the build
+// record's columns; PostgresLedger (back/src/hosted-router/ledger.ts) writes it.
 //
 // environment_events: who did what to an environment and when, with the JSON diff and what the
 // new version allows that the old one didn't, for the dashboard's history.

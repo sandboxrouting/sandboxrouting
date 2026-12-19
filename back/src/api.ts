@@ -362,6 +362,53 @@ export interface EnvironmentPlanView {
   route: unknown;
 }
 
+/**
+ * One prepared build of an environment on one provider (the router's build record, its status
+ * worked out now). `status` is what to show: `stale` (a ready build the provider expired or the
+ * adapter's prepare version moved past) and `retrying` (failed, attempts left) are derived.
+ */
+export interface EnvironmentBuildView {
+  provider: string;
+  /** The build's cache key (12 hex). */
+  hash: string;
+  /** The environment version it was queued for. */
+  version: string;
+  state: "queued" | "building" | "ready" | "failed" | "retired";
+  status: "queued" | "building" | "ready" | "stale" | "retrying" | "failed" | "retired";
+  /** A create on its provider would start from it now. */
+  usable: boolean;
+  /** It is the build the current version uses on its provider. */
+  current: boolean;
+  /** Why it is stale, failed for good or retrying. */
+  why: string | null;
+  bytes: number | null;
+  attempts: number;
+  lastError: string | null;
+  buildMs: number | null;
+  createdAt: string;
+  updatedAt: string;
+  readyAt: string | null;
+  usedAt: string | null;
+  expiresAt: string | null;
+}
+
+/** GET /v1/environments/:name/builds: its prepared builds, by provider, newest first. */
+export interface EnvironmentBuildsView extends Timed {
+  name: string;
+  builds: EnvironmentBuildView[];
+}
+
+/**
+ * POST /v1/environments/:name/prepare (admin): the builds it queued (or found ready), and the
+ * providers it couldn't use, with why. The hosted sweep runs queued builds.
+ */
+export interface EnvironmentPrepareView extends Timed {
+  name: string;
+  version: string;
+  builds: EnvironmentBuildView[];
+  skipped: { provider: string; reason: string }[];
+}
+
 /** DELETE /v1/environments/:name: its versions stay, for boxes and jobs made from them. */
 export interface EnvironmentDeleted {
   name: string;

@@ -839,7 +839,7 @@ That runs Postgres, back on port 8787 and the dashboard on port 3000. Sign in wi
 |---|---|
 | `DATABASE_URL` | back's database (required). It never migrates; it refuses to start while one is pending. |
 | `SBR_SECRETS_KEY` or `SBR_KMS_KEY` | The same key back seals saved provider keys with (required): this service opens them. |
-| `SBR_SWEEP_TOKEN` | Lets a cron call `POST /internal/sweep`: deletes sandboxes past deadlines their provider doesn't enforce, and boxes the ledger closed that still run. Run it every few minutes. |
+| `SBR_SWEEP_TOKEN` | Lets a cron call `POST /internal/sweep`: deletes sandboxes past deadlines their provider doesn't enforce, and boxes the ledger closed that still run; runs queued prepared builds of environments (a few per account per run). Run it every few minutes. |
 | `SBR_HOSTED_MAX_LIVE` | Live sandboxes an account may have at once. Default 10. |
 | `PORT` | Default 8788. |
 

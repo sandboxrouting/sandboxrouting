@@ -232,15 +232,23 @@ describe("impossible rows are unrepresentable", () => {
     const { rows } = await db.query<{ id: string }>("INSERT INTO users (github_id, login) VALUES (77, 'u') RETURNING id");
     await expect(env("account", rows[0]!.id)).rejects.toThrow(/check constraint/i);
     await env("account", null);
-    const build = (state: string, ref: string | null, lease: string | null) =>
+    const build = (state: string, ref: string | null, lease: string | null, more: { notBefore?: string; retiredAt?: string; uncacheable?: string } = {}) =>
       db.query(
-        "INSERT INTO environment_builds (account_id, name, hash, provider, state, ref, lease_owner, lease_until) VALUES ($1, 'e', 'abcdefabcdef', 'e2b', $2, $3, $4, $5)",
-        [account, state, ref, lease && "router-1", lease],
+        `INSERT INTO environment_builds (account_id, name, hash, provider, version, artifact, state, via, prepare_version, attempts, ref, lease_owner, lease_until,
+           not_before, retired_at, uncacheable, created_at, updated_at)
+         VALUES ($1, 'e', 'abcdefabcdef', 'e2b', '1', 'sbr-e-abcdefabcdef', $2, 'recipe', '1', 0, $3, $4, $5, $6, $7, $8, now(), now())`,
+        [account, state, ref, lease && "router-1", lease, more.notBefore ?? null, more.retiredAt ?? null, more.uncacheable ?? null],
       );
     await expect(build("ready", null, null)).rejects.toThrow(/check constraint/i);
+    await expect(build("retired", null, null, { retiredAt: t })).rejects.toThrow(/check constraint/i);
+    await expect(build("retired", "tpl-1", null)).rejects.toThrow(/check constraint/i);
     await expect(build("queued", "tpl-1", null)).rejects.toThrow(/check constraint/i);
+    await expect(build("failed", null, null)).rejects.toThrow(/check constraint/i);
+    await expect(build("queued", null, null, { uncacheable: "writes a secret" })).rejects.toThrow(/check constraint/i);
     await expect(build("building", null, null)).rejects.toThrow(/check constraint/i);
-    await build("building", null, t);
+    await expect(build("ready", "tpl-1", t)).rejects.toThrow(/check constraint/i);
+    // A building build may know its ref already (after the snapshot, before the check box).
+    await build("building", "tpl-1", t);
     await expect(
       db.query("INSERT INTO environment_events (account_id, name, actor, action, version, diff) VALUES ($1, 'e', 't', 'delete', 1, '{}')", [account]),
     ).rejects.toThrow(/check constraint/i);

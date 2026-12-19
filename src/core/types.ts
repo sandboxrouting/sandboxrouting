@@ -336,8 +336,9 @@ export interface PrepareRequest {
   /**
    * The network setup runs with: the environment's setup network, else its runtime one. A builder
    * that can enforce it applies it; one that can't enforce what it asks for refuses the build.
+   * The policy as declared (plain JSON); `compileNetwork` gives its entries.
    */
-  setupNetwork?: CompiledNetwork;
+  setupNetwork?: NetworkPolicy;
 }
 
 /** One kind of destination a provider's egress control can match. */

@@ -108,6 +108,9 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
     maxLive: deps.maxLive,
     now,
     compactAfterDays: HOSTED_COMPACT_AFTER_DAYS,
+    // A create from an environment with setup queues its build (config environments.prepare can say
+    // "explicit"); the hosted sweep runs queued builds, a few per account per run (server.ts).
+    prepare: "lazy",
     secrets,
     // Read from Postgres on every lookup, for this caller: its scope, sign-in and key allow list.
     environments: new PostgresEnvironmentStore(db, "principal" in acting ? { principal: acting.principal } : { accountId }),

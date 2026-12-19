@@ -29,6 +29,18 @@ export function memory(mib: number): string {
   return mib >= 1024 ? `${nf(1).format(mib / 1024)} GiB` : `${mib} MiB`;
 }
 
+export function bytes(n: number | null | undefined): string {
+  if (n === null || n === undefined) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return i === 0 ? `${v} B` : `${nf(v < 10 ? 1 : 0).format(v)} ${units[i]}`;
+}
+
 export function ms(n: number | undefined): string {
   if (n === undefined) return "—";
   return n < 1000 ? `${Math.round(n)} ms` : `${nf(1).format(n / 1000)} s`;

@@ -270,7 +270,7 @@ describe("bring-up applies the network at the right moments", () => {
     expect(events[0]).toBe("network limited pypi.org");
     expect(events.filter((e) => e.startsWith("network"))).toHaveLength(1);
     expect(a.specs.get(sbx.providerSandboxId)).not.toHaveProperty("compiledNetwork");
-    expect((await r.ledger.read()).sandboxes[sbx.id]!.environment!.network).toEqual({ mode: "limited", enforcement: "provider" });
+    expect((await r.ledger.read()).sandboxes[sbx.id]!.environment!.network).toEqual({ mode: "limited", enforcement: "provider", policy: { mode: "limited", allow: ["pypi.org"] } });
   });
 
   it("after create with nothing else to bring up: still applied before create returns", async () => {

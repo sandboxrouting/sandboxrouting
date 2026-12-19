@@ -1,9 +1,10 @@
 // What the hosted router takes from the router's own sources (../../../src). Like ../router.ts,
 // the one place these paths are written.
-export { SandboxRouter, OWNER_KEY, ENVIRONMENT_KEY, type EnvironmentPlanReport } from "../../../src/core/router.js";
+export { SandboxRouter, OWNER_KEY, ENVIRONMENT_KEY, type EnvironmentPlanReport, type PrepareReport } from "../../../src/core/router.js";
 export type { EnvironmentSpec } from "../../../src/core/environments/types.js";
 export { emptyLedger, type Ledger, type LedgerData } from "../../../src/core/ledger.js";
 export { validateRecord } from "../../../src/core/state.js";
+export { BUILD_STATES, buildKey, type BuildRecord, type BuildView } from "../../../src/core/environments/builds.js";
 export { validateJob } from "../../../src/core/jobs/state.js";
 export { SandboxRouterError } from "../../../src/core/errors.js";
 export type { ProviderAdapter, SandboxSpec } from "../../../src/core/types.js";

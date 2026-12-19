@@ -272,11 +272,13 @@ await router.environments.promote("web");   // a draft a person reviewed (see MC
 sbr environment list                     # alias: sbr environments
 sbr environment show <name>[@version] [--json]
 sbr environment create <name> [--from <file>] [--image <ref>] [--allow <host>]... [--preset <name>]... [--setup-file <f.sh>]
+sbr environment create <name> --from repo:<path or https://github.com/owner/repo[#ref]>   # a draft only
 sbr environment edit <name>              # $EDITOR on environments/<name>.json; checked, compare-and-set
 sbr environment diff <name>@<a> <name>@<b>
 sbr environment plan <name> [--explain] [spec flags]
 sbr environment delete <name>
-sbr environment promote <name>           # a draft becomes the definition
+sbr environment promote <name>           # a draft becomes the definition (locally or over REST)
+sbr environment switch-network <sandbox> <env>   # a running box takes another environment's network
 sbr environment check <name> [--provider <id>]... [--json]   # a box per provider, probed from inside (Network)
 sbr create --environment python-ci [spec flags]
 sbr run -E python-ci -- pytest -q
@@ -292,9 +294,24 @@ sbr route --environment python-ci        # skip reasons include each provider's 
 - `diff` lists every field that changed, then what the second version allows that the first didn't.
 - `plan --explain` is the compatibility matrix: every provider, every facet (start, network, setup,
   repositories, variables), and its place in the order or why it is skipped.
+- `promote` shows the draft's diff against the current version and what it widens, then promotes
+  exactly that draft: if someone replaced the draft meanwhile, it refuses (409 over REST) and says so.
 
-With `SBR_ROUTER_URL` set, every one of these but `promote` and `check` goes to that router over REST (writes
-only if it takes them), and `create`/`run -E` make boxes there.
+With `SBR_ROUTER_URL` set, every one of these but `check` and `create --from repo:` goes to that router
+over REST (writes, `promote` included, only if it takes them), and `create`/`run -E` make boxes there.
+
+### Importing a definition from a repository
+
+A repository can carry the environment its work needs in `.sandboxrouting/environment.json` (paths
+in it, such as a setup script's `file`, are read relative to `.sandboxrouting/` and may not leave
+the repository, symlinks included). `sbr environment create <name> --from repo:<path>` reads it from
+a local checkout; `--from repo:https://github.com/<owner>/<repo>[#<ref>]` fetches only that
+directory from GitHub's archive of the repository (with `GITHUB_TOKEN` when set; no other host).
+It is saved **only as a draft**, never as the definition, and the command prints what it would
+allow (hosts, presets, secrets, the setup script) and the `promote` to run once a person has read
+it. A repository is somebody else's text: importing it can't widen anything by itself. It can't be
+combined with `--image`, `--allow`, `--preset` or `--setup-file`. The dashboard's environment page
+has the same as **Import** on its History tab: paste the file, review the diff, save as a draft.
 
 ## REST
 
@@ -307,9 +324,16 @@ Not part of the stable contract ([rest.md](rest.md)); listed at the top of `src/
 | `POST /v1/environments/{name}/plan` `{spec?}` | 200 `{name, version, hash, providers: [{provider, plan, skipped?}], route}`; `spec` merges over the environment as a create would |
 | `PUT /v1/environments/{name}` `{spec, baseVersion}` | 201 the new version. `baseVersion` is the version the change was made from (`null` or absent: a new one); 409 `{error, kind: "conflict", current}` when it isn't current any more |
 | `DELETE /v1/environments/{name}[?baseVersion=]` | 200 `{name, deleted: true}`; 404 when there is none; 409 when stale |
+| `GET /v1/environments/{name}/draft` | 200 the draft `{name, version, hash, spec}`; 404 when there is none |
+| `POST /v1/environments/{name}/promote` `{draft?}` | 200 the new current version, with `was` (the version it replaced, or `null`) and `widens`; with `draft` (the hash a person reviewed), 409 `{current}` when the draft is another one by now; 404 without a draft |
+| `GET /v1/environments/{name}/builds` | 200 `[build]`: its prepared builds on each provider, statuses worked out now (Preparation) |
+| `POST /v1/environments/{name}/prepare` `{providers?, wait?}` | 200 `{name, version, builds, skipped}` |
+| `POST /v1/sandboxes/{id}/network` `{environment}` or `{network}` | 200 `{id, provider, network}`: the running box's network now (Switching a box's network) |
 
-`PUT` and `DELETE` answer 405 `{error, kind: "unsupported"}` (with `Allow: GET`) unless config
-`environments.restWrites` is true: on `sbr serve`, definitions are files by default. A written `spec`
+`PUT`, `DELETE` and `promote` answer 405 `{error, kind: "unsupported"}` (with `Allow: GET` on the
+first two) unless config `environments.restWrites` is true: on `sbr serve`, definitions are files by
+default. Without it, a network switch over REST may only narrow; with it, a REST caller is a person
+and may widen (send `widen: false` to refuse widening anyway). A written `spec`
 is the stored form: scripts and file contents inline, secrets as references; a file path or a
 secret's value is 400. `POST /v1/sandboxes`, `POST /v1/route`, `POST /v1/jobs` (`sandbox`) and
 `POST /v1/sandboxes/{id}/move` (`spec`) take `environment` as a name string; an object is 400.
@@ -330,6 +354,14 @@ secret's value is 400. `POST /v1/sandboxes`, `POST /v1/route`, `POST /v1/jobs` (
 - `propose_environment_change {name, spec}`, only with `environments.mcp.mayPropose: true`: saves
   `environments/<name>.draft.json`, which no box can use, and answers with what it would widen. A
   person reviews it (`sbr environment show`, `diff`) and runs `sbr environment promote <name>`.
+- `prepare_environment {name, providers?, wait?}`: queues a prepared build per provider (or finds one
+  ready) and says which providers it couldn't use and why; `wait` runs them before answering, except
+  on the hosted router, where its sweep runs builds. `environment_builds {name}`: each build's status.
+  Both within `mayUse`.
+- `switch_sandbox_network {id, environment | network}`: narrows a running box's network to another
+  environment's (or to a policy). A client may only narrow; widening is for a person.
+- `check_environment {name, providers?}`, only with `environments.mcp.mayCheck: true` (default false,
+  because it creates a box on each provider and bills for them): `router.environments.check`.
 
 ## GitHub Action
 
@@ -488,6 +520,57 @@ GET  /v1/environments/python-ci/builds
 POST /v1/environments/python-ci/prepare   {"providers": ["e2b"], "wait": true}   (not stable yet)
 ```
 
+### Images: one build for the providers that can't prepare
+
+Most providers that run an arbitrary image (`customImage`) have no prepared builds of their own.
+With config `environments.imageBuilder`, the router builds the environment into an OCI image once and
+those providers start from it:
+
+```json
+{ "environments": { "imageBuilder": { "via": "docker", "registry": "ghcr.io/acme" } } }
+```
+
+- **One lifecycle, one home.** The image is a build like any other, for a build target named
+  `oci-image` instead of a provider: the same record in `environmentBuilds` keyed
+  `<env>@<hash>/oci-image`, the same queue, leases, backoff, `prepare`, `builds`, sweep and
+  retirement. There is no second store of "which image is current": the build record is it.
+- **Building.** `docker build` on the router's machine, in a temporary directory: a generated
+  Dockerfile (`FROM <image>`, the files, the setup script, `cwd`) and nothing else, run with the
+  environment's setup network (`none` builds offline; a `limited` setup network is refused, because
+  `docker build` can't enforce one, and so is a `deny` list). The tag is
+  `<registry>/sbr-<env>:<hash12>` (no registry: `sbr-<env>:<hash12>` in the local Docker), labelled
+  `sandboxrouting.image`. It is pushed only when `registry` is set.
+- **Never baked:** variables and secrets (as for every build) and **repositories**: an environment
+  with repositories gets no image, because an image pushed to a registry is readable by whoever can
+  pull it. Its boxes fetch them on create, as before.
+- **Using.** A create on a provider with no usable build of its own, that takes `customImage`,
+  starts from the image (`image: <tag>`) and skips setup. Without a registry only the `docker`
+  provider can reach a local tag; with one, a provider needs to be able to pull it (a public
+  registry, or the provider's own pull credentials). The box's record says
+  `environment.start: "image"` and `environment.build: "<env>@<hash>/oci-image"`.
+- **Lazy, explicit, and the sweep** behave as for provider builds. `prepare` includes the
+  `oci-image` target when some provider routing would use can start from it, and says why not
+  otherwise ("the image tier is off", "an image never bakes repositories", …). The sweep deletes
+  retired images (`docker rmi`) and orphaned local ones it labelled.
+- Not on the hosted router: it would build with Docker on the router's own machine (hosted config
+  refuses `imageBuilder`).
+
+### On the hosted router
+
+Builds there are the same records, kept in the `environment_builds` table (one row per build,
+written in the same transaction as the rest of the account's ledger, under its lock) instead of the
+ledger's JSON. `environments.prepare` is `lazy` by default there: a create from an environment with
+setup runs it on create and queues a build. The hosted sweep (`POST /internal/sweep`) runs queued
+builds after reconciling each account's boxes, at most `buildsPerAccount` (default 2) per account
+per run, and starts none once the run is `buildBudgetMs` (default 15 minutes) old; a build that
+started runs to its end, or its lease lapses and the next run queues it again. Its answer counts
+them: `builds: {ran, ready, failed, deferred}`. The sweep also retires and deletes as above.
+
+The dashboard's environment page has a **Builds** tab (each build's provider, version, status and
+why, size, age, build time and last error) with **Prepare now** (admins), backed by back's
+`GET /v1/environments/:name/builds` and `POST /v1/environments/:name/prepare` (admin; 202, queued for
+the sweep). MCP's `prepare_environment` there queues and never waits.
+
 ## Network
 
 `network` says what a box may reach: `{mode, allow, presets, deny, minEnforcement, dns}`.
@@ -593,6 +676,32 @@ provider's source and the date it was checked):
 
 E2B-compatible services (the adapters built on E2B's API) never get a policy: only E2B itself says it
 enforces one.
+
+### Switching a box's network
+
+A running box made from an environment can take another environment's network without being
+replaced (the files, processes and everything else in it stay), where the provider updates egress
+live (`egress.liveUpdate` and `setNetwork`: docker, e2b, sprites, …):
+
+```text
+sbr environment switch-network <sandbox> <env>
+router.switchNetwork(id, "offline")                         // or { environment }, or { network: {...} }
+POST /v1/sandboxes/{id}/network  {"environment": "offline"}  (not stable)
+MCP  switch_sandbox_network {id, environment}
+```
+
+- **Only a person widens.** A switch to a network that allows anything the box's current one
+  doesn't (a host, a preset, an address, lifting a `deny` entry, `open` after `limited`) is refused
+  unless it comes from the SDK or the CLI, or REST with `environments.restWrites`. An MCP client may
+  only narrow. Narrowing to `none` is always allowed.
+- **Exact or refuse.** The target goes through the same network facet as a create on that provider:
+  a policy its control can't express exactly is refused, never applied approximately; so is one the
+  box's enforcement can't keep (advisory, or a provider the router can't change live).
+- **One home.** The box's record keeps its network (`environment.network`: mode, enforcement, the
+  policy, and `from`, `switchedAt`, `widened` after a switch), written by one transition
+  (`networkSwitched`) whose guard sits in the write: a switch that raced another is refused, and the
+  provider gets the record's network back, so the box and the record converge.
+- Not for a box still in bring-up, a box not made from an environment, or one that isn't running.
 
 ### Checking it: `sbr environment check`
 

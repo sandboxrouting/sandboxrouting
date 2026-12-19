@@ -168,7 +168,7 @@ describe.skipIf(!dockerUp)("docker: network policies (real containers)", () => {
     );
     const docker = report.providers[0]!;
     expect(docker.status, docker.reason).toBe("checked");
-    expect(docker.network).toEqual({ mode: "limited", enforcement: "router" });
+    expect(docker.network).toMatchObject({ mode: "limited", enforcement: "router", policy: { mode: "limited" } });
     const failed = docker.rows.filter((r) => r.result === "fail");
     expect(failed, JSON.stringify(failed)).toEqual([]);
     const byCheck = (c: string) => docker.rows.filter((r) => r.check === c);

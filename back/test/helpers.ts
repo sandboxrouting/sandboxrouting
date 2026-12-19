@@ -75,7 +75,7 @@ export interface Fixture {
 }
 
 export async function fixture(
-  opts: { plugins?: BackPlugins; sweepToken?: string; db?: Db; github?: GitHubConfig; secrets?: SecretBox; operatorToken?: string; planEnvironment?: AppOptions["planEnvironment"] } = {},
+  opts: { plugins?: BackPlugins; sweepToken?: string; db?: Db; github?: GitHubConfig; secrets?: SecretBox; operatorToken?: string; planEnvironment?: AppOptions["planEnvironment"]; environmentBuilds?: AppOptions["environmentBuilds"] } = {},
 ): Promise<Fixture> {
   const db = opts.db ?? (await freshDb());
   const { accountId, adminToken } = await createAccount(db, "test");
@@ -89,6 +89,7 @@ export async function fixture(
     ...(opts.secrets ? { secrets: opts.secrets } : {}),
     ...(opts.operatorToken ? { operatorToken: opts.operatorToken } : {}),
     ...(opts.planEnvironment ? { planEnvironment: opts.planEnvironment } : {}),
+    ...(opts.environmentBuilds ? { environmentBuilds: opts.environmentBuilds } : {}),
   };
   const app = createApp(appOpts);
   const call: Fixture["call"] = async (method, path, o = {}) => {

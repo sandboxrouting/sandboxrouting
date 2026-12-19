@@ -10,7 +10,9 @@
 //   /v1/…                          the router's REST API (src/server/http.ts), without /v1/jobs
 //   POST /internal/sweep           sweep token: reconciles every account with sandboxes that may
 //                                  still be running (deadlines the provider doesn't enforce, boxes
-//                                  the ledger closed but the provider still runs), then the broker's
+//                                  the ledger closed but the provider still runs) or prepared builds
+//                                  to run, retire or delete; runs queued builds, a few per account
+//                                  and none once the run's time budget is spent; then the broker's
 //                                  grants (revokes those whose sandbox ended, deletes old ones)
 //   GET  /health                   checks the database
 //   GET  /robots.txt               no crawler. This host is an API on the Search Console domain,
@@ -37,7 +39,7 @@ import { accountRouter, type AccountRouterDeps } from "./account.js";
 import { registerVaultTools } from "./tools.js";
 import { registerEnvironmentTools } from "./environment-tools.js";
 import { reconcileGrants } from "./grants.js";
-import { createMcpServer, handleRequest, type EnvironmentPlanReport, type EnvironmentSpec, type OpSdkOptions, type ProviderAdapter, type SandboxSpec } from "./from-router.js";
+import { createMcpServer, handleRequest, type BuildView, type PrepareReport, type EnvironmentPlanReport, type EnvironmentSpec, type OpSdkOptions, type ProviderAdapter, type SandboxSpec } from "./from-router.js";
 
 export interface HostedOptions {
   db: Db;
@@ -50,6 +52,13 @@ export interface HostedOptions {
   maxLive?: number;
   /** The hosted broker's public URL (SBR_BROKER_URL). Without it, no gateway brokering. */
   brokerUrl?: string;
+  /** Prepared builds one sweep starts per account, at most. Default 2. */
+  buildsPerAccount?: number;
+  /**
+   * How long into a sweep a build may still start, in ms. A build that started runs to its end (or
+   * its lease runs out and the next sweep queues it again); none starts after. Default 15 minutes.
+   */
+  buildBudgetMs?: number;
   /** The providers it runs. Default: the hosted catalog's. */
   adapters?: () => ProviderAdapter[];
   version?: string;
@@ -102,6 +111,8 @@ export interface SweepResult {
   errors: number;
   /** Broker grants revoked because their sandbox ended, and old ones deleted. */
   grants: { revoked: number; forgotten: number };
+  /** Prepared builds this sweep ran (by how they ended), and accounts whose queued builds wait for the next one (the time budget ran out). */
+  builds: { ran: number; ready: number; failed: number; deferred: number };
 }
 
 /** What every account router this service builds shares. */
@@ -131,6 +142,23 @@ export function accountRouterDeps(opts: HostedOptions): AccountRouterDeps {
 export function environmentPlanner(opts: HostedOptions): (p: Principal, environment: string | EnvironmentSpec, request: SandboxSpec) => Promise<EnvironmentPlanReport> {
   const deps = accountRouterDeps(opts);
   return async (p, environment, request) => (await accountRouter(deps, { principal: p })).environments.plan(environment, request);
+}
+
+/**
+ * An environment's prepared builds on the caller's account router (`router.environments.builds`),
+ * for back's GET /v1/environments/:name/builds; and `prepare`, queuing a build per provider for
+ * back's POST /v1/environments/:name/prepare. Queuing only: the hosted sweep runs the builds.
+ */
+export function environmentBuilder(opts: HostedOptions): {
+  builds: (p: Principal, environment: string) => Promise<BuildView[]>;
+  prepare: (p: Principal, environment: string, providers?: string[]) => Promise<PrepareReport>;
+} {
+  const deps = accountRouterDeps(opts);
+  return {
+    builds: async (p, environment) => (await accountRouter(deps, { principal: p })).environments.builds(environment),
+    prepare: async (p, environment, providers) =>
+      (await accountRouter(deps, { principal: p })).environments.prepare(environment, { ...(providers ? { providers } : {}), wait: false }),
+  };
 }
 
 export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
@@ -176,22 +204,48 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
   }
 
   async function sweepAll(): Promise<SweepResult> {
+    const startedAt = Date.now();
+    const perAccount = opts.buildsPerAccount ?? 2;
+    const budgetMs = opts.buildBudgetMs ?? 15 * 60_000;
     // Accounts with something that may still be running, or that changed in the last day (a
-    // kill that failed after its stop was recorded leaves a box only the remote sweep reaps).
+    // kill that failed after its stop was recorded leaves a box only the remote sweep reaps), or
+    // with prepared builds to run, retire or delete (a ready one unused for a day may be superseded).
     const { rows } = await db.query<{ account_id: string }>(
       `SELECT account_id FROM router_ledgers r
        WHERE r.updated_at > now() - interval '1 day'
           OR EXISTS (SELECT 1 FROM jsonb_each(r.data->'sandboxes') s WHERE s.value->>'state' IN ('creating', 'running', 'paused'))
+          OR EXISTS (SELECT 1 FROM environment_builds b WHERE b.account_id = r.account_id
+                       AND (b.state <> 'ready' OR coalesce(b.used_at, b.ready_at, b.updated_at) < now() - interval '1 day'))
        ORDER BY account_id`,
     );
-    const out: SweepResult = { accounts: rows.length, stopped: 0, failed: 0, reaped: 0, errors: 0, grants: { revoked: 0, forgotten: 0 } };
+    const out: SweepResult = {
+      accounts: rows.length,
+      stopped: 0,
+      failed: 0,
+      reaped: 0,
+      errors: 0,
+      grants: { revoked: 0, forgotten: 0 },
+      builds: { ran: 0, ready: 0, failed: 0, deferred: 0 },
+    };
     for (const { account_id } of rows) {
       try {
         const router = await accountRouter(deps, { sweep: true, accountId: account_id });
-        const r = await router.sweep({ remote: true });
+        // Reconciles boxes and retires and deletes builds; queued builds run below, capped.
+        const r = await router.sweep({ remote: true, builds: false });
         out.stopped += r.stopped;
         out.failed += r.failed;
         out.reaped += r.reaped;
+        if (perAccount > 0) {
+          if (Date.now() - startedAt >= budgetMs) {
+            if (await hasQueuedBuilds(account_id)) out.builds.deferred++;
+          } else {
+            for (const b of await router.environments.runBuilds({ max: perAccount })) {
+              out.builds.ran++;
+              if (b.state === "ready") out.builds.ready++;
+              else if (b.state === "failed") out.builds.failed++;
+            }
+          }
+        }
       } catch (err) {
         out.errors++;
         log(`hosted: sweeping account ${account_id} failed`, err);
@@ -205,6 +259,11 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
       log("hosted: reconciling broker grants failed", err);
     }
     return out;
+  }
+
+  async function hasQueuedBuilds(accountId: string): Promise<boolean> {
+    const { rows } = await db.query("SELECT 1 FROM environment_builds WHERE account_id = $1 AND state = 'queued' LIMIT 1", [accountId]);
+    return rows.length > 0;
   }
 
   return async (req, res) => {

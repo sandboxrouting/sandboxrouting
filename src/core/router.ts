@@ -271,8 +271,12 @@ export interface EnvironmentsApi {
   prepare(environment: string, opts?: { providers?: string[]; wait?: boolean }): Promise<PrepareReport>;
   /** The environment's builds on every provider, with their status worked out now. */
   builds(environment: string): Promise<BuildView[]>;
-  /** Runs queued builds (and failed ones whose backoff is over) to the end. `sbr serve` calls it on an interval. */
-  runBuilds(opts?: { keys?: string[] }): Promise<BuildView[]>;
+  /**
+   * Runs queued builds (and failed ones whose backoff is over) to the end. `sbr serve` calls it on
+   * an interval. `max`: claims at most that many this call (oldest first; the hosted sweep's
+   * per-account cap), the rest wait for the next one.
+   */
+  runBuilds(opts?: { keys?: string[]; max?: number }): Promise<BuildView[]>;
   /** Creates a box per provider from the environment and probes it from inside (`sbr environment check`). */
   check(environment: string | EnvironmentSpec, opts?: CheckOptions): Promise<EnvironmentCheckReport>;
 }
@@ -1213,10 +1217,13 @@ export class SandboxRouter implements RouterApi {
   }
 
   /** Claims every claimable build (or those in `keys`) under a lease and runs them, in parallel. */
-  async runBuilds(opts: { keys?: string[] } = {}): Promise<BuildView[]> {
+  async runBuilds(opts: { keys?: string[]; max?: number } = {}): Promise<BuildView[]> {
     const data = await this.ledger.read();
     const max = this.config.environments.maxBuildAttempts;
-    const todo = Object.values(data.environmentBuilds).filter((b) => (!opts.keys || opts.keys.includes(b.key)) && claimable(b, this.now(), max));
+    const todo = Object.values(data.environmentBuilds)
+      .filter((b) => (!opts.keys || opts.keys.includes(b.key)) && claimable(b, this.now(), max))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.key.localeCompare(b.key))
+      .slice(0, opts.max === undefined ? undefined : Math.max(0, opts.max));
     const ran = await Promise.all(
       todo.map(async (b): Promise<BuildView | undefined> => {
         let leaseSec = 3600;
@@ -1311,7 +1318,7 @@ export class SandboxRouter implements RouterApi {
             memoryMiB: resolved.memoryMiB || pricing.defaultMemoryMiB,
             timeoutSec: bringUpTimeoutSec(applied),
             metadata: { [PURPOSE_KEY]: "prepare", [ENVIRONMENT_KEY]: applied.ref },
-            setupNetwork: compileNetwork(applied.setup?.network ?? resolved.network),
+            ...(applied.setup?.network ?? resolved.network ? { setupNetwork: (applied.setup?.network ?? resolved.network)! } : {}),
           },
           ctx,
         );
@@ -1962,9 +1969,10 @@ export class SandboxRouter implements RouterApi {
    * Reconciles the ledger with reality. Locally: records past their deadline become
    * stopped at the deadline, and creates a crash left half done become failed. With
    * `remote`, asks each provider which sandboxes are alive, closes the rest, and deletes
-   * the alive ones the ledger has already closed.
+   * the alive ones the ledger has already closed. Then runs queued builds, unless `builds` is
+   * false (the hosted sweep runs them itself, with a cap and a time budget).
    */
-  async sweep(opts: { remote?: boolean } = {}): Promise<{ stopped: number; failed: number; reaped: number }> {
+  async sweep(opts: { remote?: boolean; builds?: boolean } = {}): Promise<{ stopped: number; failed: number; reaped: number }> {
     const result = await this.sweepLocal();
     await this.sweepBuilds(opts.remote === true).catch((err) => process.emitWarning(`sandboxrouting: sweeping prepared builds failed: ${errText(err)}`));
     if (!opts.remote) return result;
@@ -2014,6 +2022,7 @@ export class SandboxRouter implements RouterApi {
       }
     }
     // Queued builds run here too (and in `sbr serve`'s loop): this is where a long-lived router converges.
+    if (opts.builds === false) return result;
     await this.runBuilds().catch((err) => process.emitWarning(`sandboxrouting: running prepared builds failed: ${errText(err)}`));
     return result;
   }

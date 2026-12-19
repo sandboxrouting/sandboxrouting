@@ -112,10 +112,10 @@ describe("the image tier's rules", () => {
     const d = fakeDocker();
     const local = imageBuilderTarget({ via: "docker" }, d.run);
     const req = { name: "sbr-py-0123456789ab", base: { image: "alpine:3.20" }, dockerfile: "FROM alpine:3.20\n", files: {}, cpu: 1, memoryMiB: 512, timeoutSec: 60, metadata: {} };
-    expect(await local.buildPrepared!({ ...req, setupNetwork: { mode: "none", allow: [], deny: [], dns: false } }, { env: {}, options: {} })).toEqual({ ref: "sbr-py:0123456789ab", bytes: 12345 });
+    expect(await local.buildPrepared!({ ...req, setupNetwork: { mode: "none" } }, { env: {}, options: {} })).toEqual({ ref: "sbr-py:0123456789ab", bytes: 12345 });
     expect(d.runs[0]!.slice(0, 3)).toEqual(["build", "--network", "none"]);
     expect(d.runs.some((r) => r[0] === "push")).toBe(false);
-    await expect(local.buildPrepared!({ ...req, setupNetwork: { mode: "limited", allow: [], deny: [], dns: true } }, { env: {}, options: {} })).rejects.toThrow(/can't enforce/);
+    await expect(local.buildPrepared!({ ...req, setupNetwork: { mode: "limited", allow: ["pypi.org"] } }, { env: {}, options: {} })).rejects.toThrow(/can't enforce/);
 
     const p = fakeDocker();
     const pushed = imageBuilderTarget({ via: "docker", registry: "reg.example/envs" }, p.run);

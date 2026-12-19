@@ -75,7 +75,10 @@ import type {
   ConnectionResult,
   CreatedKey,
   CredentialsView,
+  EnvironmentBuildView,
+  EnvironmentBuildsView,
   EnvironmentDeleted,
+  EnvironmentPrepareView,
   EnvironmentEventsView,
   EnvironmentSaved,
   EnvironmentVersionsView,
@@ -103,11 +106,62 @@ export interface AppOptions {
    * `request`: the rest of a create request, merged over the environment as a create would.
    */
   planEnvironment?: (p: Principal, environment: string | EnvironmentSpec, request: Record<string, unknown>) => Promise<unknown>;
+  /**
+   * An environment's prepared builds on the caller's account router, and queuing new ones
+   * (hosted-router/server.ts environmentBuilder), for GET /v1/environments/:name/builds and
+   * POST /v1/environments/:name/prepare. Without it, those routes answer 404.
+   */
+  environmentBuilds?: {
+    builds: (p: Principal, environment: string) => Promise<BuildViewLike[]>;
+    prepare: (p: Principal, environment: string, providers?: string[]) => Promise<{ name: string; version: string; builds: BuildViewLike[]; skipped: { provider: string; reason: string }[] }>;
+  };
   /** Logs errors the client can't see; default console.error. */
   log?: (msg: string, err?: unknown) => void;
 }
 
 type Env = { Variables: { principal: Principal } };
+
+/** What the router's `environments.builds` answers per build (src/core/environments/builds.ts BuildView), as far as the API shows it. */
+export interface BuildViewLike {
+  provider: string;
+  hash: string;
+  version: string;
+  state: EnvironmentBuildView["state"];
+  status: EnvironmentBuildView["status"];
+  usable: boolean;
+  current?: boolean;
+  why?: string;
+  bytes?: number;
+  attempts: number;
+  lastError?: string;
+  buildMs?: number;
+  createdAt: string;
+  updatedAt: string;
+  readyAt?: string;
+  usedAt?: string;
+  expiresAt?: string;
+}
+
+/** A build as the API shows it: references and timings, nothing about who holds its lease. */
+const buildView = (b: BuildViewLike, current?: boolean): EnvironmentBuildView => ({
+  provider: b.provider,
+  hash: b.hash,
+  version: b.version,
+  state: b.state,
+  status: b.status,
+  usable: b.usable,
+  current: current ?? b.current ?? false,
+  why: b.why ?? null,
+  bytes: b.bytes ?? null,
+  attempts: b.attempts,
+  lastError: b.lastError ?? null,
+  buildMs: b.buildMs ?? null,
+  createdAt: b.createdAt,
+  updatedAt: b.updatedAt,
+  readyAt: b.readyAt ?? null,
+  usedAt: b.usedAt ?? null,
+  expiresAt: b.expiresAt ?? null,
+});
 
 const fail = (c: Context, status: 400 | 401 | 402 | 403 | 404 | 409 | 413 | 422 | 429 | 500 | 502, code: string, message: string, extra: Partial<ApiError["error"]> = {}) =>
   c.json({ error: { code, message, ...extra } } satisfies ApiError, status);
@@ -534,6 +588,56 @@ export function createApp(opts: AppOptions): Hono<Env> {
       const kind = (err as { kind?: string }).kind;
       if (kind === "invalid") return fail(c, 400, "invalid", (err as Error).message);
       throw err;
+    }
+  });
+
+  const buildsOff = (c: Context) =>
+    fail(c, 404, "builds_off", "Prepared builds aren't set up on this server (they need SBR_KMS_KEY or SBR_SECRETS_KEY, as the hosted router does).");
+  const routerFailure = (c: Context, err: unknown) => {
+    const kind = (err as { kind?: string }).kind;
+    if (kind === "not_found") return fail(c, 404, "not_found", (err as Error).message);
+    if (kind === "invalid" || kind === "unsupported") return fail(c, 400, "invalid", (err as Error).message);
+    throw err;
+  };
+  app.get("/v1/environments/:name/builds", guard(["admin", "router"], "read"), async (c) => {
+    const builder = opts.environmentBuilds;
+    if (!builder) return buildsOff(c);
+    const name = envName(c);
+    if (!name) return fail(c, 404, "not_found", "no such environment");
+    const p = c.get("principal");
+    if (!(await readOnly(async (q) => getEnvironment(q, await viewerFor(q, p), name)))) return noEnvironment(c, name);
+    try {
+      const builds = await builder.builds(p, name);
+      return c.json({ now: new Date(await dbNow(db)).toISOString(), name, builds: builds.map((b) => buildView(b)) } satisfies EnvironmentBuildsView);
+    } catch (err) {
+      return routerFailure(c, err);
+    }
+  });
+
+  const prepareBody = z.object({ providers: z.array(z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/)).min(1).max(50).optional() }).strict();
+  app.post("/v1/environments/:name/prepare", guard(["admin"], "environments.manage"), async (c) => {
+    const builder = opts.environmentBuilds;
+    if (!builder) return buildsOff(c);
+    const name = envName(c);
+    if (!name) return fail(c, 404, "not_found", "no such environment");
+    const parsed = prepareBody.safeParse((await c.req.json().catch(() => undefined)) ?? {});
+    if (!parsed.success) return fail(c, 400, "invalid", "send { providers?: [\"e2b\", …] }");
+    const p = c.get("principal");
+    if (!(await readOnly(async (q) => getEnvironment(q, await viewerFor(q, p), name)))) return noEnvironment(c, name);
+    try {
+      const out = await builder.prepare(p, name, parsed.data.providers);
+      return c.json(
+        {
+          now: new Date(await dbNow(db)).toISOString(),
+          name: out.name,
+          version: out.version,
+          builds: out.builds.map((b) => buildView(b, true)),
+          skipped: out.skipped,
+        } satisfies EnvironmentPrepareView,
+        202,
+      );
+    } catch (err) {
+      return routerFailure(c, err);
     }
   });
 

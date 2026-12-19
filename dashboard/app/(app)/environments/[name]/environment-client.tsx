@@ -15,9 +15,11 @@ import { Segmented } from "@/components/ui/segmented";
 import { DefinitionForm } from "./definition-form";
 import { Compatibility } from "./compatibility";
 import { History } from "./history";
+import { Builds } from "./builds";
+import { ImportDraft } from "./import";
 import { ChangeTable, Widens } from "./diff";
 
-type Tab = "definition" | "compatibility" | "history";
+type Tab = "definition" | "compatibility" | "builds" | "history";
 
 /**
  * The editor's lifecycle. The form is loaded once and then belongs to the person (no background
@@ -45,6 +47,8 @@ export function EnvironmentClient({ name, initialTab, newScope }: { name: string
   const [tab, setTab] = useState<Tab>(initialTab);
   const [page, setPage] = useState<Page>({ state: "loading" });
   const gen = useRef(0);
+  /** Bumped when an import saves a draft, so the history below reloads. */
+  const [historyKey, setHistoryKey] = useState(0);
 
   async function load() {
     const mine = ++gen.current;
@@ -164,7 +168,7 @@ export function EnvironmentClient({ name, initialTab, newScope }: { name: string
           options={[
             { value: "definition", label: "Definition" },
             { value: "compatibility", label: "Compatibility" },
-            ...(base ? [{ value: "history" as const, label: "History" }] : []),
+            ...(base ? [{ value: "builds" as const, label: "Builds" }, { value: "history" as const, label: "History" }] : []),
           ]}
         />
       </div>
@@ -192,7 +196,13 @@ export function EnvironmentClient({ name, initialTab, newScope }: { name: string
         </form>
       )}
       {tab === "compatibility" && <Compatibility name={name} draft={() => built()} />}
-      {tab === "history" && base && <History name={name} onChanged={() => void load()} />}
+      {tab === "builds" && base && <Builds name={name} />}
+      {tab === "history" && base && (
+        <>
+          <ImportDraft name={name} base={base} onSaved={() => setHistoryKey((k) => k + 1)} />
+          <History key={historyKey} name={name} onChanged={() => void load()} />
+        </>
+      )}
     </>
   );
 }

@@ -11,7 +11,10 @@ import { closeAll, fixture, type Fixture } from "./helpers.js";
 import { LocalSecretBox } from "../src/secrets.js";
 import { accountRouterDeps, createHostedServer, type ChecksResult, type HostedOptions } from "../src/hosted-router/server.js";
 import { accountRouter } from "../src/hosted-router/account.js";
-import { defineProvider, type ProviderAdapter } from "../../src/index.js";
+import { defineProvider, type EnvironmentCheckReport, type ProviderAdapter } from "../../src/index.js";
+import { createKey } from "../src/keys.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 const servers: Server[] = [];
 afterEach(async () => {
@@ -25,7 +28,7 @@ const box = new LocalSecretBox(randomBytes(32).toString("base64"));
  * A provider in E2B's place that claims its own egress control. Its boxes answer the check's
  * commands; on an account whose key is "leaky" the control leaks (blocked probes get through).
  */
-function checkedE2b() {
+function checkedE2b(o: { gate?: Promise<void> } = {}) {
   let n = 0;
   const created: string[] = [];
   const killed: string[] = [];
@@ -48,7 +51,10 @@ function checkedE2b() {
     },
     async exec(_id, cmd, _opts, ctx) {
       const leaky = ctx.env["E2B_API_KEY"] === "leaky";
-      if (cmd.includes("os-release")) return { stdout: 'PRETTY_NAME="Debian GNU/Linux 12"\n', stderr: "", exitCode: 0 };
+      if (cmd.includes("os-release")) {
+        await o.gate;
+        return { stdout: 'PRETTY_NAME="Debian GNU/Linux 12"\n', stderr: "", exitCode: 0 };
+      }
       if (cmd.includes("sbr_probe()")) {
         const lines = [...cmd.matchAll(/printf '%s %s\\n' '([a-z]\d+)'/g)].map(([, key]) => `${key} ${key!.startsWith("a") || leaky ? "reachable" : "blocked ConnectionRefusedError: refused"}`);
         return { stdout: `${lines.join("\n")}\n`, stderr: "", exitCode: 0 };
@@ -145,5 +151,85 @@ describe("POST /internal/checks", () => {
     expect(docker.status).toBe(400);
     expect(JSON.stringify(docker.body)).toMatch(/docker isn't a provider the hosted router runs/);
     expect((await put({ environments: { checks: { maxAgeDays: 14, schedule: [{ environment: "offline", providers: ["e2b"], everyHours: 12 }] } } })).status).toBe(200);
+  });
+});
+
+describe("POST /v1/environments/{ref}/check on the hosted router", () => {
+  async function checkSetup(o: { gate?: Promise<void> } = {}) {
+    const fake = checkedE2b(o);
+    const f = await fixture({ secrets: box });
+    await account(f, "tight", false);
+    const routerKey = await f.db.tx(async (q) => (await createKey(q, f.accountId, "ci", "router")).token);
+    const server = createHostedServer({ db: f.db, secrets: box, adapters: () => [fake.adapter], sweepToken: "sweep-token", log: () => undefined });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const check = async (token: string, body: unknown = {}, ref = "offline") => {
+      const res = await fetch(`${url}/v1/environments/${ref}/check`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+      return { status: res.status, body: (await res.json()) as EnvironmentCheckReport & { error?: string; kind?: string } };
+    };
+    const mayCheck = async (on: boolean, expectedVersion: number) => expect((await f.call("PUT", "/v1/config", { body: { config: { environments: { mcp: { mayCheck: on } } }, expectedVersion } })).status).toBe(200);
+    return { f, fake, url, routerKey, check, mayCheck };
+  }
+
+  it("an admin key runs it, recorded in the account's ledger; a router key only once the account sets environments.mcp.mayCheck", async () => {
+    const s = await checkSetup();
+    const refused = await s.check(s.routerKey);
+    expect(refused.status).toBe(403);
+    expect(refused.body).toMatchObject({ kind: "auth", error: expect.stringMatching(/environments\.mcp\.mayCheck/) });
+    expect(s.fake.created).toEqual([]);
+
+    const byAdmin = await s.check(s.f.admin, { providers: ["e2b"] });
+    expect(byAdmin.status).toBe(200);
+    expect(byAdmin.body).toMatchObject({ name: "offline", version: "1", failed: 0, providers: [{ provider: "e2b", status: "checked", network: { mode: "none", enforcement: "provider" } }] });
+    expect(s.fake.killed).toEqual(s.fake.created);
+    const recorded = await fetch(`${s.url}/v1/environments/checks?provider=e2b`, { headers: { authorization: `Bearer ${s.routerKey}` } }).then((r) => r.json() as Promise<{ facet: string; result: string }[]>);
+    expect(recorded.map((r) => `${r.facet}/${r.result}`).sort()).toEqual(["network/pass", "start/pass"]);
+
+    await s.mayCheck(true, 0);
+    const byRouterKey = await s.check(s.routerKey, { record: false });
+    expect(byRouterKey.status).toBe(200);
+    expect(byRouterKey.body.providers.map((p) => p.provider)).toEqual(["e2b"]);
+    expect(s.fake.created).toHaveLength(2);
+    await s.mayCheck(false, 1);
+    expect((await s.check(s.routerKey)).status).toBe(403);
+  });
+
+  it("capped: at most 3 providers per call, only the hosted catalog's; a bad body is 400; one live check box per provider", async () => {
+    let open!: () => void;
+    const s = await checkSetup({ gate: new Promise<void>((r) => (open = r)) });
+    const four = await s.check(s.f.admin, { providers: ["e2b", "daytona", "runloop", "freestyle"] });
+    expect(four.status).toBe(400);
+    expect(four.body.error).toMatch(/^the hosted router checks at most 3 providers per call .*you named 4: e2b, daytona, runloop, freestyle\. Name at most 3 with providers$/);
+    const docker = await s.check(s.f.admin, { providers: ["docker"] });
+    expect(docker.status).toBe(400);
+    expect(docker.body.error).toBe("docker isn't a provider the hosted router runs");
+    expect((await s.check(s.f.admin, { providers: "e2b" })).status).toBe(400);
+    expect((await s.check(s.f.admin, { record: 1 })).status).toBe(400);
+    expect(s.fake.created).toEqual([]);
+
+    // While one check's box is up on e2b, another request's check of e2b is refused that provider.
+    const first = s.check(s.f.admin, { providers: ["e2b"] });
+    while (s.fake.created.length === 0) await new Promise((r) => setTimeout(r, 10));
+    const second = await s.check(s.f.admin, { providers: ["e2b"], record: false });
+    expect(second.status).toBe(200);
+    expect(second.body.providers).toEqual([expect.objectContaining({ provider: "e2b", status: "skipped", reason: expect.stringMatching(/^a check is already running on e2b \(sandbox sbr_/) })]);
+    open();
+    expect((await first).body.providers[0]).toMatchObject({ provider: "e2b", status: "checked" });
+    expect(s.fake.created).toHaveLength(1);
+  });
+
+  it("the MCP tool check_environment has the same cap", async () => {
+    const s = await checkSetup();
+    await s.mayCheck(true, 0);
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${s.url}/mcp`), { requestInit: { headers: { authorization: `Bearer ${s.routerKey}` } } }));
+    const capped = (await client.callTool({ name: "check_environment", arguments: { name: "offline", providers: ["e2b", "daytona", "runloop", "freestyle"] } })) as { isError?: boolean; content: { text: string }[] };
+    expect(capped.isError).toBe(true);
+    expect(capped.content[0]!.text).toMatch(/at most 3 providers per call/);
+    const ok = (await client.callTool({ name: "check_environment", arguments: { name: "offline" } })) as { isError?: boolean; content: { text: string }[] };
+    expect(ok.isError).toBeFalsy();
+    expect((JSON.parse(ok.content[0]!.text) as EnvironmentCheckReport).providers.map((p) => p.provider)).toEqual(["e2b"]);
+    await client.close();
   });
 });

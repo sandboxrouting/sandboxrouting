@@ -38,7 +38,7 @@ import { OPEN_NETWORK, widerNetwork } from "./environments/switch.js";
 import { canUseImage, IMAGE_TARGET, imageBuilderTarget, imageBuildProblem } from "./environments/image.js";
 import { expandPresets, presetTable, type NetworkPreset } from "./environments/presets.js";
 import { checkEnvironment, type CheckOptions, type EnvironmentCheckReport } from "./environments/check.js";
-import { checkContext, secretFailureText, checkDue, lastCheckOf, latestChecks, recordCheck, type CheckRecord, type LastCheck } from "./environments/checks.js";
+import { checkContext, checkViews, secretFailureText, checkDue, lastCheckOf, latestChecks, recordCheck, type CheckRecord, type CheckView, type LastCheck } from "./environments/checks.js";
 import { networkPolicySchema, formatIssues } from "./environments/schema.js";
 import { bringUp, BringUpError, bringUpTimeoutSec, fetchRepoArchive, installProxyCa, needsBringUp, proxyVariables, type BringUpNetwork, type BringUpTransport } from "./environments/bringup.js";
 import { parseEnvironmentRef } from "./environments/store.js";
@@ -257,6 +257,12 @@ export interface SandboxView {
   error?: string;
   /** `name@version` of the environment it was made from, when it was made from one. */
   environment?: string;
+  /**
+   * Over REST only, on an answer about one sandbox the server reached (GET /v1/sandboxes/{id},
+   * timeout, pause, resume), and only when there is one: what `connect` would say in the handle's
+   * `warnings` (docs/rest.md, the sandbox object).
+   */
+  warnings?: string[];
 }
 
 /** Per provider, how it would honour an environment (`router.environments.plan`). */
@@ -310,7 +316,7 @@ export interface EnvironmentsApi {
    */
   check(environment: string | EnvironmentSpec, opts?: CheckOptions): Promise<EnvironmentCheckReport>;
   /** The latest recorded check per provider and facet, newest first (`sbr environment checks`). */
-  checks(opts?: { provider?: string; environment?: string }): Promise<CheckRecord[]>;
+  checks(opts?: { provider?: string; environment?: string }): Promise<CheckView[]>;
   /**
    * Runs the checks config `environments.checks.schedule` makes due (the environment's latest record
    * on a provider older than `everyHours`, or none), most overdue first, one at a time: none starts
@@ -581,7 +587,7 @@ export class SandboxRouter implements RouterApi {
       builds: (environment) => this.environmentBuilds(environment),
       runBuilds: (opts = {}) => this.runBuilds(opts),
       check: (environment, opts = {}) => checkEnvironment(this, environment, opts),
-      checks: async (opts = {}) => latestChecks(await this.ledger.read(), opts),
+      checks: async (opts = {}) => checkViews(latestChecks(await this.ledger.read(), opts), this.now(), this.config.environments.checks.maxAgeDays),
       runScheduledChecks: (opts = {}) => this.runScheduledChecks(opts),
     };
   }
@@ -2106,13 +2112,7 @@ export class SandboxRouter implements RouterApi {
       if (inBringUp(rec)) throw new SandboxRouterError("invalid", `${id} is still being set up (environment ${rec.environment!.name})`);
       if (!rec.providerSandboxId) throw new SandboxRouterError("not_found", `${id} never started (${rec.state})`);
       const sbx = new Sandbox(this, id, rec.provider, rec.providerSandboxId, [], false, rec.environment);
-      // Its variables go with every command and some carry its grant: rebuilt now, so a missing
-      // credential is said here rather than found by the first command that needed it.
-      if (rec.execEnv?.grant && isLive(rec, this.now()) && this.adapters.get(rec.provider)?.info.envAtCreate === false) {
-        await this.execEnvFor(id, rec.provider);
-        const problem = this.grantProblem(id);
-        if (problem) sbx.warnings.push(`commands run without the variables that carry its broker grant (${Object.keys(rec.execEnv.grant).filter((k) => rec.execEnv!.grant![k]!.includes(GRANT_MARK)).join(", ")}): ${problem}`);
-      }
+      sbx.warnings.push(...(await this.connectWarnings(rec)));
       return sbx;
     }
     const sep = id.indexOf(":");
@@ -2149,6 +2149,32 @@ export class SandboxRouter implements RouterApi {
     const data = await this.ledger.read();
     const rec = data.sandboxes[id];
     return rec && this.visible(rec) ? this.view(rec, this.now()) : undefined;
+  }
+
+  /**
+   * What `connect(id)` would put in the handle's `warnings`, for a sandbox this caller sees (empty
+   * for any other id): REST's GET /v1/sandboxes/{id} answers with them, so a caller of a router
+   * elsewhere hears what a local `connect` says.
+   */
+  async sandboxWarnings(id: string): Promise<string[]> {
+    const rec = (await this.ledger.read()).sandboxes[id];
+    return rec && this.visible(rec) ? this.connectWarnings(rec) : [];
+  }
+
+  /**
+   * What is wrong with a box that doesn't stop it working: for now, variables that carry its broker
+   * grant (on a provider that takes them with every command) that this process can't rebuild. They
+   * are rebuilt now, so a missing credential is said at connect rather than found by the first
+   * command that needed it.
+   */
+  private async connectWarnings(rec: SandboxRecord): Promise<string[]> {
+    const grant = rec.execEnv?.grant;
+    if (!grant || !isLive(rec, this.now()) || this.adapters.get(rec.provider)?.info.envAtCreate !== false) return [];
+    await this.execEnvFor(rec.id, rec.provider);
+    const problem = this.grantProblem(rec.id);
+    if (!problem) return [];
+    const names = Object.keys(grant).filter((k) => grant[k]!.includes(GRANT_MARK));
+    return [`commands run without the variables that carry its broker grant (${names.join(", ")}): ${problem}`];
   }
 
   async list(opts: { all?: boolean; metadata?: Record<string, string> } = {}): Promise<SandboxView[]> {

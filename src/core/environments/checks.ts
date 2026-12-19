@@ -177,6 +177,17 @@ export function latestChecks(data: LedgerData, opts: { provider?: string; enviro
   return [...best.values()].sort((a, b) => Date.parse(b.checkedAt) - Date.parse(a.checkedAt) || a.provider.localeCompare(b.provider) || CHECK_FACETS.indexOf(a.facet) - CHECK_FACETS.indexOf(b.facet));
 }
 
+/** A record as `router.environments.checks()` (and GET /v1/environments/checks) answer it. */
+export interface CheckView extends CheckRecord {
+  /** Why routing doesn't count it, when it doesn't: `older than 30 days: ignored` (config environments.checks.maxAgeDays). */
+  ignored?: string;
+}
+
+/** `records` marked with whether they still count, as of `now`. */
+export function checkViews(records: CheckRecord[], now: number, maxAgeDays: number): CheckView[] {
+  return records.map((r) => (now - Date.parse(r.checkedAt) > maxAgeDays * DAY ? { ...r, ignored: `older than ${maxAgeDays} days: ignored` } : r));
+}
+
 /** A failed network check still in force: the enforcement it failed for, when, and the first failing row. */
 export interface NetworkCheckFailure {
   enforcement: "provider" | "router";

@@ -245,6 +245,12 @@ export interface McpServerOptions {
    * environments.mcp.mayPropose is on.
    */
   proposeTool?: boolean;
+  /**
+   * The providers check_environment runs, given what the client named: the host's own limits (the
+   * hosted router: its catalog, a few per call; src/hosted/checks.ts). Throws to refuse. Default:
+   * those named, or every provider the environment routes to.
+   */
+  checkProviders?: (ref: string, providers?: string[]) => Promise<string[]>;
 }
 
 export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | string = {}): McpServer {
@@ -462,7 +468,8 @@ export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | 
       ({ name, providers }) =>
         guarded(async () => {
           checkMayUse(router, name);
-          return router.environments.check(name, providers ? { providers } : {});
+          const chosen = o.checkProviders ? await o.checkProviders(name, providers) : providers;
+          return router.environments.check(name, chosen?.length ? { providers: chosen } : {});
         }),
     );
   }

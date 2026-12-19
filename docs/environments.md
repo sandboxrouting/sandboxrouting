@@ -288,8 +288,8 @@ await router.environments.checks({ provider: "e2b" });
 await router.environments.runScheduledChecks({ budgetMs: 10 * 60_000, maxProviders: 5 });
 ```
 
-`connectRouter()` (a router behind REST) has the same `environments.list/get/plan/save/delete`, and
-`create({ environment: "name" })`; it takes names only.
+`connectRouter()` (a router behind REST) has the same `environments.list/get/plan/save/delete`,
+`check/checks` (Checking it) and `create({ environment: "name" })`; it takes names only.
 
 ## CLI
 
@@ -326,8 +326,10 @@ sbr route -E python-ci --explain         # every facet of every provider, and it
 - `promote` shows the draft's diff against the current version and what it widens, then promotes
   exactly that draft: if someone replaced the draft meanwhile, it refuses (409 over REST) and says so.
 
-With `SBR_ROUTER_URL` set, every one of these but `check`, `checks` and `create --from repo:` goes to that router
-over REST, and `create`/`run -E` make boxes there. Writes (`create`, `edit`, `delete`, `promote`) need
+With `SBR_ROUTER_URL` set, every one of these but `create --from repo:` goes to that router
+over REST, and `create`/`run -E`/`check` make boxes there (`check` only where the router allows it: `sbr serve`
+with `environments.restWrites`; the hosted router with an admin key, or a router key when the account sets
+`environments.mcp.mayCheck`, at most 3 providers per call). Writes (`create`, `edit`, `delete`, `promote`) need
 a router that takes them: `sbr serve` with `environments.restWrites`, or the hosted router with an
 admin key (`SBR_TOKEN`), where they are saved as the dashboard saves them (versions are numbers there,
 `web@3`, and every change is in the environment's History). A router key only uses environments.
@@ -363,11 +365,12 @@ Not part of the stable contract ([rest.md](rest.md)); listed at the top of `src/
 | `POST /v1/environments/{name}/promote` `{draft?}` | 200 the new current version, with `was` (the version it replaced, or `null`) and `widens`; with `draft` (the hash a person reviewed), 409 `{current}` when the draft is another one by now; 404 without a draft |
 | `GET /v1/environments/{name}/builds` | 200 `[build]`: its prepared builds on each provider, statuses worked out now (Preparation) |
 | `POST /v1/environments/{name}/prepare` `{providers?, wait?}` | 200 `{name, version, builds, skipped}` |
+| `POST /v1/environments/{ref}/check` `{providers?, record?}` | 200 the check's report `{name, version, hash, providers: [{provider, status, reason?, sandbox?, network?, rows, passed, failed, skipped}], passed, failed}`, as the SDK's `environments.check` returns it (Checking it); `record: false` records nothing |
 | `POST /v1/sandboxes/{id}/network` `{environment}` or `{network}` | 200 `{id, provider, network}`: the running box's network now (Switching a box's network) |
 
-`PUT`, `DELETE` and `promote` answer 405 `{error, kind: "unsupported"}` (with `Allow: GET` on the
+`PUT`, `DELETE`, `promote` and `check` answer 405 `{error, kind: "unsupported"}` (with `Allow: GET` on the
 first two) unless config `environments.restWrites` is true: on `sbr serve`, definitions are files by
-default. Without it, a network switch over REST may only narrow; with it, a REST caller is a person
+default, and a check makes boxes and writes results routing reads. Without it, a network switch over REST may only narrow; with it, a REST caller is a person
 and may widen (send `widen: false` to refuse widening anyway). A written `spec`
 is the stored form: scripts and file contents inline, secrets as references; a file path or a
 secret's value is 400. `POST /v1/sandboxes`, `POST /v1/route`, `POST /v1/jobs` (`sandbox`) and
@@ -878,7 +881,23 @@ the enforcement and mode the box had), `reach` (allowed destinations) and `secre
 placeholders). A record keeps when it was checked, pass/fail, the failing rows (what was probed and
 what was expected, never a variable's or secret's value) and the environment version used.
 `sbr environment checks [--provider <id>]`, SDK `router.environments.checks()` and
-`GET /v1/environments/checks` list the latest per provider and facet.
+`GET /v1/environments/checks` list the latest per provider and facet; a record older than
+`environments.checks.maxAgeDays` carries `ignored` (`older than 30 days: ignored`).
+
+**Over a remote router.** With `SBR_ROUTER_URL`, `sbr environment check` and `checks` (and
+`connectRouter().environments.check/checks`) run on that router, with the same output: the boxes are
+made there, on its keys, and the results go in its ledger. `POST /v1/environments/{ref}/check`
+`{providers?, record?}` answers with the report. `sbr serve` takes it only with
+`environments.restWrites` (405 otherwise), as it does the writes: a check makes a box per provider
+and records results that change routing. The hosted router runs it for an admin key (with
+`environments.manage`, as `prepare`), and for a router key only when the account's config sets
+`environments.mcp.mayCheck`, the same switch that lets an MCP client call `check_environment`
+(403 otherwise). It checks at most **3 providers per call**, named or by default, only the hosted
+catalog's (400 with the list when there would be more; name fewer): the providers are checked one
+after another inside the request, and Cloud Run ends a request at its 60-minute timeout. A request
+cut off there leaves the results recorded so far, and its live box is killed at its deadline (30
+minutes by default) or by the sweep; until then that provider's check slot is taken. The MCP tool
+`check_environment` on the hosted router has the same cap.
 
 The downgrade is worked out on read, every time routing plans: when a provider's latest network
 check that passed or failed for an enforcement (`provider`: its own egress control; `router`: the

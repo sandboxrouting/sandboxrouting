@@ -12,7 +12,7 @@ import { closeAll, fixture } from "./helpers.js";
 import { createKey } from "../src/keys.js";
 import { LocalSecretBox } from "../src/secrets.js";
 import { createHostedServer } from "../src/hosted-router/server.js";
-import { grantToken, hashGrantToken, insertGrant } from "../src/hosted-router/grants.js";
+import { grantToken, hashGrantToken, insertGrant, revokeGrant } from "../src/hosted-router/grants.js";
 import { HostedBrokerClient, type GrantCredentialAudit } from "../src/hosted-router/broker.js";
 import { defineProvider, type ProviderAdapter } from "../../src/index.js";
 
@@ -126,6 +126,25 @@ describe("a box that takes its variables per command, on the hosted router", () 
     // Killed: revoked, so a later reconnect has no token to read.
     expect((await s.rest("DELETE", `/v1/sandboxes/${made.body.id}`)).status).toBe(200);
     expect(await grantToken(s.f.db, box, s.f.accountId, made.body.id)).toEqual({ refused: `no grant ${made.body.id}: revoked, or never made` });
+  });
+
+  it("revoked while the box lives: GET /v1/sandboxes/{id} carries warnings, as sbr serve answers it; commands still run", async () => {
+    const s = await setup();
+    const made = await s.rest<{ id: string }>("POST", "/v1/sandboxes", { timeoutSec: 600, secrets: { OPENAI_API_KEY: { ref: OPENAI_REF } } });
+    expect(made.status).toBe(201);
+    const fine = await s.rest<Record<string, unknown>>("GET", `/v1/sandboxes/${made.body.id}`);
+    expect(fine.status).toBe(200);
+    expect(fine.body).not.toHaveProperty("warnings");
+
+    expect(await s.f.db.tx((q) => revokeGrant(q, s.f.accountId, made.body.id))).toBe(true);
+    const one = await s.rest<{ warnings?: string[] }>("GET", `/v1/sandboxes/${made.body.id}`);
+    expect(one.status).toBe(200);
+    expect(one.body.warnings).toEqual([`commands run without the variables that carry its broker grant (OPENAI_BASE_URL): no grant ${made.body.id}: revoked, or never made`]);
+    expect((await s.rest("POST", `/v1/sandboxes/${made.body.id}/exec`, { command: "probe" })).status).toBe(200);
+    expect(s.provider.runs.at(-1)!["OPENAI_BASE_URL"]).toBeUndefined();
+    // The list never carries it.
+    const list = await s.rest<Record<string, unknown>[]>("GET", "/v1/sandboxes");
+    expect(list.body.every((b) => !("warnings" in b))).toBe(true);
   });
 
   it("grantToken: within the account only, refused when expired or not readable; HostedBrokerClient audits each read", async () => {

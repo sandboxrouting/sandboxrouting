@@ -1446,5 +1446,11 @@ Scheduled checks, as built (closing section 12's last paragraph):
   config), `test/environments-checks-docker.test.ts` (a scheduled run on real Docker),
   `back/test/hosted-checks.test.ts` (PGlite, fake adapters: a leaky provider downgraded for that
   account only), `dashboard/test/environment-checks.test.ts`.
-- Not yet: checks over a remote
-  router (`SBR_ROUTER_URL`) from the CLI; live scheduled runs on the hosted catalog's providers.
+- Over a remote router: `sbr environment check/checks` with `SBR_ROUTER_URL` use
+  `connectRouter().environments.check/checks` (REST `POST /v1/environments/{ref}/check`, not stable:
+  `sbr serve` only with `environments.restWrites`, else 405; the hosted router for admin keys, and
+  for router keys with `environments.mcp.mayCheck`, at most `HOSTED_MAX_CHECK_PROVIDERS` (3) of its
+  catalog's providers per call, MCP's `check_environment` too, `src/hosted/checks.ts`). Records come
+  back with `ignored` when older than `maxAgeDays`, so the CLI's output is the same either way.
+  Tests: `test/environments-checks-remote.test.ts`, `back/test/hosted-checks.test.ts`.
+- Not yet: live scheduled runs on the hosted catalog's providers.

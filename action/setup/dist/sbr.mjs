@@ -6824,6 +6824,9 @@ function latestChecks(data3, opts = {}) {
   }
   return [...best.values()].sort((a, b) => Date.parse(b.checkedAt) - Date.parse(a.checkedAt) || a.provider.localeCompare(b.provider) || CHECK_FACETS.indexOf(a.facet) - CHECK_FACETS.indexOf(b.facet));
 }
+function checkViews(records, now, maxAgeDays) {
+  return records.map((r) => now - Date.parse(r.checkedAt) > maxAgeDays * DAY2 ? { ...r, ignored: `older than ${maxAgeDays} days: ignored` } : r);
+}
 function rowText(r) {
   if (!r) return "a row failed";
   return `${r.check}${r.target ? ` ${r.target}` : ""}: expected ${r.expect}`;
@@ -10758,6 +10761,8 @@ var init_remote = __esm({
       attempts;
       retryDelayMs;
       env;
+      /** Sandboxes whose `warnings` this process has already said as a process warning. */
+      warned = /* @__PURE__ */ new Set();
       constructor(opts = {}) {
         const env = opts.env ?? process.env;
         const url6 = opts.url ?? env["SBR_ROUTER_URL"];
@@ -10848,7 +10853,15 @@ var init_remote = __esm({
         const view = await this.get(id2);
         if (!view) throw new SandboxRouterError("not_found", `no sandbox ${id2}`);
         if (!view.providerSandboxId) throw new SandboxRouterError(view.state === "creating" ? "invalid" : "not_found", `${id2} ${view.state === "creating" ? "is still being created" : `never started (${view.state})`}`);
-        return this.handle(view, [], false);
+        const sbx2 = this.handle(view, [], false);
+        if (Array.isArray(view.warnings)) {
+          sbx2.warnings.push(...view.warnings.filter((w) => typeof w === "string"));
+          if (sbx2.warnings.length && !this.warned.has(view.id)) {
+            this.warned.add(view.id);
+            for (const w of sbx2.warnings) process.emitWarning(`sandboxrouting: ${view.id}: ${w}`);
+          }
+        }
+        return sbx2;
       }
       async get(id2) {
         try {
@@ -10918,7 +10931,21 @@ var init_remote = __esm({
             }
           },
           // Not retried: a retry of a promote that landed would find no draft (404).
-          promote: (name2, opts = {}) => this.json({ method: "POST", path: `${path(name2)}/promote`, body: opts.draft === void 0 ? {} : { draft: opts.draft }, retry: "never" })
+          promote: (name2, opts = {}) => this.json({ method: "POST", path: `${path(name2)}/promote`, body: opts.draft === void 0 ? {} : { draft: opts.draft }, retry: "never" }),
+          // Not retried: each try makes a box per provider, and the server refuses a second check box on a provider while one lives.
+          check: (ref2, opts = {}) => this.json({
+            method: "POST",
+            path: `${path(ref2)}/check`,
+            body: { ...opts.providers?.length ? { providers: opts.providers } : {}, ...opts.record === false ? { record: false } : {} },
+            retry: "never"
+          }),
+          checks: (opts = {}) => {
+            const q = new URLSearchParams();
+            if (opts.provider) q.set("provider", opts.provider);
+            if (opts.environment) q.set("environment", opts.environment);
+            const query = q.toString();
+            return this.json({ method: "GET", path: `/environments/checks${query ? `?${query}` : ""}`, retry: "safe" });
+          }
         };
       }
       /** Reconciles the server's ledger with its providers. */
@@ -10954,6 +10981,8 @@ var init_remote = __esm({
       reused;
       commands;
       files;
+      /** What the server's `connect` found wrong with the box (the sandbox object's `warnings`); empty otherwise. */
+      warnings = [];
       get base() {
         return `/sandboxes/${encodeURIComponent(this.id)}`;
       }
@@ -30456,7 +30485,7 @@ var init_router = __esm({
           builds: (environment) => this.environmentBuilds(environment),
           runBuilds: (opts = {}) => this.runBuilds(opts),
           check: (environment, opts = {}) => checkEnvironment(this, environment, opts),
-          checks: async (opts = {}) => latestChecks(await this.ledger.read(), opts),
+          checks: async (opts = {}) => checkViews(latestChecks(await this.ledger.read(), opts), this.now(), this.config.environments.checks.maxAgeDays),
           runScheduledChecks: (opts = {}) => this.runScheduledChecks(opts)
         };
       }
@@ -31768,11 +31797,7 @@ ${err.logTail}` : "";
           if (inBringUp(rec)) throw new SandboxRouterError("invalid", `${id2} is still being set up (environment ${rec.environment.name})`);
           if (!rec.providerSandboxId) throw new SandboxRouterError("not_found", `${id2} never started (${rec.state})`);
           const sbx2 = new Sandbox(this, id2, rec.provider, rec.providerSandboxId, [], false, rec.environment);
-          if (rec.execEnv?.grant && isLive(rec, this.now()) && this.adapters.get(rec.provider)?.info.envAtCreate === false) {
-            await this.execEnvFor(id2, rec.provider);
-            const problem = this.grantProblem(id2);
-            if (problem) sbx2.warnings.push(`commands run without the variables that carry its broker grant (${Object.keys(rec.execEnv.grant).filter((k) => rec.execEnv.grant[k].includes(GRANT_MARK)).join(", ")}): ${problem}`);
-          }
+          sbx2.warnings.push(...await this.connectWarnings(rec));
           return sbx2;
         }
         const sep2 = id2.indexOf(":");
@@ -31806,6 +31831,30 @@ ${err.logTail}` : "";
         const data3 = await this.ledger.read();
         const rec = data3.sandboxes[id2];
         return rec && this.visible(rec) ? this.view(rec, this.now()) : void 0;
+      }
+      /**
+       * What `connect(id)` would put in the handle's `warnings`, for a sandbox this caller sees (empty
+       * for any other id): REST's GET /v1/sandboxes/{id} answers with them, so a caller of a router
+       * elsewhere hears what a local `connect` says.
+       */
+      async sandboxWarnings(id2) {
+        const rec = (await this.ledger.read()).sandboxes[id2];
+        return rec && this.visible(rec) ? this.connectWarnings(rec) : [];
+      }
+      /**
+       * What is wrong with a box that doesn't stop it working: for now, variables that carry its broker
+       * grant (on a provider that takes them with every command) that this process can't rebuild. They
+       * are rebuilt now, so a missing credential is said at connect rather than found by the first
+       * command that needed it.
+       */
+      async connectWarnings(rec) {
+        const grant2 = rec.execEnv?.grant;
+        if (!grant2 || !isLive(rec, this.now()) || this.adapters.get(rec.provider)?.info.envAtCreate !== false) return [];
+        await this.execEnvFor(rec.id, rec.provider);
+        const problem = this.grantProblem(rec.id);
+        if (!problem) return [];
+        const names = Object.keys(grant2).filter((k) => grant2[k].includes(GRANT_MARK));
+        return [`commands run without the variables that carry its broker grant (${names.join(", ")}): ${problem}`];
       }
       async list(opts = {}) {
         const data3 = await this.ledger.read();
@@ -32697,6 +32746,9 @@ function metadataFilter(params) {
   }
   return filter.size ? Object.fromEntries(filter) : void 0;
 }
+function withWarnings(view, warnings) {
+  return view && warnings.length ? { ...view, warnings } : view;
+}
 function idempotencyKey(req) {
   const raw = req.headers["idempotency-key"];
   const v = Array.isArray(raw) ? raw[0] : raw;
@@ -32841,6 +32893,17 @@ async function handleRequest(router2, req, res, opts = {}) {
         return send2(res, wait ? 200 : 202, report);
       }
     }
+    if (resource === "environments" && id2 && sub === "check" && !subsub && method === "POST") {
+      if (!router2.config.environments.restWrites) {
+        return send2(res, 405, { error: "this router doesn't run environment checks over REST (config environments.restWrites is off): run sbr environment check on the router's own machine, or turn environments.restWrites on in its config", kind: "unsupported" });
+      }
+      const b = await json2(req);
+      if (!b || typeof b !== "object" || Array.isArray(b)) return send2(res, 400, { error: "the body is {providers?, record?}" });
+      if (b.providers !== void 0 && !(Array.isArray(b.providers) && b.providers.every((x) => typeof x === "string"))) return send2(res, 400, { error: "providers must be a list of provider ids" });
+      if (b.record !== void 0 && typeof b.record !== "boolean") return send2(res, 400, { error: "record is true or false" });
+      await checkCallerVersion(router2, id2);
+      return send2(res, 200, await router2.environments.check(id2, { ...b.providers ? { providers: b.providers } : {}, ...b.record === false ? { record: false } : {} }));
+    }
     if (resource === "environments") return await environments2(router2, req, res, url6, method, id2, sub);
     if (resource === "sandboxes") {
       if (!id2) {
@@ -32866,7 +32929,7 @@ async function handleRequest(router2, req, res, opts = {}) {
       } else {
         if (!sub && method === "GET") {
           const view = await router2.get(id2);
-          return view ? send2(res, 200, view) : send2(res, 404, { error: `no sandbox ${id2}` });
+          return view ? send2(res, 200, withWarnings(view, await router2.sandboxWarnings(id2))) : send2(res, 404, { error: `no sandbox ${id2}` });
         }
         if (!sub && method === "DELETE") {
           await router2.kill(id2);
@@ -32914,15 +32977,15 @@ async function handleRequest(router2, req, res, opts = {}) {
         if (sub === "url" && method === "GET") return send2(res, 200, { url: await sbx2.getUrl(Number(url6.searchParams.get("port"))) });
         if (sub === "timeout" && method === "POST") {
           await sbx2.setTimeout((await json2(req)).timeoutSec);
-          return send2(res, 200, await sbx2.info());
+          return send2(res, 200, withWarnings(await sbx2.info(), sbx2.warnings));
         }
         if (sub === "pause" && method === "POST") {
           await sbx2.pause();
-          return send2(res, 200, await sbx2.info());
+          return send2(res, 200, withWarnings(await sbx2.info(), sbx2.warnings));
         }
         if (sub === "resume" && method === "POST") {
           await sbx2.resume();
-          return send2(res, 200, await sbx2.info());
+          return send2(res, 200, withWarnings(await sbx2.info(), sbx2.warnings));
         }
       }
     }
@@ -52520,7 +52583,8 @@ function createMcpServer(router2, opts = {}) {
       },
       ({ name: name2, providers }) => guarded2(async () => {
         checkMayUse(router2, name2);
-        return router2.environments.check(name2, providers ? { providers } : {});
+        const chosen = o.checkProviders ? await o.checkProviders(name2, providers) : providers;
+        return router2.environments.check(name2, chosen?.length ? { providers: chosen } : {});
       })
     );
   }
@@ -53229,7 +53293,8 @@ Usage:
                                      allowed destinations reachable, others blocked (also after root
                                      flushes the firewall), variables present. docs/environments.md.
                                      Recorded: a failed network check downgrades the provider in
-                                     routing until a check passes (--no-record: don't record)
+                                     routing until a check passes (--no-record: don't record).
+                                     With SBR_ROUTER_URL, run on that router, where it allows it
   sbr environment checks [--provider <id>] [--json]
                                      the latest recorded check per provider and facet
   sbr sweep                          reconcile with providers (close what's gone) and reap boxes
@@ -53454,8 +53519,8 @@ async function environmentBuilds(router2, sub, ref2) {
 async function main(router2) {
   const [cmd, a1, a2] = positionals;
   if (cmd === "environment" && (a1 === "prepare" || a1 === "builds")) return environmentBuilds(localOnly(router2, `environment ${a1}`), a1, need2(a2, "environment"));
-  if (cmd === "environment" && a1 === "check") return environmentCheck(localOnly(router2, "environment check"), need2(a2, "environment"));
-  if (cmd === "environment" && a1 === "checks") return environmentChecks(localOnly(router2, "environment checks"));
+  if (cmd === "environment" && a1 === "check") return environmentCheck(router2, need2(a2, "environment"));
+  if (cmd === "environment" && a1 === "checks") return environmentChecks(router2);
   switch (cmd) {
     case "providers": {
       const status2 = await router2.status({ refreshUsage: values.refresh });
@@ -53800,13 +53865,10 @@ async function environmentChecks(router2) {
   const list2 = await router2.environments.checks(provider ? { provider } : {});
   if (values.json) return out(list2), 0;
   if (!list2.length) return out(`no recorded checks${provider ? ` on ${provider}` : ""} (run sbr environment check <name>)`), 0;
-  const maxAgeDays = router2.config.environments.checks.maxAgeDays;
-  const now = router2.now();
   const rows = [["PROVIDER", "FACET", "RESULT", "CHECKED", "ENVIRONMENT", "NOTE"]];
   for (const r of list2) {
-    const old = now - Date.parse(r.checkedAt) > maxAgeDays * 864e5;
     const what = r.facet === "network" && r.enforcement ? `${r.mode ?? ""} (${r.enforcement})` : "";
-    const note = [what, r.reason ?? "", r.failed?.[0] ? rowText(r.failed[0]) : "", old ? `older than ${maxAgeDays} days: ignored` : ""].filter(Boolean).join(" \xB7 ");
+    const note = [what, r.reason ?? "", r.failed?.[0] ? rowText(r.failed[0]) : "", r.ignored ?? ""].filter(Boolean).join(" \xB7 ");
     rows.push([r.provider, r.facet, r.result, at2(r.checkedAt), `${r.environment}@${r.version}`, note]);
   }
   out(table2(rows));

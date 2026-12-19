@@ -9,7 +9,7 @@
 //                                  and propose_environment_change when the account allows it
 //   /v1/…                          the router's REST API (src/server/http.ts), without /v1/jobs;
 //                                  environment writes, drafts, promote and prepare in the router's
-//                                  shapes, for admin keys (environment-rest.ts)
+//                                  shapes, for admin keys, and checks, capped (environment-rest.ts)
 //   POST /internal/sweep           sweep token: reconciles every account with sandboxes that may
 //                                  still be running (deadlines the provider doesn't enforce, boxes
 //                                  the ledger closed but the provider still runs) or prepared builds
@@ -40,13 +40,13 @@ import { resolvePlugins, type BackPlugins, type Principal, type ResolvedPlugins 
 import type { SecretBox } from "../secrets.js";
 import { AccountCredentials } from "./credentials.js";
 import { AccountSecrets } from "./onepassword.js";
-import { ONEPASSWORD_HEADER } from "../hosted.js";
+import { hostedCheckProviders, ONEPASSWORD_HEADER } from "../hosted.js";
 import { accountRouter, type AccountRouterDeps } from "./account.js";
 import { registerVaultTools } from "./tools.js";
 import { registerEnvironmentTools } from "./environment-tools.js";
 import { handleEnvironmentWrite } from "./environment-rest.js";
 import { reconcileGrants } from "./grants.js";
-import { createMcpServer, handleRequest, type BuildView, type PrepareReport, type EnvironmentPlanReport, type EnvironmentSpec, type OpSdkOptions, type ProviderAdapter, type SandboxSpec } from "./from-router.js";
+import { checkCallerVersion, createMcpServer, handleRequest, SandboxRouterError, type BuildView, type PrepareReport, type EnvironmentPlanReport, type EnvironmentSpec, type OpSdkOptions, type ProviderAdapter, type SandboxSpec } from "./from-router.js";
 
 export interface HostedOptions {
   db: Db;
@@ -223,12 +223,21 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
     readJson: (req: IncomingMessage) => readJson(req, ENVIRONMENT_BODY_LIMIT),
     prepare: async (p: Principal, ref: string, providers?: string[]) =>
       (await accountRouter(deps, { principal: p })).environments.prepare(ref, { ...(providers ? { providers } : {}), wait: false }),
+    check: async (p: Principal, ref: string, o: { providers?: string[]; record?: boolean }) => {
+      const router = await accountRouter(deps, { principal: p });
+      if (p.scope !== "admin" && !router.config.environments.mcp.mayCheck) {
+        throw new SandboxRouterError("auth", "this account doesn't let a router key run environment checks (each makes a box on its provider keys): an admin key can, or a person turns on environments.mcp.mayCheck in the account's routing config");
+      }
+      await checkCallerVersion(router, ref);
+      const providers = await hostedCheckProviders(router, ref, o.providers);
+      return router.environments.check(ref, { ...(providers.length ? { providers } : {}), ...(o.record === false ? { record: false } : {}) });
+    },
   };
 
   async function mcp(req: IncomingMessage, res: ServerResponse, p: Principal) {
     const body = await readJson(req, MCP_BODY_LIMIT);
     const router = await accountRouter(deps, { principal: p, onepasswordToken: headerToken(req) });
-    const server = createMcpServer(router, { jobs: false, version, proposeTool: false });
+    const server = createMcpServer(router, { jobs: false, version, proposeTool: false, checkProviders: (ref, providers) => hostedCheckProviders(router, ref, providers) });
     registerVaultTools(server, { db, plugins, secrets: opts.secrets, principal: p, version, ...(opts.onePasswordSdk ? { onePasswordSdk: opts.onePasswordSdk } : {}) });
     registerEnvironmentTools(server, { db, plugins, principal: p, mayPropose: router.config.environments.mcp.mayPropose, mayUse: router.config.environments.mcp.mayUse });
     // Stateless: no session id, a new server and transport per request, answers as plain JSON.

@@ -13,11 +13,14 @@ The other routes (`/v1/providers`, `/v1/route`, `/v1/strategies`, `/v1/secrets`,
 `pause`, `resume`, `move`, `/v1/jobs`, `/v1/sweep`, and the environment routes `GET /v1/environments`,
 `GET /v1/environments/{name}[?version=]`, `POST /v1/environments/{name}/plan`, `PUT /v1/environments/{name}`,
 `DELETE /v1/environments/{name}`, `GET /v1/environments/{name}/draft`, `POST /v1/environments/{name}/promote`,
-`GET /v1/environments/{ref}/builds`, `POST /v1/environments/{ref}/prepare` and `GET /v1/environments/checks`, and `POST /v1/sandboxes/{id}/network`,
+`GET /v1/environments/{ref}/builds`, `POST /v1/environments/{ref}/prepare`, `GET /v1/environments/checks` and
+`POST /v1/environments/{ref}/check`, and `POST /v1/sandboxes/{id}/network`,
 which switches a running sandbox's network) are listed at the top of `src/server/http.ts` and are not part of this
 contract. The environment routes are described in [environments.md](environments.md#rest); their writes (`PUT`,
-`DELETE`, `promote`) answer `405` unless the server's config sets `environments.restWrites` (the hosted router takes
-them from admin keys, `403` for a router key, and queues `prepare` without `wait`); without it, a network
+`DELETE`, `promote`) and `check` (which makes a box per provider and records what it found) answer `405` unless
+the server's config sets `environments.restWrites` (the hosted router takes the writes from admin keys, `403` for a
+router key, and queues `prepare` without `wait`; it runs `check` for admin keys, and for router keys only when the
+account's config sets `environments.mcp.mayCheck`, on at most 3 of its catalog's providers per call); without it, a network
 switch that would widen a sandbox is `400`. `POST /v1/route` checks its body as a create does (an
 `environment` object or a key in the router's metadata namespace is `400`).
 
@@ -128,8 +131,16 @@ empty is left out, never sent as `null`.
 | `metadata` | object of strings | always | yes |
 | `error` | string | when `failed` | |
 | `environment` | string, `name@version` | when it was made from an environment ([environments.md](environments.md)) | |
+| `warnings` | array of strings | only when there is one, and only on `GET /v1/sandboxes/{id}`, `timeout`, `pause` and `resume` (below) | |
 
 `expired` is a sandbox whose deadline has passed without a kill: the provider has stopped it, or will.
+
+`warnings` is optional and additive: an answer about one sandbox the server reached carries it when the server's
+`connect` found something wrong that doesn't stop the sandbox working, in words for people. Today that is one case:
+a sandbox on a provider that takes its variables with every command (rather than at create), whose variables
+that carry its broker grant (`docs/brokered-secrets.md`) the server can't rebuild because the broker can't give
+the grant's credential back (revoked, expired, unreachable). Its commands still run, without those variables.
+Without anything to say the key is absent, never `[]`; the create, list and kill answers never carry it.
 
 `metadata` holds the caller's keys as sent, plus the router's own keys, which all start with `sandboxrouting.`
 (today `sandboxrouting.id`, `sandboxrouting.idempotency` when a key was sent, and `sandboxrouting.environment`, the

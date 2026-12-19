@@ -69,7 +69,8 @@ Usage:
                                      allowed destinations reachable, others blocked (also after root
                                      flushes the firewall), variables present. docs/environments.md.
                                      Recorded: a failed network check downgrades the provider in
-                                     routing until a check passes (--no-record: don't record)
+                                     routing until a check passes (--no-record: don't record).
+                                     With SBR_ROUTER_URL, run on that router, where it allows it
   sbr environment checks [--provider <id>] [--json]
                                      the latest recorded check per provider and facet
   sbr sweep                          reconcile with providers (close what's gone) and reap boxes
@@ -319,8 +320,8 @@ async function main(router: RouterApi): Promise<number> {
   const [cmd, a1, a2] = positionals;
   // Preparation, ahead of the environment command's other subcommands.
   if (cmd === "environment" && (a1 === "prepare" || a1 === "builds")) return environmentBuilds(localOnly(router, `environment ${a1}`), a1, need(a2, "environment"));
-  if (cmd === "environment" && a1 === "check") return environmentCheck(localOnly(router, "environment check"), need(a2, "environment"));
-  if (cmd === "environment" && a1 === "checks") return environmentChecks(localOnly(router, "environment checks"));
+  if (cmd === "environment" && a1 === "check") return environmentCheck(router, need(a2, "environment"));
+  if (cmd === "environment" && a1 === "checks") return environmentChecks(router);
   switch (cmd) {
     case "providers": {
       const status = await router.status({ refreshUsage: values.refresh });
@@ -675,7 +676,9 @@ async function main(router: RouterApi): Promise<number> {
 
 // ------------------------------------------------------------------ environment check
 
-async function environmentCheck(router: SandboxRouter, ref: string): Promise<number> {
+// Local or over SBR_ROUTER_URL (the server runs the boxes, where it allows checks): the same output.
+
+async function environmentCheck(router: RouterApi, ref: string): Promise<number> {
   const report = await router.environments.check(ref, { providers: values.provider, record: !values["no-record"] });
   if (values.json) return out(report), report.failed ? 1 : 0;
   out(`environment ${report.name}@${report.version}: ${report.passed} passed, ${report.failed} failed`);
@@ -687,18 +690,16 @@ async function environmentCheck(router: SandboxRouter, ref: string): Promise<num
   return report.failed || report.providers.some((p) => p.status === "failed") ? 1 : 0;
 }
 
-async function environmentChecks(router: SandboxRouter): Promise<number> {
+async function environmentChecks(router: RouterApi): Promise<number> {
   const provider = values.provider?.[0];
   const list = await router.environments.checks(provider ? { provider } : {});
   if (values.json) return out(list), 0;
   if (!list.length) return out(`no recorded checks${provider ? ` on ${provider}` : ""} (run sbr environment check <name>)`), 0;
-  const maxAgeDays = router.config.environments.checks.maxAgeDays;
-  const now = router.now();
   const rows = [["PROVIDER", "FACET", "RESULT", "CHECKED", "ENVIRONMENT", "NOTE"]];
   for (const r of list) {
-    const old = now - Date.parse(r.checkedAt) > maxAgeDays * 86_400_000;
     const what = r.facet === "network" && r.enforcement ? `${r.mode ?? ""} (${r.enforcement})` : "";
-    const note = [what, r.reason ?? "", r.failed?.[0] ? rowText(r.failed[0]) : "", old ? `older than ${maxAgeDays} days: ignored` : ""].filter(Boolean).join(" · ");
+    // Whether it still counts is the router's to say (its environments.checks.maxAgeDays).
+    const note = [what, r.reason ?? "", r.failed?.[0] ? rowText(r.failed[0]) : "", r.ignored ?? ""].filter(Boolean).join(" · ");
     rows.push([r.provider, r.facet, r.result, at(r.checkedAt), `${r.environment}@${r.version}`, note]);
   }
   out(table(rows));

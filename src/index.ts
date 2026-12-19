@@ -16,6 +16,7 @@ export {
   SandboxRouter,
   createRouter,
   checkCallerSpec,
+  checkCallerVersion,
   environmentStoreFor,
   SECRETS_KEY,
   SECRET_PROTECTION_KEY,

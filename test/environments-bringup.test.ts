@@ -215,16 +215,17 @@ describe("bring-up", () => {
       calls.push({ url: String(url), auth: (init?.headers as Record<string, string>)?.["authorization"] });
       return new Response(new Uint8Array(tgz), { status: 200 });
     }) as typeof globalThis.fetch;
-    // Native injection, so the token's binding needs no broker here.
-    const a = shell({ id: "a", tier, info: { secretInjection: { source: "test" } }, createEnv: true });
+    // A provider that injects nothing, with no broker: the token's binding is the router's only.
+    const a = shell({ id: "a", tier, createEnv: true });
     const { r } = router([a], [], fetch);
     const sbx = await r.create({
       environment: { name: "priv", secrets: { GH_TOKEN: { value: "ghp_secretvalue123", preset: "github" } }, repos: [{ url: "https://github.com/acme/priv", auth: { secret: "GH_TOKEN" } }] },
     });
     expect(calls).toEqual([{ url: "https://api.github.com/repos/acme/priv/tarball", auth: "Bearer ghp_secretvalue123" }]);
     expect(readFileSync(join(a.dirs.get(sbx.providerSandboxId)!, "priv/secret.txt"), "utf8")).toBe("private\n");
-    // The box's variable is a placeholder.
-    expect(a.specs.get(sbx.providerSandboxId)!.env["GH_TOKEN"]).toMatch(/^sbr_ph_/);
+    // The box has neither the token nor a placeholder for it.
+    expect(a.specs.get(sbx.providerSandboxId)!.env["GH_TOKEN"]).toBeUndefined();
+    expect(a.specs.get(sbx.providerSandboxId)!.nativeSecrets).toBeUndefined();
   });
 
   it("a repository the router can't fetch is the environment's failure, before or without a box", async () => {

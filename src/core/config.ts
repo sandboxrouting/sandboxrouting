@@ -209,6 +209,13 @@ const environmentsSchema = z
     /** Let `sbr serve` take writes to definitions over REST. Off: definitions are files. */
     restWrites: z.boolean().default(false),
     /**
+     * Let REST and MCP callers name an environment's earlier version (`name@version`). Off: they
+     * get only the current one, so narrowing an environment can't be undone by asking for the old
+     * hash. The SDK and the CLI (a person's surfaces) always may; jobs and moves keep the version
+     * they pinned whatever this says.
+     */
+    allowOldVersions: z.boolean().default(false),
+    /**
      * `lazy`: the first create on a provider queues a prepared build there. `explicit`: only
      * `sbr environment prepare`. Unset: lazy for `sbr serve`, explicit for the
      * one-shot CLI and the SDK (`RouterOptions.prepare`, `router.setPrepareDefault`).

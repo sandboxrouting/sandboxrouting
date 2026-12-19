@@ -6,7 +6,8 @@
 // cloud metadata endpoints among them) win. Clients that ignore the proxy variables have no way
 // out at all, so the policy can only narrow what such a client reaches, never widen it.
 // The script is plain JavaScript run by `node -e` in a stock Node image; its policy is a JSON
-// file it rereads per connection, which setNetwork replaces.
+// file it rereads per connection, which setNetwork replaces, then asks the proxy to cut the open
+// connections the new policy refuses (`RECHECK_PATH`, from inside its container only).
 
 import { addressText } from "../core/environments/compile.js";
 import type { CompiledEntry, CompiledNetwork } from "../core/environments/types.js";
@@ -14,6 +15,8 @@ import type { CompiledEntry, CompiledNetwork } from "../core/environments/types.
 /** The name the box reaches the proxy by on its network. */
 export const PROXY_ALIAS = "sbr-egress";
 export const PROXY_PORT = 3128;
+/** What setNetwork asks the proxy, from inside its container, after replacing the policy: cut what it now refuses. */
+export const RECHECK_PATH = "/.sbr/recheck";
 /** Where the proxy keeps its policy, inside its container. */
 export const POLICY_FILE = "/tmp/sbr-policy.json";
 
@@ -92,9 +95,19 @@ function nameMatch(e, name, port) {
 function ipMatch(e, ip, fam, port) {
   return e.block !== undefined && e.block.check(ip, fam) && portOk(e, port, false);
 }
+const clean = (rawHost) => rawHost.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+/** Whether the policy lets host:port through at this address (the one the connection goes to). */
+function allowed(p, host, port, addr) {
+  if (p.mode === "none") return false;
+  const fam = net.isIP(host);
+  if (!fam && p.deny.some((e) => nameMatch(e, host, port))) return false;
+  const f = net.isIP(addr) === 6 ? "ipv6" : "ipv4";
+  if (p.deny.some((e) => ipMatch(e, addr, f, port))) return false;
+  return p.mode === "open" || (!fam && p.allow.some((e) => nameMatch(e, host, port))) || p.allow.some((e) => ipMatch(e, addr, f, port));
+}
 async function decide(rawHost, port) {
   const p = policy();
-  const host = rawHost.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+  const host = clean(rawHost);
   if (p.mode === "none") return { ok: false };
   const fam = net.isIP(host);
   if (!fam && p.deny.some((e) => nameMatch(e, host, port))) return { ok: false };
@@ -104,16 +117,32 @@ async function decide(rawHost, port) {
   else {
     try { addrs = await dns.lookup(host, { all: true }); } catch { return { ok: false }; }
   }
-  const named = !fam && p.allow.some((e) => nameMatch(e, host, port));
-  for (const a of addrs) {
-    const f = a.family === 6 ? "ipv6" : "ipv4";
-    if (p.deny.some((e) => ipMatch(e, a.address, f, port))) continue;
-    if (p.mode === "open" || named || p.allow.some((e) => ipMatch(e, a.address, f, port))) return { ok: true, addr: a.address };
-  }
+  for (const a of addrs) if (allowed(p, host, port, a.address)) return { ok: true, addr: a.address };
   return { ok: false };
 }
+// Open connections (tunnels, and plain-HTTP forwards in flight). A new policy is checked against
+// each of them (GET /.sbr/recheck from this container, which setNetwork sends after replacing the
+// file): what it refuses is cut, so nothing opened under a wider policy outlives it.
+const live = new Set();
+function track(rawHost, port, addr, cut, closer) {
+  const host = clean(rawHost);
+  // Checked again under the policy as it is now: one replaced while the name was being looked up applies.
+  if (!allowed(policy(), host, port, addr)) return false;
+  const c = { host, port, addr, cut };
+  live.add(c);
+  closer.once("close", () => live.delete(c));
+  return true;
+}
+function recheck() {
+  const p = policy();
+  let n = 0;
+  for (const c of [...live]) if (!allowed(p, c.host, c.port, c.addr)) { live.delete(c); c.cut(); n++; }
+  return n;
+}
+const loopback = (a) => a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
 const DENIED = "blocked by the sandbox's egress policy\n";
 const srv = http.createServer(async (req, res) => {
+  if (req.url === "/.sbr/recheck" && loopback(req.socket.remoteAddress)) { const n = recheck(); res.writeHead(200); res.end(String(n)); return; }
   let u;
   try { u = new URL(req.url); } catch { res.writeHead(400); res.end(); return; }
   if (u.protocol !== "http:") { res.writeHead(400); res.end(); return; }
@@ -122,7 +151,9 @@ const srv = http.createServer(async (req, res) => {
   if (!d.ok) { res.writeHead(403, { "x-sbr-egress": "denied" }); res.end(DENIED); return; }
   const headers = Object.assign({}, req.headers);
   delete headers["proxy-connection"]; delete headers["proxy-authorization"];
-  const up = http.request({ host: d.addr, port, method: req.method, path: u.pathname + u.search, headers }, (r) => {
+  let up;
+  if (!track(u.hostname, port, d.addr, () => { if (up) up.destroy(); res.destroy(); }, res)) { res.writeHead(403, { "x-sbr-egress": "denied" }); res.end(DENIED); return; }
+  up = http.request({ host: d.addr, port, method: req.method, path: u.pathname + u.search, headers }, (r) => {
     res.writeHead(r.statusCode || 502, r.headers);
     r.pipe(res);
   });
@@ -136,6 +167,7 @@ srv.on("connect", async (req, sock, head) => {
   const port = Number(m[2]);
   const d = await decide(m[1], port).catch(() => ({ ok: false }));
   if (!d.ok) { sock.end("HTTP/1.1 403 Forbidden\r\nx-sbr-egress: denied\r\ncontent-length: " + DENIED.length + "\r\n\r\n" + DENIED); return; }
+  if (!track(m[1], port, d.addr, () => sock.destroy(), sock)) { sock.end("HTTP/1.1 403 Forbidden\r\nx-sbr-egress: denied\r\ncontent-length: " + DENIED.length + "\r\n\r\n" + DENIED); return; }
   let open = false;
   const up = net.connect(port, d.addr, () => {
     open = true;

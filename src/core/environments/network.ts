@@ -27,6 +27,17 @@ export function restricts(policy: NetworkPolicy | undefined): policy is NetworkP
   return policy !== undefined && (policy.mode !== "open" || Boolean(policy.deny?.length));
 }
 
+/**
+ * Whether a box with these policies (the runtime network, and the setup network while setup runs)
+ * reaches anything at all beyond what an egress lock to the broker leaves it: any policy that
+ * restricts but still allows something goes through an egress proxy (Docker's, or the router's),
+ * and the box reaches whatever it allows. `open` with no deny list and `none` hand the adapter no
+ * proxy, so a box sealed to the broker stays sealed.
+ */
+export function networkLeavesBox(...policies: (NetworkPolicy | undefined)[]): boolean {
+  return policies.some((p) => restricts(p) && compileNetwork(p).mode !== "none");
+}
+
 /** How the provider's own control (or Docker's egress proxy) would enforce it, when it can. */
 function nativePlan(n: CompiledNetwork, adapter: ProviderAdapter): { enforcement: NetworkEnforcement; via: string } | { problem: string } {
   const problem = egressProblem(n, adapter.info);
@@ -125,7 +136,7 @@ function combined(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, c
     return { ...runtime, plan: { ...runtime.plan, via: `${runtime.plan.via ?? id}; the setup network until setup ends` } };
   }
   // Can't switch: fine only when setup asks for no more than the box will have anyway.
-  const wider = policy ? narrows(policy, setup) : undefined;
+  const wider = policy ? narrows(policy, setup, ctx.presets) : undefined;
   if (wider === undefined) return runtime;
   return { problem: `network "${mode}": the setup network is wider (${wider}), and ${id} can't narrow egress after setup` };
 }

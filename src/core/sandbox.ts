@@ -191,7 +191,8 @@ export class Sandbox implements SandboxHandle {
     await this.router.apply(this.id, { type: "paused" });
   }
 
-  async resume(timeoutSec = this.router.config.defaults.timeoutSec): Promise<void> {
+  /** Resumes a paused box for `timeoutSec` (default config's `defaults.timeoutSec`, held to its environment's `maxTimeoutSec`). */
+  async resume(timeoutSec?: number): Promise<void> {
     const a = this.adapter;
     if (!a.resume) throw new SandboxRouterError("unsupported", `${this.provider} cannot resume`, this.provider);
     // Same as setTimeout: what it may spend is reserved in the write that checks it fits.

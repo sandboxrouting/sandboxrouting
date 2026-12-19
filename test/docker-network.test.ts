@@ -139,6 +139,30 @@ describe.skipIf(!dockerUp)("docker: network policies (real containers)", () => {
     }
   }, 240_000);
 
+  it("setNetwork cuts a connection opened under the wider policy that the new one refuses", async () => {
+    // Streams forever, until the client goes: a download (or a daemon's tunnel) setup left running.
+    const stream = createServer((_req, res) => {
+      res.writeHead(200);
+      const t = setInterval(() => res.write("tick\n"), 100);
+      res.on("close", () => clearInterval(t));
+    });
+    const streamPort = await new Promise<number>((r) => stream.listen(0, "0.0.0.0", () => r((stream.address() as AddressInfo).port)));
+    const sbx = await router.create({ image: IMAGE, network: { mode: "open", deny: ["blocked.invalid"] } });
+    const ctx = { env: {}, options: {} } as Parameters<NonNullable<typeof dockerProvider.setNetwork>>[2];
+    try {
+      const started = await sbx.commands.run(`(wget -qO /tmp/stream -T 30 http://other.test:${streamPort}/ >/dev/null 2>&1 &) ; sleep 1; pgrep wget >/dev/null && echo running`);
+      expect(started.stdout).toContain("running");
+      // Narrowed to a policy that allows something else: the stream's connection is cut at once.
+      await dockerProvider.setNetwork!(sbx.providerSandboxId, compileNetwork({ mode: "limited", allow: [`allowed.test:${allowed.port}`] }), ctx);
+      const after = await sbx.commands.run("sleep 1; pgrep wget >/dev/null && echo running || echo gone");
+      expect(after.stdout.trim()).toBe("gone");
+      expect((await fetchIn(sbx, `http://allowed.test:${allowed.port}/`)).stdout).toContain("hello from allowed");
+    } finally {
+      await sbx.kill();
+      await new Promise((r) => stream.close(r));
+    }
+  }, 240_000);
+
   it("an environment's setup network is replaced by the runtime one after setup", async () => {
     const sbx = await router.create({
       image: IMAGE,

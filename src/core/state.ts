@@ -10,7 +10,8 @@
 //
 // Billing is a list of segments; a segment is open exactly while the state is `running`.
 // A failed record keeps the provider's id of any box its create made, so the remote sweep
-// can delete that box if killing it failed.
+// can delete that box if killing it failed. `made` notes that id on a record still `creating`
+// while the router locks the box's network (nobody gets the box before that).
 //
 // A box made from an environment is `running` while the router brings it up (files, repos, setup)
 // and isn't handed to anyone until `environment.bringUp.state` is `done`. `bringUpFailed` ends it
@@ -51,7 +52,15 @@ interface Base {
 
 export type SandboxRecord =
   /** `timeoutSec`: the lifetime the create asked for, so what it will spend counts before it starts. */
-  | (Base & { state: "creating"; timeoutSec?: number })
+  | (Base & {
+      state: "creating";
+      timeoutSec?: number;
+      /**
+       * The box the provider made, while the router still locks its network before anyone may have
+       * it (`made`): a crash in between leaves the sweep this id to reap.
+       */
+      providerSandboxId?: string;
+    })
   | (Base & { state: "running"; providerSandboxId: string; expiresAt: string; segments: Segment[] })
   | (Base & { state: "paused"; providerSandboxId: string; expiresAt?: string; segments: Segment[] })
   | (Base & { state: "stopped"; providerSandboxId: string; segments: Segment[]; endedAt: string; reason: StopReason })
@@ -61,6 +70,8 @@ export type StopReason = "killed" | "expired" | "gone";
 
 export type SandboxEvent =
   | { type: "created"; providerSandboxId: string; timeoutSec: number; cpu?: number; memoryMiB?: number }
+  /** The provider made the box, but it isn't usable yet (its network is being locked): still `creating`, with the box's id. */
+  | { type: "made"; providerSandboxId: string }
   /** `providerSandboxId`: the box the provider made anyway, when its record couldn't say so. */
   | { type: "createFailed"; error: string; providerSandboxId?: string }
   | { type: "paused" }
@@ -155,8 +166,12 @@ export function transition(rec: SandboxRecord, ev: SandboxEvent, now: number): S
         expiresAt: iso(now + ev.timeoutSec * 1000),
         segments: [{ start: iso(now) }],
       };
+    case "made":
+      if (rec.state !== "creating") break;
+      return { ...rec, providerSandboxId: ev.providerSandboxId };
     case "createFailed": {
-      const box = ev.providerSandboxId === undefined ? {} : { providerSandboxId: ev.providerSandboxId };
+      const psid = ev.providerSandboxId ?? (rec.state === "creating" ? rec.providerSandboxId : undefined);
+      const box = psid === undefined ? {} : { providerSandboxId: psid };
       // A create the sweep gave up on (`lost`) that finished after all: keep its box's id.
       if (rec.state === "failed" && rec.providerSandboxId === undefined && ev.providerSandboxId !== undefined) return { ...rec, ...box };
       if (rec.state !== "creating") break;
@@ -202,7 +217,7 @@ export function transition(rec: SandboxRecord, ev: SandboxEvent, now: number): S
       return {
         ...ended,
         state: "failed",
-        providerSandboxId: rec.state === "creating" ? undefined : rec.providerSandboxId,
+        ...(rec.providerSandboxId === undefined ? {} : { providerSandboxId: rec.providerSandboxId }),
         segments: closeSegments(segments, end),
         endedAt: iso(end),
         error: ev.error,

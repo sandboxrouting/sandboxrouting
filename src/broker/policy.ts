@@ -160,18 +160,37 @@ export async function decide(n: CompiledNetwork, rawHost: string, port: number, 
   let why = `${target}: no allow entry covers it`;
   for (const a of addrs) {
     const ip = unmapped(a.address);
-    const e = addressEntry(ip, port);
-    if (!e) continue;
     const shown = literal ? target : `${target} (${ip})`;
-    if (n.deny.some((d) => denies(d, e, port))) {
-      why = `${shown} is on the deny list`;
-      continue;
-    }
-    if (isInternalAddress(ip) && !opened(n, ip)) {
-      why = `${shown} is an internal address, which only an allow entry naming it opens`;
-      continue;
-    }
-    if (named || n.mode === "open" || n.allow.some((x) => covers(x, e))) return { ok: true, address: ip, family: isIP(ip) };
+    const problem = addressProblem(n, ip, port, named);
+    if (problem === undefined) return { ok: true, address: ip, family: isIP(ip) };
+    if (problem !== "unparsed") why = `${shown}${problem}`;
   }
   return { ok: false, reason: why };
+}
+
+/** Why one resolved address of a destination is refused (as the end of a sentence), or undefined when it is allowed. */
+function addressProblem(n: CompiledNetwork, ip: string, port: number, named: boolean): string | undefined {
+  const e = addressEntry(ip, port);
+  if (!e) return "unparsed";
+  if (n.deny.some((d) => denies(d, e, port))) return " is on the deny list";
+  if (isInternalAddress(ip) && !opened(n, ip)) return " is an internal address, which only an allow entry naming it opens";
+  if (named || n.mode === "open" || n.allow.some((x) => covers(x, e))) return undefined;
+  return ": no allow entry covers it";
+}
+
+/**
+ * Whether `n` still lets a box reach `host:port` at `address`, the address `decide` picked when the
+ * connection opened: what an open tunnel is checked against when its grant's policy is narrowed.
+ * No lookup: the connection goes to that address and nowhere else.
+ */
+export function stillAllowed(n: CompiledNetwork, rawHost: string, port: number, address: string): boolean {
+  if (n.mode === "none") return false;
+  const host = rawHost.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+  let named = false;
+  if (!isIP(host)) {
+    const asName = parseNetworkEntry(`${host}:${port}`);
+    if (typeof asName === "string" || n.deny.some((d) => denies(d, asName, port))) return false;
+    named = n.mode === "open" || n.allow.some((a) => covers(a, asName));
+  }
+  return addressProblem(n, unmapped(address), port, named) === undefined;
 }

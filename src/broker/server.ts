@@ -73,6 +73,8 @@ interface Grant {
 }
 
 const MAX_ADMIN_BODY = 1 << 20;
+/** What a revoked grant's open connections are checked against: nothing. */
+const NO_NETWORK: CompiledNetwork = { mode: "none", allow: [], deny: [], dns: false };
 const KEEP_EXPIRED_MS = 7 * 24 * 3600_000;
 const ID = /^[A-Za-z0-9._:-]{1,200}$/;
 
@@ -191,7 +193,10 @@ export class Broker {
     if (!g || g.expiresAt <= this.now() || !g.network) return undefined;
     return {
       id: g.id,
-      network: g.network,
+      // Live: a policy replaced later is what an open connection is checked against.
+      get network() {
+        return g.network ?? NO_NETWORK;
+      },
       secrets: [...g.secrets.values()],
       value: async (name: string) => (await this.values([g.secrets.get(name)!])).get(name)!,
     };
@@ -224,7 +229,7 @@ export class Broker {
     return { id: g.id, token, expiresAt: g.expiresAt };
   }
 
-  /** Replaces a grant's network policy: it applies to the next connection. */
+  /** Replaces a grant's network policy: it applies to the next connection, and open ones it refuses are cut. */
   setNetwork(id: string, network: WireNetwork): boolean {
     const problem = wireNetworkProblem(network);
     if (problem) throw new BrokerError(400, problem);
@@ -233,6 +238,7 @@ export class Broker {
     if (!g.network) throw new BrokerError(409, `grant ${id} isn't for the forward proxy`);
     g.network = fromWireNetwork(network);
     this.opts.audit?.({ type: "network", id, mode: g.network.mode });
+    this.forward?.recheck(id);
     return true;
   }
 
@@ -249,6 +255,9 @@ export class Broker {
     if (!g) return false;
     this.grants.delete(id);
     this.byToken.delete(g.tokenHash);
+    // The grant's object goes, so its live policy reads as `none`: every open connection is cut.
+    g.network &&= NO_NETWORK;
+    this.forward?.recheck(id, true);
     if (!quiet) this.opts.audit?.({ type: "revoke", id });
     return true;
   }

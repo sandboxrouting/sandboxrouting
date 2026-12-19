@@ -168,7 +168,7 @@ async function preparable(id: string, o: { rate?: number } = {}): Promise<Prepar
       return made;
     },
     async exec(sid: string, command: string, opts: Parameters<ProviderAdapter["exec"]>[2], ctx: Parameters<ProviderAdapter["exec"]>[3]) {
-      return exec(sid, command.includes("SBR_CANARY_A") ? command.replace(`/etc "$HOME" /root /tmp/sbr-env`, `"$HOME"`) : command, opts, ctx);
+      return exec(sid, command.includes("SBR_NEEDLE_0_A") ? command.replaceAll(`/etc "$HOME" /root /tmp/sbr-env`, `"$HOME"`) : command, opts, ctx);
     },
     async snapshotForReuse(sid: string, name: string) {
       const ref = `${name}:${++p.snapshots}`;

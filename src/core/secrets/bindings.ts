@@ -175,6 +175,12 @@ export interface SecretCapabilities {
    * the broker. Without it the box keeps its network and the gateway counts as `brokered`.
    */
   seal?: boolean;
+  /**
+   * The box's network policy (or its setup network) lets it reach more than the broker: an egress
+   * proxy or the router's proxy carries it. Then nothing confines the box to the broker, so a
+   * gateway binding is `brokered`, never `sealed` (`networkLeavesBox` in environments/network.ts).
+   */
+  networkReach?: boolean;
   /** Config override for this provider's level (`providers.<id>.secretProtection`). */
   override?: SecretProtection;
 }
@@ -194,7 +200,7 @@ export function planSecrets(adapter: ProviderAdapter, bindings: Binding[], caps:
       levels[b.name] = "native";
     } else if (caps.broker && b.baseUrlEnv && !b.hosts[0]!.startsWith("*.")) {
       delivery[b.name] = "gateway";
-      levels[b.name] = locksEgress(info) && caps.seal ? "sealed" : "brokered";
+      levels[b.name] = locksEgress(info) && caps.seal && !caps.networkReach ? "sealed" : "brokered";
     } else if (!caps.broker && b.baseUrlEnv) {
       return { reason: `can't broker ${b.name}: it doesn't inject secrets itself, and ${caps.noBroker ?? "no broker is configured (secrets.broker.url)"}` };
     } else {

@@ -6,7 +6,7 @@
 import { spawn } from "node:child_process";
 import { defineProvider, withCwdEnv } from "./util.js";
 import { SandboxRouterError } from "../core/errors.js";
-import { POLICY_FILE, PROXY_ALIAS, PROXY_PORT, PROXY_SCRIPT, proxyEnv, proxyPolicy } from "./docker-egress.js";
+import { POLICY_FILE, PROXY_ALIAS, PROXY_PORT, PROXY_SCRIPT, proxyEnv, proxyPolicy, RECHECK_PATH } from "./docker-egress.js";
 import type { CompiledNetwork } from "../core/environments/types.js";
 import type { ExecResult } from "../core/types.js";
 
@@ -259,6 +259,10 @@ export const dockerProvider = defineProvider({
     await must(["exec", "-i", proxy, "sh", "-c", `cat > ${POLICY_FILE}.new && mv ${POLICY_FILE}.new ${POLICY_FILE}`], { input: Buffer.from(want) });
     const got = (await must(["exec", proxy, "cat", POLICY_FILE])).stdout;
     if (got !== want) throw new SandboxRouterError("transient", `docker: the egress proxy of ${id} didn't take the policy`, "docker");
+    // Connections opened under the old policy (a daemon setup started, a tunnel it holds) are
+    // checked against the new one, and cut where it refuses them, before this returns.
+    const cut = await docker(["exec", proxy, "node", "-e", `require("http").get("http://127.0.0.1:${PROXY_PORT}${RECHECK_PATH}",(r)=>process.exit(r.statusCode===200?0:1)).on("error",()=>process.exit(1))`]);
+    if (cut.exitCode !== 0) throw new SandboxRouterError("transient", `docker: the egress proxy of ${id} didn't check its open connections against the policy`, "docker");
   },
 
   async exec(id, command, opts) {

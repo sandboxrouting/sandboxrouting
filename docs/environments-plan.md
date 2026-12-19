@@ -1,6 +1,7 @@
 # Environments: one named sandbox setup, on every provider
 
-Status (2026-12-19): **plan, nothing built.** Decisions that need the owner are in
+Status (2026-12-19): **phase 1 core built** (see [section 17](#17-status) and the user page
+[environments.md](environments.md)); surfaces, network enforcement and preparation are next. Decisions that need the owner are in
 [section 13](#13-decisions-to-make); each has a recommended default so work can start on phase 0 and
 phase 1 without them.
 
@@ -1134,10 +1135,38 @@ N providers" with a number we measured.
 | Phase | State |
 | --- | --- |
 | 0. Research | not started |
-| 1. Model and setup on create | not started |
+| 1. Model and setup on create | core done; surfaces (CLI, REST routes, MCP tools) next |
 | 2. Network, provider-enforced | not started |
 | 3. Network through the router's proxy | not started (shares brokered secrets phase 4) |
 | 4. Preparation | not started |
 | 5. Hosted and dashboard | not started |
 | 6. The rest | not started |
 | 7. Hardening | not started |
+
+Phase 1 core, as built (the recommended default of every decision in section 13; decision 6 ships as
+`invalid`/400 with the log tail in `error`):
+
+- `src/core/environments/`: `types.ts` (the model, `NetworkPolicy` in full, `EnvironmentPlan`,
+  `EnvironmentRecord`), `schema.ts` (strict zod schemas, source and stored forms, references only),
+  `store.ts` (`EnvironmentStore` with `name`, `name@<hash12>` and room for `name@<n>`;
+  `FileEnvironmentStore` over config `environments.definitions` and the `environments/` directory,
+  same name in both an error, content hashes, version copies in `$SBR_HOME/environments/versions`;
+  `MemoryEnvironmentStore`), `merge.ts` (`mergeEnvironment`, `narrows`), `entries.ts` (destinations
+  and coverage, wildcards and CIDRs), `plan.ts` (`environmentPlan`, called from `assess()`),
+  `network.ts` (`networkFacet`: only `open` honoured; `limited`/`none`/`deny` skip with "network
+  policies are not enforced yet"), `bringup.ts` (files, repos by GitHub archive or `git` in the box,
+  detached setup with polling and a foreground fallback, `asRoot`, `ready`, failure classification).
+- Config `environments` (default, dir, definitions, maxBuildAttempts, maxPreparedPerProvider,
+  networkPresets, mcp, restWrites, prepare); `RouterOptions.environments` and `.bringUp`.
+- `SandboxSpec.environment` (string, or an inline object from the SDK only: `checkCallerSpec` refuses
+  an object) and `SandboxSpec.network`; resolution in `resolveRequest()` before `resolve()` for
+  `create`, `plan` and `planAll`; the default environment; `ProviderInfo.detached`.
+- `SandboxRecord.environment` set at reservation, `sandboxrouting.environment = name@version`,
+  `bringUpDone`/`bringUpFailed` in `state.ts`, `bringUpOverdue` in the sweep; boxes in bring-up can't
+  be connected to or reused by an idempotency key.
+- SDK `router.environments.{list,get,plan}`, `Sandbox.environment`, the REST sandbox object's
+  `environment` key (`docs/rest.md`, `test/rest-contract.test.ts`); jobs pin `name@<hash>` at submit;
+  `router.move` keeps the old box's environment.
+- Not yet: surfaces (CLI `sbr environment …`, REST routes, MCP tools), presets data, network
+  enforcement (phases 2 and 3), preparation (phase 4), `git` clones with `auth`, archives from hosts
+  other than GitHub, env replay per exec for the adapters that take no env at create.

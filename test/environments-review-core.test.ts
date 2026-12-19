@@ -503,7 +503,7 @@ describe("14. a ready build whose artifact vanished is dropped, and the create s
     expect(Object.keys(data.environmentBuilds)).toEqual([]);
     // Not the provider's failure: no health sample, no mark.
     expect((data.health["a"] ?? []).filter((h) => !h.ok)).toEqual([]);
-    expect(data.marks["a"]).toBeUndefined();
+    expect(data.marks.filter((m) => m.provider === "a")).toEqual([]);
     const again = await r.create({ environment: "py" });
     expect(again.route.map((x) => x.outcome)).toEqual(["created"]);
     // A refusal of the ref (invalid) retires it, and the sweep's delete of a ref already gone converges.

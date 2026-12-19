@@ -245,8 +245,12 @@ sees what it would see on any other provider; the plan's `env` facet says `per-e
   never a value read from one. A process that connects to the box later (another `sbr exec`, `sbr
   serve`) reads the references again, against the same allow list. An ended record drops them. So
   put a secret in `env` as a reference (or in `secrets`), not as a plain value.
-- The broker's base URLs for brokered secrets carry a grant token, so they are kept in memory only:
-  a box reached from another process has its placeholders but not those URLs.
+- The variables that carry a broker grant (brokered secrets' base URLs, the router's proxy URL with
+  its password) never go in the record as they are: it keeps them with the token written as
+  `{grant}`, and a process that connects later reads the token from the broker (the grant is made
+  readable for these boxes) and fills it in. If it can't (the grant revoked or expired, the broker
+  down), commands still run without them, and `connect` says why in `Sandbox.warnings`
+  (docs/brokered-secrets.md, "Reconnecting").
 - Only commands the router runs see them. A process started in the box keeps the variables it was
   started with; a shell opened at the provider's console has none.
 
@@ -701,8 +705,9 @@ narrower setup network stays behind its egress proxy after setup, with an open p
 host. `none` puts nothing else on it. Otherwise an egress proxy container (`node:22-alpine`,
 `options.egressProxyImage` picks another) joins it as `sbr-egress`, and the box's `HTTP_PROXY` and
 `HTTPS_PROXY` point there. The proxy resolves names itself and allows CONNECT and plain HTTP only to
-the policy's destinations (a bare name: ports 80 and 443); anything that ignores the proxy variables
-reaches nothing. The box has no `NET_ADMIN` or `NET_RAW`.
+the policy's destinations (a bare name: ports 80 and 443), and looks a name up only when an entry
+could allow it (a lookup is a way out); anything that ignores the proxy variables reaches nothing.
+The box has no `NET_ADMIN` or `NET_RAW`.
 
 **The router's forward proxy.** The broker (`sbr broker`, docs/brokered-secrets.md) also runs a
 forward proxy on its port: HTTPS proxy (`CONNECT`, and absolute-URI HTTP, over TLS to the proxy or
@@ -742,6 +747,14 @@ tunnel is passed through untouched. The record says `enforcement: "router"`; any
 the proxy variables reaches nothing, because the provider's lock allows only the proxy. The hosted
 router's broker runs on Cloud Run, which passes neither `CONNECT` nor raw TCP, so it has no forward
 proxy: there, this path is skipped with that reason.
+
+Brokered secrets behind the proxy are `sealed` when the provider's lock to the proxy has DNS off
+(`dns: false` in the policy) and the policy, during setup and after, allows only hosts the box's
+secrets are bound to (or nothing): then the grant can't be carried anywhere else. One more allowed
+host, DNS open, a declared lock or advisory variables make them `brokered`, and a request for
+`minSecretProtection: "sealed"` skips the provider naming the host
+(docs/brokered-secrets.md, "Protection levels"). Inside an intercepted tunnel a request must give a
+path, never an absolute URI, and `Proxy-Authorization` never reaches an upstream.
 
 **Declared by an operator.** For a provider whose egress is set per template, account or VPC (so the
 router can't set it per box), config `providers.<id>.network.declared` states what is in force:

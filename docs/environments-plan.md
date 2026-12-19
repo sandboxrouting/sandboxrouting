@@ -1258,10 +1258,33 @@ Phase 3, as built (with brokered secrets phase 4):
   grants), `test/environments-router-proxy.test.ts`, `test/network-adapters-proxy.test.ts`, and
   `test/docker-router-proxy.test.ts` on real Docker (a test-only provider that can lock egress to one
   address, mapped to Docker's sealed relay).
-- Not yet: live runs on the B providers, h2 in intercepted tunnels, the proxy counted as `sealed` for
-  brokered secrets, `JAVA_TOOL_OPTIONS` and other per-runtime trust stores, and the proxy variables
-  in the stored `SandboxRecord.execEnv` (they are replayed from memory, so another process that
-  reconnects to an `envAtCreate: false` box runs commands without them).
+- Sealed behind the proxy, as built: `secretConfinement` (network.ts) decides, per provider, whether
+  a box would be held to the broker, and `planSecrets` takes it (`SecretCapabilities.confinement`)
+  in routing and at create. Behind the router's proxy: a lock the router sets (not `declared`, not
+  advisory) with DNS off in it, and a grant whose policy at setup and after allows only exact hosts
+  the box's gateway secrets are bound to, or nothing (`reachBeyondBound`); counted whether or not
+  `sealed` was asked for. Docker's relay: asked for `sealed`, and its egress proxy (when a policy
+  needs one) under the same bound-hosts rule. The provider's own `none` seals too. Prepared builds
+  drop the setup network, so both paths are checked and the weaker wins. Skip reasons name what
+  makes it `brokered` ("… its secrets' hosts: pypi.org, through the router's proxy"). Two ways out
+  closed with it: an absolute URI inside an intercepted tunnel (sent to the bound host with the key,
+  routable by its authority) is refused with 400; Docker's egress proxy no longer looks up a name no
+  entry could allow. Verified: `Proxy-Authorization` is a hop header on every forward path (plain
+  HTTP, intercepted, gateway), a gateway path is a path on the binding's first host only.
+  `test/secrets-sealed-proxy.test.ts`, `test/docker-sealed-proxy.test.ts` (real Docker: sealed with
+  the bound host only, brokered with one more).
+- Reconnecting, as built: a box on an `envAtCreate: false` provider gets a `readable` grant; the
+  `created` transition records `SandboxRecord.execEnv.grant` (what brokering added to its variables,
+  the token written as `{grant}`, never the token). `execEnvFor()` in another process reads the token
+  with `BrokerClient.credential(id)` (broker `GET /v1/grants/:id/credential`, admin token, live
+  readable grants only, audited; `HostedBrokerClient` reads `broker_grants` by id within the account,
+  the token sealed beside its hash by migration 0011) and caches the result in memory. Without it
+  commands run without those variables: `Sandbox.warnings` from `connect`, one process warning per
+  box, `router.grantProblem(id)`; a transient failure is retried after 30 s, a refusal stands.
+  `test/broker-reconnect.test.ts` (two routers on one ledger, a fake broker),
+  `back/test/hosted-broker-credential.test.ts`.
+- Not yet: live runs on the B providers, h2 in intercepted tunnels, `JAVA_TOOL_OPTIONS` and other
+  per-runtime trust stores.
 
 Phase 4, as built:
 

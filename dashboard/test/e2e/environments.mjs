@@ -104,7 +104,7 @@ try {
   // The browser's "Failed to load resource" console line repeats each one, so it isn't counted.
   const expected = (t) =>
     /Failed to load resource/.test(t) ||
-    /HTTP 404 GET \S+\/api\/back\/environments\/py-ci \{"error":\{"code":"not_found","message":"no environment/.test(t) ||
+    /HTTP 404 GET \S+\/api\/back\/environments\/(py-ci|gone-env) \{"error":\{"code":"not_found","message":"no environment/.test(t) ||
     /HTTP 409 PUT \S+\/api\/back\/environments\/py-ci \{"error":\{"code":"stale"/.test(t);
   const watch = (page, tag) => {
     page.on("console", (m) => m.type() === "error" && problems.push(`[${tag}] console: ${m.text()}`));
@@ -242,6 +242,13 @@ try {
   await page.getByLabel("Environment").selectOption("py-ci");
   await page.getByText("job_e2e_b").waitFor({ state: "detached" });
   await page.getByText("job_e2e_a").waitFor();
+
+  step("A link to an environment that isn't there says so, and offers to make it");
+  await page.goto(`${base}/environments/gone-env`);
+  await page.getByText(/There's no environment named gone-env/).waitFor();
+  assert.equal(await page.locator("#cpu").count(), 0, "no editor for a name nobody asked to create");
+  await page.getByRole("button", { name: "Create gone-env" }).click();
+  await page.getByText("Nothing is saved under this name yet.", { exact: false }).waitFor();
 
   step("API keys: a router key's environments");
   await page.goto(`${base}/keys`);

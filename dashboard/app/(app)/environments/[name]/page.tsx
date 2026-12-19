@@ -12,5 +12,5 @@ export default async function EnvironmentPage({ params, searchParams }: { params
   const sp = await searchParams;
   const tab = sp["tab"] === "history" ? "history" : sp["tab"] === "compatibility" ? "compatibility" : sp["tab"] === "builds" ? "builds" : "definition";
   // ?new=1&scope=member: the list page's "New environment" (a name with nothing saved yet).
-  return <EnvironmentClient name={decodeURIComponent(name)} initialTab={tab} newScope={sp["scope"] === "member" ? "member" : "account"} />;
+  return <EnvironmentClient name={decodeURIComponent(name)} initialTab={tab} newScope={sp["scope"] === "member" ? "member" : "account"} isNew={sp["new"] === "1"} />;
 }

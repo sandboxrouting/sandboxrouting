@@ -29,6 +29,8 @@ export interface AccountRouterDeps {
   /** The router's version, recorded on the account's "hosted" install. */
   version: string;
   now?: () => number;
+  /** How often a box's detached setup is polled while it comes up. Default the router's (2 s). Tests shorten it. */
+  bringUpPollMs?: number;
   log: (msg: string, err?: unknown) => void;
 }
 
@@ -110,6 +112,7 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
     maxLive: deps.maxLive,
     now,
     compactAfterDays: HOSTED_COMPACT_AFTER_DAYS,
+    ...(deps.bringUpPollMs !== undefined ? { bringUp: { pollMs: deps.bringUpPollMs } } : {}),
     // A create from an environment with setup queues its build (config environments.prepare can say
     // "explicit"); the hosted sweep runs queued builds, a few per account per run (server.ts).
     prepare: "lazy",
@@ -118,6 +121,8 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
     environments: new PostgresEnvironmentStore(db, "principal" in acting ? { principal: acting.principal } : { accountId }),
     ...owner,
     ...(broker ? { broker } : {}),
+    // Keys here are saved per account (the dashboard's Provider keys), not read from variables.
+    unconfigured: (a) => `no key saved for ${a.info.name} (the dashboard's Provider keys page)`,
   });
 }
 

@@ -122,7 +122,7 @@ function assess(input: PolicyInput, adapter: ProviderAdapter, budget: Budget | u
   if (info.selfHosted && config.selfHosted === "never" && !spec.providers?.includes(id)) {
     return { reason: "self-hosted providers are off (selfHosted: never)" };
   }
-  if (!isConfigured(adapter, input.ctxFor(adapter))) return { reason: `not configured (set ${info.env.join(", ")})` };
+  if (!isConfigured(adapter, input.ctxFor(adapter))) return { reason: input.unconfigured?.(adapter) ?? `not configured (set ${info.env.join(", ")})` };
   const missing = (spec.needs ?? []).filter((c) => !info.capabilities.includes(c));
   if (missing.length) return { reason: `lacks ${missing.join(", ")}` };
   const os = info.os ?? "linux";

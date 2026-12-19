@@ -170,6 +170,8 @@ export interface PolicyInput {
   requested?: { cpu: number; memoryMiB: number };
   now: number;
   ctxFor(adapter: ProviderAdapter): ProviderContext;
+  /** The skip reason for a provider without credentials (RouterOptions.unconfigured). */
+  unconfigured?: (adapter: ProviderAdapter) => string;
   /** Remaining free credit the providers reported themselves, when they can. */
   reported?: Record<string, { remainingFreeUsd?: number }>;
   /**

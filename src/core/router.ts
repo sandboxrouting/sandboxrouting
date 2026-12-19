@@ -127,6 +127,11 @@ export interface RouterOptions {
    * Tests pass their own. Never routed to: it only builds, lists and deletes images.
    */
   imageBuilder?: ProviderAdapter;
+  /**
+   * How routing says a provider has no credentials. Default: `not configured (set E2B_API_KEY)`,
+   * the variables a local router reads. The hosted router names where its keys are saved instead.
+   */
+  unconfigured?: (adapter: ProviderAdapter) => string;
 }
 
 /** The router's own metadata namespace: keys it sets. A caller's request may not use it (`checkCallerSpec`). */
@@ -441,6 +446,7 @@ export class SandboxRouter implements RouterApi {
   private usageCache = new Map<string, { at: number; usage: ProviderUsage }>();
   private jobManager?: JobManager;
   private readonly maxLive?: number;
+  private readonly unconfigured?: RouterOptions["unconfigured"];
   private readonly owner?: RouterOptions["owner"];
   private readonly stamp: Record<string, string>;
   private readonly compactAfterMs: number;
@@ -481,6 +487,7 @@ export class SandboxRouter implements RouterApi {
     this.checkpoints = opts.checkpoints ?? new MemoryCheckpointStore(this.now);
     if (opts.maxLive !== undefined) this.maxLive = opts.maxLive;
     if (opts.owner) this.owner = opts.owner;
+    if (opts.unconfigured) this.unconfigured = opts.unconfigured;
     this.stamp = { ...opts.stamp };
     for (const k of Object.keys(this.stamp)) {
       if (k.startsWith(ROUTER_METADATA_PREFIX)) throw new Error(`stamp key ${k} is in the router's own namespace`);
@@ -1019,6 +1026,7 @@ export class SandboxRouter implements RouterApi {
       requested: { cpu: spec.cpu, memoryMiB: spec.memoryMiB },
       now: this.now(),
       ctxFor: (a) => this.ctxFor(a),
+      ...(this.unconfigured ? { unconfigured: this.unconfigured } : {}),
       reported: Object.fromEntries([...this.usageCache].map(([k, v]) => [k, v.usage])),
       secretCaps: this.secretCaps(),
       environmentCaps: this.environmentCaps(),

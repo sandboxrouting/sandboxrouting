@@ -297,6 +297,15 @@ describe("planning on back", () => {
     expect((await s.f.call("POST", "/v1/environments/py-ci/plan", { body: { spec: { secrets: { K: { value: "x" } } } } })).status).toBe(400);
     expect(s.fake.creates).toHaveLength(0);
 
+    // Without a saved key, the reason says where keys are saved here, not which variable to set.
+    const saved = await s.f.call<{ providers: { id: string; connection: { version: number } }[] }>("GET", "/v1/credentials");
+    const v = saved.body.providers.find((x) => x.id === "e2b")!.connection.version;
+    expect((await s.f.call("DELETE", `/v1/credentials/e2b?expectedVersion=${v}`)).status).toBe(200);
+    const nokey = await s.f.call<{ providers: { provider: string; skipped?: string }[] }>("POST", "/v1/environments/py-ci/plan", { body: {} });
+    expect(nokey.body.providers[0]!.skipped).toMatch(/^no key saved for .+ \(the dashboard's Provider keys page\)$/);
+    expect(nokey.body.providers[0]!.skipped).not.toMatch(/E2B_API_KEY/);
+    expect((await s.f.call("PUT", "/v1/credentials/e2b", { body: { values: { E2B_API_KEY: "e2b_key" }, expectedVersion: v + 1 } })).status).toBe(200);
+
     // A router key plans only what it may use.
     const key = await routerKey(s.f, ["node-*"]);
     expect((await s.f.call("POST", "/v1/environments/py-ci/plan", { body: {}, token: key.token })).status).toBe(400);

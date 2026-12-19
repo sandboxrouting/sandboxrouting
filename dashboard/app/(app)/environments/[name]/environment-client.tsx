@@ -29,6 +29,8 @@ type Tab = "definition" | "compatibility" | "builds" | "history";
 type Page =
   | { state: "loading" }
   | { state: "failed"; failure: Failure }
+  /** Nothing saved under this name, and the person didn't come to make it (a link to one deleted, or another person's own). */
+  | { state: "missing" }
   | { state: "ready"; base: EnvironmentView | null; form: EnvironmentForm; errors: FieldError[]; save: Save };
 
 type Save =
@@ -42,7 +44,7 @@ type Save =
   | { state: "confirm-delete" }
   | { state: "failed"; message: string };
 
-export function EnvironmentClient({ name, initialTab, newScope }: { name: string; initialTab: Tab; newScope: EnvironmentScope }) {
+export function EnvironmentClient({ name, initialTab, newScope, isNew }: { name: string; initialTab: Tab; newScope: EnvironmentScope; isNew: boolean }) {
   const router = useRouter();
   const [tab, setTab] = useState<Tab>(initialTab);
   const [page, setPage] = useState<Page>({ state: "loading" });
@@ -56,7 +58,11 @@ export function EnvironmentClient({ name, initialTab, newScope }: { name: string
     const out = await api<EnvironmentView>(`environments/${name}`);
     if (mine !== gen.current) return;
     if (out.ok) return setPage({ state: "ready", base: out.data, form: formFromSpec(out.data.spec), errors: [], save: { state: "idle" } });
-    if (out.failure.kind === "http" && out.failure.status === 404) return setPage({ state: "ready", base: null, form: emptyForm(), errors: [], save: { state: "idle" } });
+    if (out.failure.kind === "http" && out.failure.status === 404) {
+      // The editor for a new one only when asked for (the list's "New environment", ?new=1).
+      if (!isNew) return setPage({ state: "missing" });
+      return setPage({ state: "ready", base: null, form: emptyForm(), errors: [], save: { state: "idle" } });
+    }
     setPage({ state: "failed", failure: out.failure });
   }
 
@@ -80,6 +86,21 @@ export function EnvironmentClient({ name, initialTab, newScope }: { name: string
       <>
         <Header name={name} />
         <TableSkeleton rows={8} cols={3} />
+      </>
+    );
+  if (page.state === "missing")
+    return (
+      <>
+        <Header name={name} missing />
+        <p className="text-sm text-muted-foreground">
+          There&apos;s no environment named <span className="font-mono text-foreground">{name}</span> that you can see: it may have been deleted, or be another person&apos;s own.
+        </p>
+        <div className="mt-4 flex gap-2">
+          <Button variant="outline" asChild>
+            <Link href="/environments">All environments</Link>
+          </Button>
+          <Button onClick={() => setPage({ state: "ready", base: null, form: emptyForm(), errors: [], save: { state: "idle" } })}>Create {name}</Button>
+        </div>
       </>
     );
   if (page.state === "failed")
@@ -207,7 +228,7 @@ export function EnvironmentClient({ name, initialTab, newScope }: { name: string
   );
 }
 
-function Header({ name, base }: { name: string; base?: EnvironmentView | null }) {
+function Header({ name, base, missing }: { name: string; base?: EnvironmentView | null; missing?: boolean }) {
   return (
     <>
       <Link href="/environments" className="mb-3 inline-flex items-center gap-1.5 text-[13px] text-muted-foreground hover:text-foreground">
@@ -221,6 +242,8 @@ function Header({ name, base }: { name: string; base?: EnvironmentView | null })
               Version <span className="font-mono text-foreground">@{base.currentVersion}</span> <span className="font-mono text-faint">{base.hash}</span> · {base.scope === "member" ? "only you" : "the whole account"} · saved by {base.createdBy}. A box asks for it as{" "}
               <code className="font-mono text-[12.5px] text-foreground">environment: &quot;{name}&quot;</code>, or pins <code className="font-mono text-[12.5px] text-foreground">{name}@{base.currentVersion}</code>.
             </>
+          ) : missing ? (
+            "Not found."
           ) : (
             "A new environment."
           )

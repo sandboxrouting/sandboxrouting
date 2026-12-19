@@ -551,3 +551,13 @@ describe("15. routers with different ledgers on one provider account keep to the
     await rm(a.store, { recursive: true, force: true });
   });
 });
+
+describe("17. the bring-up's time limit counts its repositories", () => {
+  it("five minutes, plus ten per repository, plus setup's and ready's limits", async () => {
+    const { bringUpTimeoutSec } = await import("../src/core/environments/bringup.js");
+    const base = { name: "e", version: "v", hash: "h", ref: "e@v" };
+    const repos = [{ url: "https://github.com/acme/a" }, { url: "https://github.com/acme/b" }];
+    expect(bringUpTimeoutSec({ ...base, setup: { script: "true", timeoutSec: 60 } })).toBe(300 + 60);
+    expect(bringUpTimeoutSec({ ...base, repos, setup: { script: "true", timeoutSec: 60 } })).toBe(300 + 2 * 600 + 60);
+  });
+});

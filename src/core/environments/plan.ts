@@ -49,7 +49,7 @@ export function environmentPlan(spec: ResolvedSpec, adapter: ProviderAdapter, ct
     if (spec.image) problems.push("cannot run an arbitrary image (give a template for it instead)");
   }
 
-  const net = networkFacet(spec.network, adapter, ctx);
+  const net = networkFacet(spec.network, adapter, ctx, env?.setup?.network);
   const network = "problem" in net ? { mode: spec.network?.mode ?? "open", enforcement: "none" as const } : net;
   if ("problem" in net) problems.push(net.problem);
 

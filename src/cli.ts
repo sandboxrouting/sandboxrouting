@@ -60,6 +60,10 @@ Usage:
                                      detached process that lives --hold s (default 90), outbound
                                      HTTPS (default https://example.com), files, a 6 h 15 min life.
                                      docs/runner-hosts.md
+  sbr environment check <ref> [--provider <id>]... [--json]
+                                     make a box from the environment on each provider and probe it:
+                                     allowed destinations reachable, others blocked (also after root
+                                     flushes the firewall), variables present. docs/environments.md
   sbr sweep                          reconcile with providers (close what's gone) and reap boxes
                                      left behind by jobs
   sbr reset <provider>               clear quota/rate-limit/auth marks on a provider
@@ -264,6 +268,7 @@ function localOnly(router: RouterApi, cmd: string): SandboxRouter {
 
 async function main(router: RouterApi): Promise<number> {
   const [cmd, a1, a2] = positionals;
+  if (cmd === "environment" && a1 === "check") return environmentCheck(localOnly(router, "environment check"), need(a2, "environment"));
   switch (cmd) {
     case "providers": {
       const status = await router.status({ refreshUsage: values.refresh });
@@ -554,6 +559,20 @@ async function main(router: RouterApi): Promise<number> {
       out(HELP);
       return cmd && cmd !== "help" ? 2 : 0;
   }
+}
+
+// ------------------------------------------------------------------ environment check
+
+async function environmentCheck(router: SandboxRouter, ref: string): Promise<number> {
+  const report = await router.environments.check(ref, { providers: values.provider });
+  if (values.json) return out(report), report.failed ? 1 : 0;
+  out(`environment ${report.name}@${report.version}: ${report.passed} passed, ${report.failed} failed`);
+  for (const p of report.providers) {
+    const net = p.network ? ` · network ${p.network.mode} (${p.network.enforcement})` : "";
+    out(`\n${p.provider}: ${p.status}${p.reason ? ` (${p.reason})` : ""}${net}`);
+    if (p.rows.length) out(table([["CHECK", "TARGET", "EXPECT", "RESULT", "DETAIL"], ...p.rows.map((r) => [r.check, r.target ?? "", r.expect, r.result, r.detail ?? ""])]));
+  }
+  return report.failed || report.providers.some((p) => p.status === "failed") ? 1 : 0;
 }
 
 // ------------------------------------------------------------------ jobs

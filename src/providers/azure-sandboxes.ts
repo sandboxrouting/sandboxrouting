@@ -138,6 +138,24 @@ export const azureSandboxesProvider = defineProvider({
       sdk: ["@azure/containerapps-sandbox (npm)", "azure-containerapps-sandbox (PyPI)", ".NET"],
       cli: "az containerapp sandbox",
     },
+    // The egress policy (api-version 2026-09-01-preview) can't express a policy exactly yet, so the
+    // router never hands this adapter one: an allowlist goes through a TLS-inspecting proxy with
+    // host globs of unconfirmed semantics, transport rules need a port each, and DNS answers still
+    // arrive when everything is denied.
+    egress: {
+      control: "allowlist",
+      match: ["host", "wildcard", "cidr4", "port"],
+      setAt: "create",
+      liveUpdate: true,
+      dnsWithAllowlist: "allowed",
+      enforced: "outside",
+      inexact: {
+        limited: "azure-sandboxes' allowlist inspects TLS with its own CA and its host globs' depth isn't documented, so it isn't exact",
+        none: "azure-sandboxes still answers DNS when all egress is denied, which leaves a channel out",
+      },
+      source: "https://learn.microsoft.com/en-us/azure/container-apps/sandboxes-egress-policies",
+      checked: "2026-12-19",
+    },
   },
 
   isConfigured(ctx) {

@@ -1136,7 +1136,7 @@ N providers" with a number we measured.
 | --- | --- |
 | 0. Research | not started |
 | 1. Model and setup on create | core done; surfaces (CLI, REST routes, MCP tools) next |
-| 2. Network, provider-enforced | not started |
+| 2. Network, provider-enforced | built (wave 1); live `check` on cloud providers not yet run |
 | 3. Network through the router's proxy | not started (shares brokered secrets phase 4) |
 | 4. Preparation | not started |
 | 5. Hosted and dashboard | not started |
@@ -1170,3 +1170,29 @@ Phase 1 core, as built (the recommended default of every decision in section 13;
 - Not yet: surfaces (CLI `sbr environment …`, REST routes, MCP tools), presets data, network
   enforcement (phases 2 and 3), preparation (phase 4), `git` clones with `auth`, archives from hosts
   other than GitHub, env replay per exec for the adapters that take no env at create.
+
+Phase 2, as built:
+
+- `presets.ts` (`NETWORK_PRESETS` with source and checked dates; config `environments.networkPresets`
+  adds or replaces; presets expand into `allow` at merge, so `narrows` compares hosts), `compile.ts`
+  (`compileNetwork`: typed, sorted, de-duplicated, covered entries dropped, the metadata endpoints
+  always denied, `limited` with nothing allowed is `none`), `egress.ts` (`egressProblem`: the
+  exact-or-skip reasons; `locksEgress`, which derives `egressLock` from `info.egress`),
+  `network.ts` (`networkFacet`, `networkSteps`), `check.ts` (`checkEnvironment`).
+- `ProviderInfo.egress` (`ProviderEgress`, with `source` and `checked`), `ProviderAdapter.setNetwork`,
+  `ResolvedSpec.compiledNetwork` (set in `resolveFor` only when the facet accepted the provider
+  natively and `setAt` is `create`; deleted otherwise). Config `providers.<id>.network.declared`.
+- The router-proxy path is behind one flag: `SandboxRouter.routerProxy()` answers
+  `{available: false, reason: ROUTER_PROXY_UNAVAILABLE}`; phase 3 makes it `{available: true}`, and
+  `EnvironmentPlanContext.routerProxy` carries it to the facet.
+- Bring-up: `afterCreate` (applied and confirmed before files, repositories and setup; failure is
+  the provider's) and `afterSetup` (the runtime policy, after setup and the ready check); a box with
+  nothing else to bring up still gets its after-create lock before `create` returns.
+- Adapters: docker (internal network; `limited` and `open`+`deny` through an egress proxy container;
+  live updates), e2b (not its clones), vercel, modal, daytona (`none` only), upstash, tensorlake,
+  render, digitalocean (addresses only), sprites (after create), koyeb (CIDRs and `none`),
+  freestyle (CIDRs and `none`), agent37, boxlite, tenki; azure-sandboxes declares why it takes
+  nothing yet. Runloop and Northflank were not in this wave.
+- CLI `sbr environment check <ref> [--provider]... [--json]`; SDK `router.environments.check`.
+- Not yet: live `check` runs on cloud providers, the external canary (DNS leaks), REST and MCP
+  surfaces for `check`.

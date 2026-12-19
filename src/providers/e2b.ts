@@ -25,6 +25,22 @@ export const e2bProvider = e2bCompatible({
     pricing: { vcpuSecondUsd: 0.000014, gibSecondUsd: 0.0000045, defaultCpu: 2, defaultMemoryMiB: 512, source: "https://e2b.dev/pricing" },
     surfaces: { rest: "https://api.e2b.app", sdk: ["e2b (npm)", "e2b (PyPI)"], cli: "e2b", mcp: "@e2b/mcp-server" },
     secretInjection: { source: "https://e2b.dev/docs/sandbox/internet-access", checked: "2026-12-04" },
+    // allowOut/denyOut on create, PUT /sandboxes/{id}/network on a running one. Host names match TLS
+    // SNI (443) and the HTTP Host (80); `*.x` matches any depth but not the apex (the e2b SDK's API
+    // docs); denyOut takes addresses only, and allowOut wins over it.
+    egress: {
+      control: "allowlist",
+      match: ["host", "wildcard", "ip", "cidr4"],
+      hostPorts: [80, 443],
+      denylist: ["ip", "cidr4"],
+      denyWins: false,
+      setAt: "create",
+      liveUpdate: true,
+      dnsWithAllowlist: "configurable",
+      enforced: "outside",
+      source: "https://e2b.dev/docs/sandbox/internet-access (npm e2b 2.68 dist/index.d.ts SandboxNetworkConfig)",
+      checked: "2026-12-19",
+    },
   },
   connection: (ctx) => ({ apiKey: ctx.env["E2B_API_KEY"] }),
   ports: true,

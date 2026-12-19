@@ -6,7 +6,9 @@
 
 import { createHash } from "node:crypto";
 import { defineProvider, http, httpJson } from "./util.js";
+import { hostNames } from "./egress.js";
 import type { ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 const base = (ctx: ProviderContext) => String(ctx.env["SPRITES_BASE_URL"] ?? "https://api.sprites.dev").replace(/\/+$/, "");
 const auth = (ctx: ProviderContext) => ({ authorization: `Bearer ${ctx.env["SPRITES_TOKEN"]}` });
@@ -49,6 +51,19 @@ export async function decodeExecFrames(chunks: AsyncIterable<Uint8Array>): Promi
   return { stdout: Buffer.concat(out), stderr: Buffer.concat(err), exitCode };
 }
 
+interface PolicyRule {
+  domain?: string;
+  action?: "allow" | "deny";
+  include?: string;
+}
+
+/** The body of POST /v1/sprites/{name}/policy/network: rules in order, the first match wins, `*` last. */
+export function spritesNetworkPolicy(n: CompiledNetwork): { rules: PolicyRule[] } {
+  if (n.mode === "open") return { rules: [{ domain: "*", action: "allow" }] };
+  const allow = n.mode === "limited" ? hostNames(n.allow).map((domain): PolicyRule => ({ domain, action: "allow" })) : [];
+  return { rules: [...allow, { domain: "*", action: "deny" }] };
+}
+
 export const spritesProvider = defineProvider({
   info: {
     id: "sprites",
@@ -70,6 +85,19 @@ export const spritesProvider = defineProvider({
     // cold Sprites are not billed for compute.
     pricing: { vcpuSecondUsd: 0.0385 / 3600, gibSecondUsd: 0.021875 / 3600, defaultCpu: 1, defaultMemoryMiB: 1024, billing: "active-cpu", source: "https://fly.io/sprites/" },
     surfaces: { rest: "https://api.sprites.dev/v1", sdk: ["@fly/sprites (npm, Node 24+)", "sprites-py"], cli: "sprite" },
+    // A DNS-based domain policy, set by its own call after create: raw IPs are blocked unless
+    // resolved from an allowed name, and private addresses always.
+    egress: {
+      control: "allowlist",
+      match: ["host"],
+      setAt: "after-create",
+      liveUpdate: true,
+      dnsWithAllowlist: "filtered",
+      enforced: "outside",
+      blocksPrivate: true,
+      source: "https://docs.sprites.dev/concepts/networking/",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -127,6 +155,15 @@ export const spritesProvider = defineProvider({
     await http(sprite(ctx, id), { method: "PUT", headers: auth(ctx), body: { url_settings: { auth: "public" } } });
     const info = await httpJson<{ url?: string }>(sprite(ctx, id), { headers: auth(ctx) });
     return info.url ?? `https://${id}.sprites.dev`;
+  },
+
+  async setNetwork(id, network, ctx) {
+    const want = spritesNetworkPolicy(network);
+    await http(sprite(ctx, id, "/policy/network"), { method: "POST", headers: auth(ctx), body: want, timeoutMs: 30_000 });
+    // Confirmed before anything runs in the box: the stored rules must be exactly these.
+    const got = await httpJson<{ rules?: PolicyRule[] }>(sprite(ctx, id, "/policy/network"), { headers: auth(ctx), timeoutMs: 30_000 });
+    const norm = (rules: PolicyRule[] = []) => JSON.stringify(rules.map((r) => ({ domain: r.domain, action: r.action, include: r.include })));
+    if (norm(got.rules) !== norm(want.rules)) throw new Error(`sprite ${id} didn't take the network policy`);
   },
 
   async kill(id, ctx) {

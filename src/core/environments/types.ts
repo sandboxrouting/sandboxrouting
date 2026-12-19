@@ -4,6 +4,7 @@
 // docs/environments-plan.md. Types only; the schema is in schema.ts, the merge in merge.ts.
 
 import type { Capability, EnvSource, Isolation, SandboxOS, SecretBindingSpec, SecretProtection } from "../types.js";
+import type { NetworkEntry } from "./entries.js";
 
 /** Fields of an environment a request may not override (merge.ts). Security fields are always locked: a request can only tighten them. */
 export type LockableField = "image" | "template" | "cpu" | "memoryMiB" | "env" | "providers" | "strategy" | "region";
@@ -134,6 +135,27 @@ export interface NetworkPolicy {
   dns?: boolean;
 }
 
+/**
+ * One destination of a compiled policy: a parsed entry plus its canonical text (`example.com`,
+ * `*.example.com`, `example.com:8443`, `203.0.113.7`, `10.0.0.0/8`, `2001:db8::1`, `[2001:db8::1]:443`, `2001:db8::/32`).
+ */
+export type CompiledEntry = NetworkEntry & { text: string; /** A cloud metadata endpoint the router always refuses, not one the policy named. */ implicit?: true };
+
+/**
+ * A network policy as adapters get it (`ResolvedSpec.compiledNetwork`): presets expanded, entries
+ * parsed, sorted and de-duplicated (an entry another entry covers is dropped). compile.ts.
+ */
+export interface CompiledNetwork {
+  /** `limited` with nothing allowed compiles to `none`. */
+  mode: NetworkMode;
+  /** What `limited` allows. Empty otherwise. */
+  allow: CompiledEntry[];
+  /** What to refuse: the policy's own deny list, then the metadata endpoints (`implicit`). */
+  deny: CompiledEntry[];
+  /** Whether the box may use DNS (default true for `limited`, false for `none`). */
+  dns: boolean;
+}
+
 /** One saved, immutable version of an environment. */
 export interface EnvironmentVersion {
   name: string;
@@ -214,7 +236,22 @@ export interface BringUpRecord {
   error?: string;
 }
 
-/** What the routing facets may know about the router (network agent: broker availability etc.). */
+/** What the routing facets may know about the router. */
 export interface EnvironmentPlanContext {
   secretCaps?: { broker: boolean; nativeAllowed: boolean; noBroker?: string };
+  /**
+   * Whether the router's forward proxy can enforce a policy for a box whose egress is locked to it
+   * (plan 6.4, `router`; also what `advisory` needs). Unset: not available, with
+   * `ROUTER_PROXY_UNAVAILABLE` as the reason. Phase 3 sets `{ available: true }` once it is built.
+   */
+  routerProxy?: { available: true } | { available: false; reason: string };
+  /** Config `providers.<id>.network.declared`, by provider id: an operator's statement about egress the provider can't set per box. */
+  declared?: Record<string, DeclaredNetwork>;
 }
+
+/**
+ * What an operator declares about a provider's egress, set outside the router (a template, an
+ * account or VPC policy): `none` (no egress at all), or `egress-to-proxy` (locked to the router's
+ * proxy, usable once phase 3 builds it). `sbr environment check` verifies it.
+ */
+export type DeclaredNetwork = "none" | "egress-to-proxy";

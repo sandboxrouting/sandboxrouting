@@ -163,9 +163,13 @@ describe("narrows", () => {
     expect(narrows(lim(["2001:db8::/32"]), lim(["[2001:db8::1]", "2001:db8:1::/48"]))).toBeUndefined();
     expect(narrows(lim(["2001:db8::/32"]), lim(["2001:db9::1"]))).toMatch(/isn't allowed/);
   });
-  it("presets by name, minEnforcement no weaker, DNS not turned on", () => {
+  it("presets by their hosts, minEnforcement no weaker, DNS not turned on", () => {
     expect(narrows(lim([], { presets: ["npm", "pypi"] }), lim([], { presets: ["npm"] }))).toBeUndefined();
-    expect(narrows(lim([], { presets: ["npm"] }), lim([], { presets: ["github"] }))).toMatch(/preset "github"/);
+    expect(narrows(lim([], { presets: ["npm"] }), lim([], { presets: ["github"] }))).toMatch(/"github\.com" isn't allowed by the environment/);
+    // A preset whose hosts the environment allows by hand narrows; one host of a preset does too.
+    expect(narrows(lim(["pypi.org", "files.pythonhosted.org", "*.pythonhosted.org"]), lim([], { presets: ["pypi"] }))).toBeUndefined();
+    expect(narrows(lim([], { presets: ["pypi"] }), lim(["files.pythonhosted.org"]))).toBeUndefined();
+    expect(narrows(lim([], { presets: ["pypi"] }), lim([], { presets: ["nope"] }))).toMatch(/unknown network preset "nope"/);
     expect(narrows(lim([], { minEnforcement: "provider" }), lim([], { minEnforcement: "router" }))).toMatch(/weaker/);
     expect(narrows(lim([]), lim([], { minEnforcement: "advisory" }))).toMatch(/weaker/);
     expect(narrows(lim([], { dns: false }), lim([], { dns: true }))).toMatch(/DNS/);

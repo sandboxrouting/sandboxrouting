@@ -82,7 +82,10 @@ describe.skipIf(!dockerUp)("docker provider (real containers)", () => {
     expect(res.steps.image.detail).toMatch(/^Alpine Linux/);
     // busybox wget follows the redirect: the second URL's final answer is the 200.
     expect(res.steps.reach.detail).toBe(`${reach[0]} 200 (wget), ${reach[1]} 200 (wget)`);
-    // Killed: nothing of it is left running.
-    expect(execFileSync("docker", ["ps", "-q", "--filter", "label=sandboxrouting.id"], { encoding: "utf8" }).trim()).toBe("");
+    // Killed: nothing of it is left running (other test files' boxes may be).
+    const mine = (await r.list({ all: true })).map((v) => v.providerSandboxId).filter((x): x is string => Boolean(x));
+    expect(mine.length).toBeGreaterThan(0);
+    const running = execFileSync("docker", ["ps", "-q", "--filter", "label=sandboxrouting.id"], { encoding: "utf8" }).trim().split("\n");
+    expect(mine.filter((id) => running.includes(id))).toEqual([]);
   }, 180_000);
 });

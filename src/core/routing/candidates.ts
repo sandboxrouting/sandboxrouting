@@ -154,7 +154,7 @@ function assess(input: PolicyInput, adapter: ProviderAdapter, budget: Budget | u
   }
   if (needsEnvironmentPlan(spec)) {
     // The environment's facets (start, network, setup, repos), on the merged spec.
-    const ep = environmentPlan(spec, adapter, input.secretCaps ? { secretCaps: input.secretCaps } : {});
+    const ep = environmentPlan(spec, adapter, input.environmentCaps ?? (input.secretCaps ? { secretCaps: input.secretCaps } : {}));
     if (ep.problem) return { reason: ep.problem };
   }
   const avail = availability(data, id, now);

@@ -38,6 +38,18 @@ A provider that fails any of these is skipped, with the reason recorded in `plan
 | 11 | Circuit open (repeated infrastructure failures), or half-open with its one probe in flight | ledger health samples |
 | 12 | Neither free usage nor paid usage can take it | free status (a quota mark in force, or a half-open free tier's probe in flight), lifetime cap, free concurrency, `allowPaid`, `maxPaidUsdPerMonth` |
 
+After filter 9 come the brokered-secrets check ([brokered-secrets.md](brokered-secrets.md)) and,
+for a request with an environment or a `network` policy, the environment facets: `start`,
+`network`, `setup`, `repos` and `env` ([environments.md](environments.md)). The **network facet**
+follows the exact-or-skip rule: the provider's own egress control (`info.egress`) must express the
+merged policy exactly, with nothing wider and nothing narrower, or the router's own enforcement
+must (Docker's egress proxy today; the router's forward proxy is phase 3). Otherwise the provider
+is skipped with the mismatch named: names vs addresses, ports, wildcard depth or apex, entry limits,
+DNS, a deny inside an allowed range, on/off-only controls, rules inside the box, policies set per
+template or account, `minEnforcement`, or a setup network wider than the runtime one on a provider
+that can't narrow it after setup. A provider whose policy is set after create gets it, confirmed,
+before bring-up starts; a failure there is the provider's (a health sample and failover).
+
 Filter 12 also decides the *billing* of every surviving candidate: `free` (a free tier
 covers it), `self-hosted` (your hardware) or `paid`.
 

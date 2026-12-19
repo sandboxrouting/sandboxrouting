@@ -10,6 +10,8 @@ import { posix } from "node:path";
 import { gzipSync } from "node:zlib";
 import { defineProvider, http, httpJson, HttpError } from "./util.js";
 import type { ExecOptions, ExecResult, NativeSecret, ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
+import { cidrs, hostNames } from "./egress.js";
 
 const API = "https://vercel.com/api";
 /** A command with no timeout of its own still needs a deadline: the longest sandbox lifetime. */
@@ -222,6 +224,29 @@ export function vercelSecretPolicy(secrets: NativeSecret[]): { allow: Record<str
   return { allow };
 }
 
+type VercelPolicy = { mode: "deny-all" } | { allow: Record<string, unknown[]>; subnets?: { allow?: string[]; deny?: string[] } };
+
+/**
+ * A compiled network policy as Vercel's `networkPolicy` (the API form the SDK's toAPINetworkPolicy
+ * sends): `none` is deny-all; `limited` allows the listed domains (TLS by SNI) and subnets, nothing
+ * else; `open` with a deny list allows every domain ("*") and denies the subnets. Brokered secrets
+ * keep their transforms on their hosts, which a limited policy must already allow.
+ */
+export function vercelNetworkPolicy(n: CompiledNetwork, secrets: NativeSecret[] = []): VercelPolicy {
+  if (n.mode === "none") return { mode: "deny-all" };
+  const withSecrets = secrets.length ? vercelSecretPolicy(secrets).allow : {};
+  const deny = cidrs(n.deny, { v4: true });
+  if (n.mode === "open") return { allow: { ...withSecrets, "*": [] }, subnets: { deny } };
+  const allow: Record<string, unknown[]> = {};
+  for (const h of hostNames(n.allow)) allow[h] = withSecrets[h] ?? [];
+  const subnets = cidrs(n.allow, { v4: true });
+  // A deny list only matters inside allowed subnets (domains are matched by name).
+  return { allow, ...(subnets.length ? { subnets: { allow: subnets, deny } } : {}) };
+}
+
+/** Native secrets a sandbox was created with, re-sent when its policy is replaced. */
+const secretsOf = new Map<string, NativeSecret[]>();
+
 export const vercelProvider = defineProvider({
   info: {
     id: "vercel",
@@ -250,6 +275,22 @@ export const vercelProvider = defineProvider({
     },
     surfaces: { rest: "https://api.vercel.com (/v2/sandboxes)", sdk: ["@vercel/sandbox (npm)", "vercel (PyPI)"], cli: "sandbox" },
     secretInjection: { source: "https://vercel.com/docs/sandbox/concepts/firewall", checked: "2026-12-04" },
+    // networkPolicy on create, POST /v2/sandboxes/sessions/{id}/network-policy on a running one.
+    // Domains admit TLS by SNI only (443); subnets are CIDRs on every port; deny beats allow.
+    egress: {
+      control: "allowlist",
+      match: ["host", "ip", "cidr4"],
+      hostPorts: [443],
+      denylist: ["ip", "cidr4"],
+      denyWins: true,
+      setAt: "create",
+      liveUpdate: true,
+      dnsWithAllowlist: "allowed",
+      enforced: "outside",
+      refused: { wildcard: "vercel's *. wildcards aren't documented to exclude the apex or to match every depth" },
+      source: "https://vercel.com/docs/sandbox/concepts/firewall (npm @vercel/sandbox dist/network-policy.d.ts)",
+      checked: "2026-12-19",
+    },
   },
 
   isConfigured(ctx) {
@@ -272,10 +313,15 @@ export const vercelProvider = defineProvider({
         env: spec.env,
         tags: spec.metadata,
         persistent: false,
-        ...(spec.nativeSecrets?.length ? { networkPolicy: vercelSecretPolicy(spec.nativeSecrets) } : {}),
+        ...(spec.compiledNetwork
+          ? { networkPolicy: vercelNetworkPolicy(spec.compiledNetwork, spec.nativeSecrets) }
+          : spec.nativeSecrets?.length
+            ? { networkPolicy: vercelSecretPolicy(spec.nativeSecrets) }
+            : {}),
       },
     });
     remember(r.sandbox.name, r);
+    if (spec.nativeSecrets?.length) secretsOf.set(r.sandbox.name, spec.nativeSecrets);
     return { providerSandboxId: r.sandbox.name, cpu: vcpus, memoryMiB: vcpus * 2048 };
   },
 
@@ -322,9 +368,15 @@ export const vercelProvider = defineProvider({
     await get(id, ctx, true);
   },
 
+  async setNetwork(id, n, ctx) {
+    // Answers with the session, whose policy is the one now in force.
+    await withResume(id, ctx, (s) => api(ctx, `/v2/sandboxes/sessions/${s.id}/network-policy`, { method: "POST", body: vercelNetworkPolicy(n, secretsOf.get(id)) }));
+  },
+
   async kill(id, ctx) {
     await get(id, ctx);
     cache.delete(id);
+    secretsOf.delete(id);
     await api(ctx, `/v2/sandboxes/${encodeURIComponent(id)}`, { method: "DELETE", query: { projectId: creds(ctx).projectId } });
   },
 });

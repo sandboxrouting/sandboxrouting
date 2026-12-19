@@ -13,6 +13,8 @@ import { defineProvider, dispatcherFor, http, HttpError, httpJson } from "./util
 import { pollMs, sleep, sse } from "./rest-helpers.js";
 import { SandboxRouterError } from "../core/errors.js";
 import type { ExecOptions, ExecResult, ProviderContext } from "../core/types.js";
+import { cidrs } from "./egress.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 /** How long create waits for the sandbox to answer, the SDK's default (300 s). */
 const READY_SEC = 300;
@@ -276,6 +278,12 @@ function instanceType(cpu: number): { type: string; cpu: number; memoryMiB: numb
   return { type: "large", cpu: 4, memoryMiB: 4096 };
 }
 
+/** definition.network_policy, as the SDK's buildNetworkPolicy builds it (bare IPs as /32 and /128). */
+export function koyebNetworkPolicy(n: CompiledNetwork): { egress: { mode: string; allow_list?: { cidr: string }[] } } {
+  if (n.mode !== "limited") return { egress: { mode: "EGRESS_POLICY_MODE_DENY_ALL" } };
+  return { egress: { mode: "EGRESS_POLICY_MODE_DENY_ALL", allow_list: cidrs(n.allow).map((cidr) => ({ cidr })) } };
+}
+
 export const koyebProvider = defineProvider({
   info: {
     id: "koyeb",
@@ -296,6 +304,16 @@ export const koyebProvider = defineProvider({
     // large), which is what `instanceType` creates: medium (2 vCPU / 2 GB) is $0.0288/h.
     pricing: { vcpuSecondUsd: 0.0144 / 3600, gibSecondUsd: 0, defaultCpu: 1, defaultMemoryMiB: 1024, source: "https://www.koyeb.com/docs/reference/instances" },
     surfaces: { rest: "https://app.koyeb.com/v1", sdk: ["@koyeb/sandbox-sdk (npm)", "koyeb-sdk (PyPI)"], cli: "koyeb" },
+    // definition.network_policy: deny all, with an optional allow list of IPs and CIDRs. Changing
+    // it redeploys the service, which restarts the box, so there's no live update.
+    egress: {
+      control: "allowlist",
+      match: ["ip", "ipv6", "cidr4", "cidr6"],
+      setAt: "create",
+      enforced: "outside",
+      source: "https://github.com/koyeb/koyeb-sandbox-sdk-js/blob/main/README.md",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -321,6 +339,7 @@ export const koyebProvider = defineProvider({
       env: [{ key: "SANDBOX_SECRET", value: secret }, ...Object.entries(spec.env ?? {}).map(([key, value]) => ({ key, value }))],
       mesh: "DEPLOYMENT_MESH_AUTO",
       scalings: [{ min: 0, max: 1, targets: [{ sleep_idle_delay: { deep_sleep_value: IDLE_TIMEOUT_SEC } }] }],
+      ...(spec.compiledNetwork && spec.compiledNetwork.mode !== "open" ? { network_policy: koyebNetworkPolicy(spec.compiledNetwork) } : {}),
     };
     const { app } = await api<{ app: { id: string } }>(ctx, "/apps", {
       method: "POST",

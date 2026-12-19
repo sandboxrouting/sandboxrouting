@@ -5,6 +5,7 @@
 import { SandboxRouterError } from "../errors.js";
 import { ISOLATION_STRENGTH, SECRET_PROTECTION_STRENGTH, type SandboxSpec } from "../types.js";
 import { coveredBy, parseNetworkEntries } from "./entries.js";
+import { expandPresets, NETWORK_PRESETS, type NetworkPreset } from "./presets.js";
 import {
   NETWORK_ENFORCEMENT_STRENGTH,
   NETWORK_MODE_WIDTH,
@@ -36,9 +37,12 @@ const DEFAULT_MIN_ENFORCEMENT: NetworkEnforcement = "router";
  * the request breaks a rule: a locked field changed, a timeout over `maxTimeoutSec`, providers that
  * don't intersect, a key in both, a wider network, or repos/files/setup in the request.
  */
-export function mergeEnvironment(env: EnvironmentVersion, req: SandboxSpec): MergeResult {
-  const e = env.spec;
+export function mergeEnvironment(env: EnvironmentVersion, req: SandboxSpec, opts: { presets?: Record<string, NetworkPreset> } = {}): MergeResult {
   const name = env.name;
+  const table = opts.presets ?? NETWORK_PRESETS;
+  // Presets become hosts here, so everything after (narrowing, the facet, the record) sees exactly what is allowed.
+  const e = expandNetworks(env.spec, table, `environment ${name}: network`);
+  if (req.network !== undefined) req = { ...req, network: expandPresets(req.network, table, `environment ${name}: network`) };
   const locked = new Set<LockableField>(e.locked ?? []);
   const r = req as SandboxSpec & Record<string, unknown>;
   for (const f of ENVIRONMENT_ONLY) {
@@ -143,24 +147,40 @@ export function mergeEnvironment(env: EnvironmentVersion, req: SandboxSpec): Mer
   return { spec: out, applied };
 }
 
+/** The spec with its network's and setup network's presets expanded. */
+function expandNetworks<T extends { network?: NetworkPolicy; setup?: { network?: NetworkPolicy } }>(spec: T, table: Record<string, NetworkPreset>, where: string): T {
+  let out = spec;
+  if (spec.network?.presets?.length) out = { ...out, network: expandPresets(spec.network, table, where) };
+  if (spec.setup?.network?.presets?.length) out = { ...out, setup: { ...spec.setup, network: expandPresets(spec.setup.network, table, `${where} (setup)`) } };
+  return out;
+}
+
 /**
  * Why `req` is wider than `env` anywhere, or undefined when it only narrows: its mode is no wider
  * (open > limited > none), every destination it allows is covered by one the environment allows
  * (a host by the same host or a covering `*.` wildcard, an address or CIDR by a covering CIDR), its
- * presets are the environment's, its `minEnforcement` is no weaker, and it doesn't turn DNS on.
- * Presets are compared by name: a request's host covered only by an environment preset's hosts is
- * refused here (never wrongly allowed).
+ * `minEnforcement` is no weaker, and it doesn't turn DNS on. Presets are compared by their hosts
+ * (expanded from `table`), so a request naming a preset whose hosts the environment allows
+ * otherwise narrows, and one naming the environment's preset with a changed meaning is still checked
+ * host by host.
  */
-export function narrows(env: NetworkPolicy, req: NetworkPolicy): string | undefined {
+export function narrows(env: NetworkPolicy, req: NetworkPolicy, table: Record<string, NetworkPreset> = NETWORK_PRESETS): string | undefined {
   if (NETWORK_MODE_WIDTH[req.mode] > NETWORK_MODE_WIDTH[env.mode]) return `mode "${req.mode}" is wider than the environment's "${env.mode}"`;
   if (req.mode === "none") return undefined;
   if (req.mode === "limited" && env.mode === "limited") {
-    const outer = parseNetworkEntries(env.allow);
-    const inner = parseNetworkEntries(req.allow);
-    for (const [i, entry] of inner.entries()) {
-      if (!coveredBy(outer, entry)) return `${JSON.stringify(req.allow![i])} isn't allowed by the environment`;
+    let envX: NetworkPolicy;
+    let reqX: NetworkPolicy;
+    try {
+      envX = expandPresets(env, table);
+      reqX = expandPresets(req, table);
+    } catch (err) {
+      return err instanceof Error ? err.message.replace(/^network: /, "") : String(err);
     }
-    for (const p of req.presets ?? []) if (!env.presets?.includes(p)) return `preset "${p}" isn't one of the environment's`;
+    const outer = parseNetworkEntries(envX.allow);
+    const inner = parseNetworkEntries(reqX.allow);
+    for (const [i, entry] of inner.entries()) {
+      if (!coveredBy(outer, entry)) return `${JSON.stringify(reqX.allow![i])} isn't allowed by the environment`;
+    }
     const envMin = env.minEnforcement ?? DEFAULT_MIN_ENFORCEMENT;
     const reqMin = req.minEnforcement ?? DEFAULT_MIN_ENFORCEMENT;
     if (NETWORK_ENFORCEMENT_STRENGTH[reqMin] < NETWORK_ENFORCEMENT_STRENGTH[envMin]) return `minEnforcement "${reqMin}" is weaker than the environment's "${envMin}"`;

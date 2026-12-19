@@ -171,3 +171,122 @@ await router.create({ environment: { name: "adhoc", setup: { script: "apt-get in
 // Jobs pin the version at submit: every box the job moves to is made from the same one.
 await router.jobs.submit({ sandbox: { environment: "python-ci" }, steps: [{ run: "pytest -q" }] });
 ```
+
+## Network
+
+`network` says what a box may reach: `{mode, allow, presets, deny, minEnforcement, dns}`.
+
+- `open` (the default): anything. With a `deny` list, everything but those destinations.
+- `limited`: only `allow` and the hosts of its `presets`, minus `deny`. `limited` with nothing
+  allowed is `none`. `dns` (default true) says whether the box may resolve names itself.
+- `none`: nothing at all, DNS included.
+
+The cloud metadata endpoints (`169.254.169.254`, `169.254.170.2`, `100.100.100.200`,
+`fd00:ec2::254`, `metadata.google.internal`) are always denied, whatever the policy says.
+
+**Presets** expand into `allow` when the environment and the request merge, so a request narrows by
+hosts, not by preset names: `presets: ["pypi"]` covers a request that allows `pypi.org`. Built in:
+`package-managers` (npm, PyPI, crates.io, Go, Maven, RubyGems, NuGet, Packagist, pub, Hex, Hackage,
+CPAN, conda and the Debian and Ubuntu mirrors, not GitHub), one per registry (`npm`, `pypi`,
+`crates`, `go`, `maven`, `rubygems`, `nuget`, `packagist`, `pub`, `hex`, `hackage`, `cpan`, `conda`,
+`apt`), `github`, `containers` (Docker Hub, GHCR, Quay, gcr, ECR Public, mcr) and `llm-apis` (the
+brokered-secrets presets' hosts plus OpenRouter, Mistral, Together, DeepSeek and Hugging Face). Each
+names its source and when it was checked. Config `environments.networkPresets` adds your own or
+replaces one: `{"environments": {"networkPresets": {"internal": {"hosts": ["pkgs.corp.example"]}}}}`.
+An unknown preset is `invalid`.
+
+### Exact or skip
+
+A provider gets a policy only when its own control can express it exactly: never wider (a security
+failure), and not narrower either (a box that breaks for no visible reason). Otherwise routing skips
+it, and `sbr route` and `router.environments.plan()` say why:
+
+```text
+skip  render       environment ci: network "limited": render takes only host names, not IPv4 addresses like 203.0.113.7
+skip  vercel       environment ci: network "limited": vercel's *. wildcards aren't documented to exclude the apex or to match every depth (*.pythonhosted.org); the router's proxy isn't built yet (phase 3)
+skip  e2b          environment ci: network "limited": e2b can't refuse 10.1.2.3 inside the allowed 10.1.0.0/16 (an allow entry wins over a deny entry there)
+skip  digitalocean environment ci: network "limited": the setup network is wider ("files.pythonhosted.org" isn't allowed by the environment), and digitalocean can't narrow egress after setup
+```
+
+The kinds of mismatch, each with its own reason: names vs addresses, a port on a provider that
+matches names on 443 only, wildcard depth and apex, entry limits, on/off-only controls, DNS (blocked
+under an allowlist, or kept open when the policy turns it off), a deny inside an allowed range,
+private ranges a provider always blocks, rules enforced inside the box (where root undoes them), and
+policies set per template or account. A destination without a port is matched as the provider
+matches it (some allow a name on 443 only); one with a port needs a provider that takes ports.
+
+### How it's enforced
+
+Each box records how its policy is enforced (`environment.network.enforcement`):
+
+- `provider`: the provider's own egress control, set at create (or right after it, see below).
+- `router`: the router's own enforcement. Today that is Docker's egress proxy; the router's forward
+  proxy for every provider is phase 3 of the plan, and until it exists a provider that can't express
+  a policy natively is skipped with "the router's proxy isn't built yet (phase 3)".
+- `advisory`: proxy variables only, which a program can ignore. Only with `minEnforcement: "advisory"`,
+  and only once the router's proxy exists.
+- `none`: `open` with no deny list.
+
+`minEnforcement` (default `router`) is the weakest a box may get; `provider` rules out Docker.
+
+**Applied before anything runs.** A provider that sets its policy by a call after create (Sprites)
+gets it right after the box exists, and the router reads it back before it writes a file, clones a
+repository or runs setup; if that fails, the box is discarded and the create fails over.
+
+**Setup network.** `setup.network` is the network for the setup script (installs) when it is wider
+than the runtime one. On a provider that can replace a running box's policy (`liveUpdate`), the box
+starts with the setup network and is narrowed to the runtime one, confirmed, after setup and the
+ready check: nobody gets the box with the setup network. Elsewhere, setup runs under the runtime
+network if the setup network asks for no more; if it asks for more, the provider is skipped.
+
+**Docker.** The box joins its own internal Docker network, with no route out and no address on the
+host. `none` puts nothing else on it. Otherwise an egress proxy container (`node:22-alpine`,
+`options.egressProxyImage` picks another) joins it as `sbr-egress`, and the box's `HTTP_PROXY` and
+`HTTPS_PROXY` point there. The proxy resolves names itself and allows CONNECT and plain HTTP only to
+the policy's destinations (a bare name: ports 80 and 443); anything that ignores the proxy variables
+reaches nothing. The box has no `NET_ADMIN` or `NET_RAW`.
+
+**Declared by an operator.** For a provider whose egress is set per template, account or VPC (so the
+router can't set it per box), config `providers.<id>.network.declared` states what is in force:
+`"none"` (the box has no egress at all, so it can take `none`) or `"egress-to-proxy"` (locked to the
+router's proxy; usable once phase 3 exists).
+
+### Providers
+
+What each wave-1 adapter sends, and what makes the router skip it (`ProviderInfo.egress`, with each
+provider's source and the date it was checked):
+
+| Provider | `none` | `limited` | `open` + `deny` | Live update |
+| --- | --- | --- | --- | --- |
+| docker | internal network, nothing on it | egress proxy: names, wildcards, IPs, CIDRs, ports | proxy | yes (proxy policy; started or removed as needed) |
+| e2b | `allow_internet_access: false` | `allowOut` names, wildcards, IPv4 and CIDRs (80/443 for names), `denyOut: 0.0.0.0/0`; a deny inside an allowed range is skipped (allow wins) | `denyOut` | `PUT /sandboxes/{id}/network`, read back |
+| vercel | `deny-all` | domains (443) and IPv4 subnets; wildcards skipped | `"*"` plus denied subnets | `POST …/network-policy` |
+| modal | `blockNetwork` | domain and CIDR allowlists; wildcards skipped | skipped | `updateNetworkPolicy` |
+| daytona | `networkBlockAll` | skipped: its own services and registries stay reachable | skipped | `PUT /sandbox/{id}/network-settings`, read back |
+| upstash | `deny-all` | `custom`: domains (`*.` any depth, not the apex), IPv4 CIDRs, denied CIDRs; private ranges skipped | skipped | no |
+| tensorlake | `allow_internet_access: false` | `allow_out` names, IPv4, CIDRs; `deny_out` wins | `deny_out` | `PATCH /sandboxes/{id}`, read back |
+| render | `deny-all` | `allow-list` of HTTPS domains; addresses and wildcards skipped | skipped | no |
+| digitalocean | `egress: none` | `allow_ips` (exact IPv4/IPv6) only: a host list gets the platform's default hosts added | skipped | no |
+| sprites | `*` deny, set after create | domain rules then `*` deny, set after create and read back | skipped | yes |
+| koyeb | deny all | IP and CIDR allow list (IPv4 and IPv6); names skipped | skipped | no (it redeploys) |
+| freestyle | no firewall rules | IPv4 CIDR rules, with a TCP port where given; names skipped | skipped | no |
+| agent37 | `deny-all` | up to 100 entries, names on 443; names need `dns: false` (it blocks DNS) | skipped | `PATCH /v1/instances/{id}` |
+| boxlite | outbound `disabled` | `allowNet` names, IPv4, CIDRs; wildcards skipped | skipped | `network.updateOutbound`, read back |
+| tenki | `allowOutbound: false` | `allowDomains` (`*.x` sent as `**.x`), `allowCidrs` | skipped | no |
+| azure-sandboxes | skipped: DNS still answers | skipped: TLS inspection, globs undocumented | skipped | — |
+
+E2B-compatible services (the adapters built on E2B's API) never get a policy: only E2B itself says it
+enforces one.
+
+### Checking it: `sbr environment check`
+
+Docs and research say what should happen; only a box shows what does. `sbr environment check <ref>
+[--provider <id>]... [--json]` (SDK: `router.environments.check(ref, {providers})`) makes a box from
+the environment on each provider and probes it from inside: it boots; a sample of the allowed
+destinations is reachable (TCP, and a TLS handshake for a name on 443); a destination outside the
+policy (by default `example.com` and `1.1.1.1` on 443, 80 and 8443) is blocked, by name and by
+address, directly and through the box's proxy variables; still blocked after root flushes
+`iptables`/`nft`; a destination only the setup network allowed is blocked after setup; and every
+variable is there. Rows pass, fail or skip with the reason (a box with no `python3`, `bash` or `nc`
+can't probe). It exits non-zero on any failure. The probes need no service of ours on the internet;
+an external canary that shows whether DNS leaks is for later.

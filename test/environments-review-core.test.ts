@@ -125,7 +125,7 @@ describe("3. presets compare with the router's table", () => {
   it("the router passes its table to the facets (setup network compared with config's presets)", async () => {
     const egress: ProviderEgress = { control: "allowlist", match: ["host"], setAt: "create", enforced: "outside", dnsWithAllowlist: "allowed" };
     const a = shell({ id: "a", tier, info: { egress } });
-    const { r } = router([a], [{ name: "e", network: { mode: "limited", presets: ["internal"] }, setup: { script: "true", network: { mode: "limited", allow: ["a.internal.example"] } } }], {
+    const { r } = router([a], [{ name: "e", network: { mode: "limited", allow: ["a.internal.example", "b.internal.example"] }, setup: { script: "true", network: { mode: "limited", presets: ["internal"] } } }], {
       config: { environments: { networkPresets: { internal: { hosts: ["a.internal.example", "b.internal.example"] } } } },
     });
     const plan = await r.environments.plan("e");
@@ -465,7 +465,7 @@ describe("12. a live update the provider can't confirm isn't counted on", () => 
     const { r } = router([sure, unsure], [env, { name: "plain", network: { mode: "limited", allow: ["pypi.org", "github.com"] } }]);
     const plan = await r.environments.plan("e");
     expect(plan.providers.find((p) => p.provider === "sure")!.plan.problem).toBeUndefined();
-    expect(plan.providers.find((p) => p.provider === "unsure")!.plan.problem).toMatch(/can't confirm a narrowed egress policy after setup/);
+    expect(plan.providers.find((p) => p.provider === "unsure")!.plan.problem).toMatch(/can't confirm a changed egress policy after setup/);
     const box = await r.create({ environment: "plain", providers: ["unsure"] });
     await expect(r.switchNetwork(box.id, { network: { mode: "limited", allow: ["pypi.org"] } })).rejects.toThrow(/can't confirm/);
   });

@@ -583,7 +583,13 @@ the sweep). MCP's `prepare_environment` there queues and never waits.
 - `none`: nothing at all, DNS included.
 
 The cloud metadata endpoints (`169.254.169.254`, `169.254.170.2`, `100.100.100.200`,
-`fd00:ec2::254`, `metadata.google.internal`) are always denied, whatever the policy says.
+`fd00:ec2::254`, `metadata.google.internal`) are denied by every policy the router enforces
+(`limited`, `none`, and `open` with a `deny` list), whatever the policy says. `open` with no
+`deny` list hands the provider nothing: the box reaches what the provider's own network gives it,
+metadata endpoints included where the provider leaves them reachable (a Docker box is on the
+default bridge, so on a cloud VM it can reach the VM's metadata endpoint). Give `open` a `deny`
+list (any entry, the metadata addresses themselves for instance) to have them denied too: on
+Docker that puts the box behind its egress proxy.
 
 **Presets** expand into `allow` when the environment and the request merge, so a request narrows by
 hosts, not by preset names: `presets: ["pypi"]` covers a request that allows `pypi.org`. Built in:
@@ -606,7 +612,7 @@ it, and `sbr route` and `router.environments.plan()` say why:
 skip  render       environment ci: network "limited": render takes only host names, not IPv4 addresses like 203.0.113.7
 skip  vercel       environment ci: network "limited": vercel's *. wildcards aren't documented to exclude the apex or to match every depth (*.pythonhosted.org); the router's proxy needs a broker with a forward proxy (secrets.broker.url and secrets.broker.proxyUrl)
 skip  e2b          environment ci: network "limited": e2b can't refuse 10.1.2.3 inside the allowed 10.1.0.0/16 (an allow entry wins over a deny entry there)
-skip  digitalocean environment ci: network "limited": the setup network is wider ("files.pythonhosted.org" isn't allowed by the environment), and digitalocean can't narrow egress after setup
+skip  digitalocean environment ci: network "limited": the setup network is wider ("files.pythonhosted.org" isn't allowed by the environment), and digitalocean can't change egress after setup
 ```
 
 The kinds of mismatch, each with its own reason: names vs addresses, a port on a provider that
@@ -633,11 +639,15 @@ Each box records how its policy is enforced (`environment.network.enforcement`):
 gets it right after the box exists, and the router reads it back before it writes a file, clones a
 repository or runs setup; if that fails, the box is discarded and the create fails over.
 
-**Setup network.** `setup.network` is the network for the setup script (installs) when it is wider
-than the runtime one. On a provider that can replace a running box's policy (`liveUpdate`), the box
-starts with the setup network and is narrowed to the runtime one, confirmed, after setup and the
-ready check: nobody gets the box with the setup network. Elsewhere, setup runs under the runtime
-network if the setup network asks for no more; if it asks for more, the provider is skipped.
+**Setup network.** `setup.network` is the network for the setup script (installs) when it differs
+from the runtime one: wider (installs reach registries the box may not), or narrower (an `open`
+box whose installs may reach only the registries). On a provider that can replace a running box's
+policy and confirm it (`liveUpdate`), the box starts with the setup network and is switched to the
+runtime one, confirmed, after setup and the ready check: nobody gets the box with the setup
+network. Behind the router's proxy the grant's policy is replaced the same way. Elsewhere setup
+would run under the runtime network, so the provider is skipped, with the reason, whenever the
+two differ either way: a setup network is never quietly ignored. (On Docker, an `open` box with a
+narrower setup network stays behind its egress proxy after setup, with an open policy.)
 
 **Docker.** The box joins its own internal Docker network, with no route out and no address on the
 host. `none` puts nothing else on it. Otherwise an egress proxy container (`node:22-alpine`,

@@ -129,18 +129,26 @@ function combined(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, c
   if (runtime.path === "proxy") return { ...runtime, plan: { ...runtime.plan, via: `${runtime.plan.via ?? id}; the setup network until setup ends` } };
   // A setup network that differs: applied at create, replaced by the runtime one after setup.
   // Only through a live update the provider confirms: an unconfirmed one may leave the setup network in force.
-  const switchable = runtime.path === "native" && adapter.info.egress?.liveUpdate === true && Boolean(adapter.setNetwork) && runtime.plan.enforcement !== "none";
+  // An open runtime network (nothing to enforce) with a narrower setup network: the setup network
+  // at create, then open after setup, the same way.
+  const live = adapter.info.egress?.liveUpdate === true && Boolean(adapter.setNetwork);
+  const switchable = live && ((runtime.path === "native" && runtime.plan.enforcement !== "none") || runtime.path === "none");
   if (switchable) {
     const forSetup = facetFor(setup, adapter, ctx, false);
     if ("problem" in forSetup) return { problem: `setup network "${setup.mode}": ${forSetup.problem.replace(/^network "[a-z]+": /, "")}` };
     if (forSetup.path !== "native" && forSetup.path !== "none") return { problem: `setup network "${setup.mode}": ${id} can't carry it itself, and the runtime network doesn't go through the router's proxy` };
+    if (runtime.path === "none") return { plan: { ...forSetup.plan, mode, via: `${forSetup.plan.via ?? id} until setup ends; open after` }, path: "native" };
     return { ...runtime, plan: { ...runtime.plan, via: `${runtime.plan.via ?? id}; the setup network until setup ends` } };
   }
-  // Can't switch: fine only when setup asks for no more than the box will have anyway.
-  const wider = policy ? narrows(policy, setup, ctx.presets) : undefined;
-  if (wider === undefined) return runtime;
-  const why = adapter.info.egress?.liveUpdate === "unconfirmed" ? `${id} can't confirm a narrowed egress policy after setup` : `${id} can't narrow egress after setup`;
-  return { problem: `network "${mode}": the setup network is wider (${wider}), and ${why}` };
+  // Can't switch, so setup would run with the runtime network: refused either way, never quietly
+  // wider (setup reaching what the box may not) or quietly wider than setup asked (docs/environments.md, "Setup network").
+  const why = adapter.info.egress?.liveUpdate === "unconfirmed" ? `${id} can't confirm a changed egress policy after setup` : `${id} can't change egress after setup`;
+  const open: NetworkPolicy = { mode: "open" };
+  const wider = narrows(policy ?? open, setup, ctx.presets);
+  if (wider !== undefined) return { problem: `network "${mode}": the setup network is wider (${wider}), and ${why}` };
+  const narrower = narrows(setup, policy ?? open, ctx.presets);
+  if (narrower !== undefined) return { problem: `network "${mode}": the setup network is narrower (the runtime network reaches more: ${narrower}), and ${why}, so setup would run with the runtime network` };
+  return runtime;
 }
 
 function facetFor(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, ctx: EnvironmentPlanContext, proxyOnly: boolean): Facet {

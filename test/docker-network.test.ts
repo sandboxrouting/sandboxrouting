@@ -185,6 +185,26 @@ describe.skipIf(!dockerUp)("docker: network policies (real containers)", () => {
     }
   }, 240_000);
 
+  it("an open environment with a limited setup network: setup runs limited, the box is open after", async () => {
+    const sbx = await router.create({
+      image: IMAGE,
+      environment: {
+        name: "opensetup",
+        setup: {
+          network: { mode: "limited", allow: [`allowed.test:${allowed.port}`] },
+          script: `(wget -qO- -T 5 http://other.test:${other.port}/ && echo reached || echo blocked) > /tmp/setup-other.txt; wget -qO /tmp/setup-allowed.txt -T 5 http://allowed.test:${allowed.port}/`,
+        },
+      },
+    });
+    try {
+      expect((await sbx.commands.run("cat /tmp/setup-allowed.txt")).stdout).toContain("hello from allowed");
+      expect((await sbx.commands.run("tail -n1 /tmp/setup-other.txt")).stdout.trim()).toBe("blocked");
+      expect((await fetchIn(sbx, `http://other.test:${other.port}/`)).stdout).toContain("hello from other");
+    } finally {
+      await sbx.kill();
+    }
+  }, 240_000);
+
   it("sbr environment check: every probe on a limited environment passes", async () => {
     const report = await router.environments.check(
       { name: "checked", network: { mode: "limited", allow: [`allowed.test:${allowed.port}`] }, env: { MODE: "test" } },

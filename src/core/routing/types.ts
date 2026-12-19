@@ -79,6 +79,17 @@ export interface Candidate {
   preferred: boolean;
   /** In the request's `avoid` list. */
   avoided: boolean;
+  /**
+   * A ready prepared build of the request's environment is on this provider: the box starts from
+   * it with setup already done. Ranked like `preferred`, within the lane (docs/routing.md).
+   */
+  prepared?: boolean;
+  /**
+   * What the environment's setup adds to the time to a ready box here: 0 when prepared or there is
+   * no setup script, else the measured median (environments/builds.ts `measuredSetupMs`);
+   * undefined when it never ran. `fastest` and `balanced` add it to the expected create time.
+   */
+  setupMs?: number;
   health: ProviderHealth;
 }
 

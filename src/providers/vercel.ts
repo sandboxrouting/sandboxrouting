@@ -250,6 +250,7 @@ export const vercelProvider = defineProvider({
     },
     surfaces: { rest: "https://api.vercel.com (/v2/sandboxes)", sdk: ["@vercel/sandbox (npm)", "vercel (PyPI)"], cli: "sandbox" },
     secretInjection: { source: "https://vercel.com/docs/sandbox/concepts/firewall", checked: "2026-12-04" },
+    prepareVersion: "1",
   },
 
   isConfigured(ctx) {
@@ -259,16 +260,17 @@ export const vercelProvider = defineProvider({
   async create(spec, ctx) {
     const ports = (ctx.options["ports"] as number[] | undefined) ?? [];
     const vcpus = Math.min(8, Math.max(1, Math.round(spec.cpu)));
-    const image = spec.nativeTemplate ?? spec.image;
-    // An image goes to /v3, a runtime to /v2, as the SDK picks.
-    const r = await api<SandboxAndSession>(ctx, image ? "/v3/sandboxes" : "/v2/sandboxes", {
+    const image = spec.prepared ? undefined : (spec.nativeTemplate ?? spec.image);
+    // An image or a snapshot goes to /v3, a runtime to /v2, as the SDK picks.
+    const r = await api<SandboxAndSession>(ctx, image || spec.prepared ? "/v3/sandboxes" : "/v2/sandboxes", {
       method: "POST",
       body: {
         projectId: creds(ctx).projectId,
         ports,
         timeout: spec.timeoutSec * 1000,
         resources: { vcpus },
-        ...(image ? { image } : { runtime: String(ctx.options["runtime"] ?? "node22") }),
+        // A prepared environment starts from the snapshot of its build box (`createFromSnapshot`).
+        ...(spec.prepared ? { source: { type: "snapshot", snapshotId: spec.prepared.ref } } : image ? { image } : { runtime: String(ctx.options["runtime"] ?? "node22") }),
         env: spec.env,
         tags: spec.metadata,
         persistent: false,
@@ -326,5 +328,25 @@ export const vercelProvider = defineProvider({
     await get(id, ctx);
     cache.delete(id);
     await api(ctx, `/v2/sandboxes/${encodeURIComponent(id)}`, { method: "DELETE", query: { projectId: creds(ctx).projectId } });
+  },
+
+  // Preparation: the SDK's `sandbox.snapshot({expiration})` (POST
+  // /v2/sandboxes/sessions/{id}/snapshot), which stops the sandbox. A snapshot carries no name
+  // to list it by, so there is no listPrepared: each expires by itself (`expiration`, default
+  // 14 days, `options.preparedExpirationMs`; 0 keeps it), which is how one a crash left behind
+  // goes, and the router rebuilds an expired one.
+  async snapshotForReuse(id, _name, ctx) {
+    const s = await get(id, ctx);
+    const expiration = Number(ctx.options["preparedExpirationMs"] ?? 14 * 86400_000);
+    const r = await api<{ snapshot: { id: string; sizeBytes?: number; expiresAt?: number } }>(ctx, `/v2/sandboxes/sessions/${s.id}/snapshot`, { method: "POST", body: { expiration } });
+    return { ref: r.snapshot.id, bytes: r.snapshot.sizeBytes, expiresAt: r.snapshot.expiresAt ? new Date(r.snapshot.expiresAt).toISOString() : undefined };
+  },
+
+  async deletePrepared(ref, ctx) {
+    try {
+      await api(ctx, `/v2/sandboxes/snapshots/${encodeURIComponent(ref)}`, { method: "DELETE" });
+    } catch (err) {
+      if (!(err instanceof HttpError && (err.status === 404 || err.status === 410))) throw err;
+    }
   },
 });

@@ -7,8 +7,8 @@
 // OpenAPI at docs.tensorlake.ai/api-reference/openapi.yaml. npm `@tensorlakeai/tensorlake`,
 // CLI `tl sbx`. Create takes no env, labels or region.
 
-import { defineProvider, http, httpJson } from "./util.js";
-import { ENV_FILE, envFileBody, sse, withEnvFile } from "./rest-helpers.js";
+import { defineProvider, http, httpJson, HttpError } from "./util.js";
+import { ENV_FILE, envFileBody, pollMs, sleep, sse, withEnvFile } from "./rest-helpers.js";
 import type { ProviderContext } from "../core/types.js";
 
 const base = (ctx: ProviderContext) => String(ctx.env["TENSORLAKE_API_URL"] ?? "https://api.tensorlake.ai").replace(/\/+$/, "");
@@ -54,6 +54,7 @@ export const tensorlakeProvider = defineProvider({
       source: "https://docs.tensorlake.ai/platform/billing.md",
     },
     surfaces: { rest: "https://api.tensorlake.ai", sdk: ["@tensorlakeai/tensorlake (npm)", "tensorlake (PyPI)"], cli: "tl sbx" },
+    prepareVersion: "1",
   },
 
   async create(spec, ctx) {
@@ -63,7 +64,8 @@ export const tensorlakeProvider = defineProvider({
     // Unnamed, so it is ephemeral: an idle timeout terminates it instead of suspending it.
     const r = await httpJson<{ sandbox_id: string; status: string }>(`${base(ctx)}/sandboxes`, {
       headers: auth(ctx),
-      body: { image: spec.nativeTemplate, resources: { cpus, memory_mb }, timeout_secs: Math.max(1, Math.ceil(spec.timeoutSec)), wait: true },
+      // A prepared environment restores the filesystem snapshot of its build box.
+      body: { ...(spec.prepared ? { snapshot_id: spec.prepared.ref } : { image: spec.nativeTemplate }), resources: { cpus, memory_mb }, timeout_secs: Math.max(1, Math.ceil(spec.timeoutSec)), wait: true },
       timeoutMs: 300_000,
     });
     if (r.status !== "running") {
@@ -143,5 +145,32 @@ export const tensorlakeProvider = defineProvider({
       cursor = page.next_cursor ?? undefined;
     } while (cursor);
     return ids;
+  },
+
+  // Preparation: the SDK's `snapshotAndWait(id, {snapshotType: "filesystem"})`: a snapshot
+  // request that returns at once, polled until `local_ready` or `completed`. The SDK speaks
+  // through a native module, so the paths here (POST /sandboxes/{id}/snapshot, GET and DELETE
+  // /snapshots/{id}) are read from its strings, not from its JS: not checked against the live
+  // API. A snapshot has no name to list it by, so there is no listPrepared (one a crash leaves
+  // between the snapshot and the ledger write stays until deleted by hand).
+  async snapshotForReuse(id, _name, ctx) {
+    const r = await httpJson<{ snapshot_id: string; status?: string }>(box(ctx, id, "/snapshot"), { headers: auth(ctx), body: { snapshot_type: "filesystem" } });
+    const deadline = Date.now() + 900_000;
+    for (let status = r.status; ; ) {
+      if (status === "local_ready" || status === "completed") break;
+      if (status === "failed" || status === "deleting") throw new Error(`tensorlake snapshot ${r.snapshot_id} of ${id} is ${status}`);
+      if (Date.now() > deadline) throw new Error(`tensorlake snapshot ${r.snapshot_id} of ${id} not ready after 900 s (status ${status})`);
+      await sleep(pollMs(ctx, 1000));
+      status = (await httpJson<{ status?: string }>(`${base(ctx)}/snapshots/${encodeURIComponent(r.snapshot_id)}`, { headers: auth(ctx) })).status;
+    }
+    return { ref: r.snapshot_id };
+  },
+
+  async deletePrepared(ref, ctx) {
+    try {
+      await http(`${base(ctx)}/snapshots/${encodeURIComponent(ref)}`, { method: "DELETE", headers: auth(ctx) });
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 404)) throw err;
+    }
   },
 });

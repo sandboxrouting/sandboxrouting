@@ -76,7 +76,7 @@ export interface SetupSpec {
   ready?: { command: string; timeoutSec?: number; intervalSec?: number };
   /** Network for setup only, when wider than the runtime policy (installs). */
   network?: NetworkPolicy;
-  /** May the result be prepared once and reused? Default true. (Preparation is not built yet.) */
+  /** May the result be prepared once and reused (docs/environments.md, "Preparation")? Default true. */
   cacheable?: boolean;
 }
 
@@ -217,4 +217,6 @@ export interface BringUpRecord {
 /** What the routing facets may know about the router (network agent: broker availability etc.). */
 export interface EnvironmentPlanContext {
   secretCaps?: { broker: boolean; nativeAllowed: boolean; noBroker?: string };
+  /** The ready prepared build on this provider, if there is one (builds.ts `preparedBuild`): its ref. */
+  prepared?: string;
 }

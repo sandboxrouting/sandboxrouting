@@ -42,6 +42,9 @@
 //                                            version the change was made from, null for a new one; 409 {current} when stale)
 //   DELETE /v1/environments/{name}[?baseVersion=] → {name, deleted: true}; 404 when there is none, 409 when stale
 //                                            (PUT and DELETE only with config environments.restWrites; else 405)
+//   GET    /v1/environments/{ref}/builds     the environment's prepared builds (not stable yet)
+//   POST   /v1/environments/{ref}/prepare    {providers?, wait?} → 202 and the report (builds queued); wait: 200
+//                                            once they have run (not stable yet)
 
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
@@ -313,6 +316,17 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
       return send(res, 200, { sandboxes, jobs: await jobs().sweep({ resumeOrphans: true }) });
     }
 
+    // Preparation (docs/environments.md): not part of the stable contract yet.
+    if (resource === "environments" && id && !subsub && (sub === "builds" || sub === "prepare")) {
+      if (sub === "builds" && method === "GET") return send(res, 200, await router.environments.builds(id));
+      if (sub === "prepare" && method === "POST") {
+        const b = await json<{ providers?: unknown; wait?: unknown }>(req);
+        if (b.providers !== undefined && !(Array.isArray(b.providers) && b.providers.every((x) => typeof x === "string"))) return send(res, 400, { error: "providers must be a list of provider ids" });
+        const wait = b.wait === true;
+        const report = await router.environments.prepare(id, { ...(b.providers ? { providers: b.providers as string[] } : {}), wait });
+        return send(res, wait ? 200 : 202, report);
+      }
+    }
     if (resource === "environments") return await environments(router, req, res, url, method, id, sub);
 
     if (resource === "sandboxes") {

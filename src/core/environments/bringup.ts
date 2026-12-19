@@ -63,6 +63,11 @@ export interface BringUpInput {
   /** Masks resolved secret values in text (the setup log). */
   mask: (text: string) => string;
   transport?: BringUpTransport;
+  /**
+   * The box started from a prepared artifact, which may hold an older checkout of these
+   * repositories: each one's directory is emptied before it is fetched again.
+   */
+  replaceRepos?: boolean;
 }
 
 /** How long a bring-up may take after the box is created: room for repos and files, the setup and the readiness check. */
@@ -118,6 +123,10 @@ async function steps(input: BringUpInput): Promise<BringUpOutcome> {
   // Repositories, then files, then the setup script (whose default cwd is the first repository).
   for (const repo of applied.repos ?? []) {
     const dest = abs(repo.path ?? repoName(repo.url));
+    if (input.replaceRepos) {
+      const r = await sbx.commands.run(`rm -rf ${shellQuote(dest)}`, { timeoutSec: shortSec });
+      if (r.exitCode !== 0) throw new BringUpError("infrastructure", `emptying ${dest} for a fresh ${repo.url} failed (exit ${r.exitCode}): ${tail(r.stderr.trim())}`);
+    }
     if (repoVia(repo) === "archive") {
       await pushArchive(sbx, await input.archive(repo), { to: dest, stripComponents: 1 });
       continue;

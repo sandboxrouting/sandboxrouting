@@ -25,10 +25,13 @@ export const e2bProvider = e2bCompatible({
     pricing: { vcpuSecondUsd: 0.000014, gibSecondUsd: 0.0000045, defaultCpu: 2, defaultMemoryMiB: 512, source: "https://e2b.dev/pricing" },
     surfaces: { rest: "https://api.e2b.app", sdk: ["e2b (npm)", "e2b (PyPI)"], cli: "e2b", mcp: "@e2b/mcp-server" },
     secretInjection: { source: "https://e2b.dev/docs/sandbox/internet-access", checked: "2026-12-04" },
+    // Prepared environments: snapshot templates (e2b SDK 2.68 Sandbox.createSnapshot).
+    prepareVersion: "1",
   },
   connection: (ctx) => ({ apiKey: ctx.env["E2B_API_KEY"] }),
   ports: true,
   setTimeout: true,
   pause: true,
   listAlive: true,
+  prepare: true,
 });

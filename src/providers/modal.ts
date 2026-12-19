@@ -55,12 +55,16 @@ export const modalProvider = defineProvider({
       source: "https://modal.com/pricing",
     },
     surfaces: { sdk: ["modal (npm)", "modal (PyPI)"], cli: "modal" },
+    prepareVersion: "1",
   },
 
   async create(spec, ctx) {
     const m = await modal(ctx);
     const app = await m.apps.fromName(appName(ctx), { createIfMissing: true });
-    const image = spec.nativeTemplate
+    // A prepared environment starts from the filesystem snapshot of its build box, an Image.
+    const image = spec.prepared
+      ? await m.images.fromId(spec.prepared.ref)
+      : spec.nativeTemplate
       ? await m.images.fromName(spec.nativeTemplate)
       : m.images.fromRegistry(spec.image ?? String(ctx.options["image"] ?? "python:3.12-slim"));
     const ports = (ctx.options["ports"] as number[] | undefined) ?? [];
@@ -121,5 +125,23 @@ export const modalProvider = defineProvider({
     const ids: string[] = [];
     for await (const s of (await modal(ctx)).sandboxes.list()) ids.push(s.sandboxId);
     return ids;
+  },
+
+  // Preparation: `sandbox.snapshotFilesystem({ttlMs})` makes an Image of the box's filesystem,
+  // started from by id. Images can't be listed by name, so there is no listPrepared: each lives
+  // `ttlMs` (default 30 days, `options.preparedTtlMs`), which is how one a crash left behind goes,
+  // and the router rebuilds one that expired.
+  async snapshotForReuse(id, _name, ctx) {
+    const ttlMs = Number(ctx.options["preparedTtlMs"] ?? 30 * 86400_000);
+    const image = await (await get(id, ctx)).snapshotFilesystem({ timeoutMs: 600_000, ttlMs });
+    return { ref: image.imageId, expiresAt: new Date(Date.now() + ttlMs).toISOString() };
+  },
+
+  async deletePrepared(ref, ctx) {
+    try {
+      await (await modal(ctx)).images.delete(ref);
+    } catch (err) {
+      if (!/not.?found/i.test(String((err as Error)?.message ?? err))) throw err;
+    }
   },
 });

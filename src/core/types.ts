@@ -283,6 +283,47 @@ export interface ProviderInfo {
    * sees them as it would on any other provider. Default: the adapter passes `spec.env` at create.
    */
   envAtCreate?: false;
+  /**
+   * The version of the adapter's preparation code (`snapshotForReuse`/`buildPrepared` and how
+   * `create` starts from `prepared`). Part of a prepared build's cache key: bumping it makes every
+   * build on this provider stale, so they are rebuilt (docs/environments.md, "Preparation").
+   */
+  prepareVersion?: string;
+}
+
+/** A prepared artifact the provider holds: what `create` takes as `prepared.ref`, and its name. */
+export interface PreparedArtifact {
+  ref: string;
+  /** The name the router gave it (`sbr-<env>-<hash12>`, in the provider's alphabet). */
+  name: string;
+}
+
+/** What making a prepared artifact gives back. */
+export interface PreparedResult {
+  /** What `create` takes as `ResolvedSpec.prepared.ref`. */
+  ref: string;
+  /** When the provider deletes it by itself (ISO), if it does. */
+  expiresAt?: string;
+  /** Its size, when the provider says. */
+  bytes?: number;
+}
+
+/** A declarative build: a base and a recipe, no live box (Dockerfile-style template builders). */
+export interface PrepareRequest {
+  /** The artifact's name, `sbr-<env>-<hash12>` (adapt it to the provider's alphabet). */
+  name: string;
+  /** What to start from: an OCI image, the provider's template, or its default. */
+  base: { image?: string; template?: string };
+  /** The recipe as a Dockerfile (`FROM` the base; files and the script as `RUN` steps). */
+  dockerfile: string;
+  /** Box path → contents, also inlined in `dockerfile`, for builders that take files separately. */
+  files: Record<string, { content: Uint8Array; mode?: number }>;
+  /** The setup script. */
+  script?: string;
+  cpu: number;
+  memoryMiB: number;
+  timeoutSec: number;
+  metadata: Record<string, string>;
 }
 
 /** Usage the provider itself reports, when it has an API for it. */
@@ -330,6 +371,17 @@ export interface ProviderAdapter {
   /** Provider ids of sandboxes that are alive now. Used by the sweep to reconcile. */
   listAlive?(ctx: ProviderContext): Promise<string[]>;
   usage?(ctx: ProviderContext): Promise<ProviderUsage>;
+
+  // Preparation (docs/environments.md, "Preparation"): an environment set up once per provider,
+  // and later boxes started from the result. Optional; `info.prepareVersion` goes with them.
+  /** Makes an artifact from a live box this router made and set up. Its `ref` is what `create` takes as `prepared.ref`. */
+  snapshotForReuse?(id: string, name: string, ctx: ProviderContext): Promise<PreparedResult>;
+  /** Or: builds one from a base and a recipe without a live box. */
+  buildPrepared?(req: PrepareRequest, ctx: ProviderContext): Promise<PreparedResult>;
+  /** Deletes an artifact. One that is already gone is not an error. */
+  deletePrepared?(ref: string, ctx: ProviderContext): Promise<void>;
+  /** The artifacts whose name starts with `prefix` (the sweep's orphan check). */
+  listPrepared?(prefix: string, ctx: ProviderContext): Promise<PreparedArtifact[]>;
 }
 
 /** A spec after defaults are applied, as handed to an adapter. */
@@ -357,4 +409,11 @@ export interface ResolvedSpec extends Omit<SandboxSpec, "environment"> {
    * has to do after the box exists. Router-internal: adapters never get it.
    */
   environment?: AppliedEnvironment;
+  /**
+   * The prepared artifact to start from (an environment set up once on this provider), instead of
+   * `nativeTemplate`/`image`. Only for adapters with `snapshotForReuse` or `buildPrepared`. A box
+   * started from it must still get this spec's network and env explicitly: some providers' snapshots
+   * carry the source box's network policy (Render), others carry none (Upstash).
+   */
+  prepared?: { ref: string };
 }

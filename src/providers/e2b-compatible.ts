@@ -42,6 +42,12 @@ export interface E2bCompatibleOptions {
   ports?: boolean;
   /** Lists running and paused sandboxes; an object narrows the list by metadata. */
   listAlive?: boolean | ((ctx: ProviderContext) => Record<string, string>);
+  /**
+   * Prepared environments through snapshots (`POST /sandboxes/{id}/snapshots`, a template in the
+   * team's namespace that outlives its sandbox; deleted with `DELETE /templates/{id}`). E2B's own
+   * API; the compatible clouds don't say they have it.
+   */
+  prepare?: boolean;
 }
 
 /** envd's port inside every sandbox. */
@@ -165,7 +171,8 @@ export function e2bCompatible(o: E2bCompatibleOptions): ProviderAdapter {
       const r = await api<SandboxResponse>(ctx, "/v2/sandboxes", {
         method: "POST",
         body: {
-          templateID: spec.nativeTemplate ?? o.template?.(ctx) ?? DEFAULT_TEMPLATE,
+          // A prepared environment is a snapshot template: a create names it like any template.
+          templateID: spec.prepared?.ref ?? spec.nativeTemplate ?? o.template?.(ctx) ?? DEFAULT_TEMPLATE,
           metadata: spec.metadata,
           envVars: spec.env,
           timeout: Math.ceil(spec.timeoutSec),
@@ -261,6 +268,38 @@ export function e2bCompatible(o: E2bCompatibleOptions): ProviderAdapter {
     adapter.resume = async (sandboxId, ctx) => {
       cache.delete(sandboxId);
       await get(sandboxId, ctx); // connect resumes a paused sandbox
+    };
+  }
+  if (o.prepare) {
+    // The name we give a snapshot comes back namespaced and tagged (`team-slug/sbr-x-<hash>:default`).
+    const bareName = (full: string) => full.replace(/^.*\//, "").replace(/:[^:]*$/, "");
+    adapter.snapshotForReuse = async (sandboxId, name, ctx) => {
+      // No `memory` field: the API's default, a full snapshot (running services survive).
+      const r = await api<{ snapshotID: string; names?: string[] }>(ctx, `/sandboxes/${encodeURIComponent(sandboxId)}/snapshots`, { method: "POST", body: { name } });
+      return { ref: r.snapshotID };
+    };
+    adapter.deletePrepared = async (ref, ctx) => {
+      try {
+        await api(ctx, `/templates/${encodeURIComponent(ref)}`, { method: "DELETE" });
+      } catch (err) {
+        if (!(err instanceof HttpError && err.status === 404)) throw err;
+      }
+    };
+    adapter.listPrepared = async (prefix, ctx) => {
+      const c = conn(ctx);
+      const out: { ref: string; name: string }[] = [];
+      let nextToken: string | undefined;
+      do {
+        const q = new URLSearchParams({ limit: "100" });
+        if (nextToken) q.set("nextToken", nextToken);
+        const res = await http(`${c.apiUrl}/snapshots?${q}`, { headers: c.apiKey ? { "X-API-KEY": c.apiKey } : {}, timeoutMs: 60_000 });
+        for (const s of ((await res.json()) as { snapshotID: string; names?: string[] }[] | null) ?? []) {
+          const name = bareName(s.names?.[0] ?? s.snapshotID);
+          if (name.startsWith(prefix)) out.push({ ref: s.snapshotID, name });
+        }
+        nextToken = res.headers.get("x-next-token") || undefined;
+      } while (nextToken);
+      return out;
     };
   }
   if (o.listAlive) {

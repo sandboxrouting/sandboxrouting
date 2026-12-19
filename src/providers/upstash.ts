@@ -6,8 +6,8 @@
 // 0.7.10, MIT) makes for `EphemeralBox`. CLI: `@upstash/box-cli`. Runtimes only (node, python,
 // golang, ruby, rust), no arbitrary images.
 
-import { defineProvider, httpJson } from "./util.js";
-import { inline } from "./rest-helpers.js";
+import { defineProvider, httpJson, HttpError } from "./util.js";
+import { inline, pollMs, sleep } from "./rest-helpers.js";
 import type { ProviderContext } from "../core/types.js";
 
 /** Where the SDK starts every box's working directory; relative file paths resolve against it. */
@@ -53,6 +53,7 @@ export const upstashProvider = defineProvider({
     // $0.10 per active CPU-hour for a Small box (2 vCPU / 4 GB); memory is free.
     pricing: { vcpuSecondUsd: 0.05 / 3600, gibSecondUsd: 0, defaultCpu: 2, defaultMemoryMiB: 4096, billing: "active-cpu", source: "https://upstash.com/docs/box/overall/pricing" },
     surfaces: { rest: "https://us-east-1.box.upstash.com", sdk: ["@upstash/box (npm)", "upstash-box (PyPI)"], cli: "@upstash/box-cli" },
+    prepareVersion: "1",
   },
 
   async create(spec, ctx) {
@@ -60,9 +61,14 @@ export const upstashProvider = defineProvider({
     const runtime = (RUNTIMES as readonly string[]).includes(spec.nativeTemplate ?? "") ? spec.nativeTemplate : "python";
     const size = spec.cpu > 4 ? "large" : spec.cpu > 2 ? "medium" : "small";
     // An ephemeral box answers ready: unlike a regular box there is no "creating" state to poll.
-    const created = await api<{ id: string }>(ctx, "/v2/box", {
+    // A prepared environment restores the snapshot of its build box (`EphemeralBox.fromSnapshot`).
+    // A restored box inherits no network policy, and an ephemeral box's policy can't be changed
+    // once it runs, so it is given here, every time: open (the only policy honoured so far).
+    const created = await api<{ id: string }>(ctx, spec.prepared ? "/v2/box/from-snapshot" : "/v2/box", {
       method: "POST",
-      body: { ephemeral: true, size, ttl: Math.min(259_200, spec.timeoutSec), runtime, env_vars: spec.env },
+      body: spec.prepared
+        ? { snapshot_id: spec.prepared.ref, ephemeral: true, size, ttl: Math.min(259_200, spec.timeoutSec), runtime, env_vars: spec.env, network_policy: { mode: "allow-all" } }
+        : { ephemeral: true, size, ttl: Math.min(259_200, spec.timeoutSec), runtime, env_vars: spec.env },
     });
     return { providerSandboxId: created.id, cpu: size === "small" ? 2 : size === "medium" ? 4 : 8 };
   },
@@ -98,5 +104,31 @@ export const upstashProvider = defineProvider({
 
   async listAlive(ctx) {
     return (await api<{ id: string }[]>(ctx, "/v2/box")).map((b) => b.id);
+  },
+
+  // Preparation: the SDK's `box.snapshot({name})` (POST /v2/box/{id}/snapshots), polled through
+  // the box's snapshot list until it leaves `creating`. The SDK's own docs say ephemeral boxes
+  // don't snapshot while its EphemeralBox class offers it: if the API refuses, the build fails
+  // and backs off like any other. Snapshots are listed only per box, and the build box is gone,
+  // so there is no listPrepared; delete is the account-level DELETE /v2/box/snapshots {ids}.
+  async snapshotForReuse(id, name, ctx) {
+    let snap = await api<{ id: string; status?: string; size_bytes?: number }>(ctx, `${box(id)}/snapshots`, { method: "POST", body: { name } });
+    const deadline = Date.now() + 900_000;
+    while (snap.status === "creating") {
+      if (Date.now() > deadline) throw new Error(`upstash: snapshot ${name} of ${id} still creating after 900 s`);
+      await sleep(pollMs(ctx, 2000));
+      const list = await api<{ snapshots?: (typeof snap)[] }>(ctx, `${box(id)}/snapshots`);
+      snap = list.snapshots?.find((x) => x.id === snap.id) ?? snap;
+    }
+    if (snap.status === "error") throw new Error(`upstash: snapshot ${name} of ${id} failed`);
+    return { ref: snap.id };
+  },
+
+  async deletePrepared(ref, ctx) {
+    try {
+      await api(ctx, "/v2/box/snapshots", { method: "DELETE", body: { ids: [ref] } });
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 404)) throw err;
+    }
   },
 });

@@ -67,6 +67,10 @@ Usage:
   sbr secrets [vault] [item]         1Password vaults, a vault's items, or an item's fields, with
                                      their op:// references (never values); needs
                                      secrets.onepassword.allow in config
+  sbr environment prepare <ref> [--provider <id>]... [--wait]
+                                     set an environment up once per provider and keep the result;
+                                     later boxes start from it (docs/environments.md, Preparation)
+  sbr environment builds <ref>       an environment's prepared builds and their state
   sbr serve [--port 8787]            REST API; every 5 minutes it also resumes orphaned jobs
   sbr broker [--port 7788] [--host 127.0.0.1] [--public-url <url>]
                                      the brokered-secrets broker (docs/brokered-secrets.md); its
@@ -162,6 +166,7 @@ const { values, positionals } = parseOrExit(() => parseArgs({
     reach: { type: "string", multiple: true },
     hold: { type: "string" },
     all: { type: "boolean" },
+    wait: { type: "boolean" },
     refresh: { type: "boolean" },
     out: { type: "string" },
     in: { type: "string" },
@@ -273,8 +278,29 @@ function localOnly(router: RouterApi, cmd: string): SandboxRouter {
   throw new SandboxRouterError("invalid", `sbr ${cmd} works only with a local router; unset SBR_ROUTER_URL to use it`);
 }
 
+/** `sbr environment prepare|builds <ref>`: a table, or JSON with --json. */
+async function environmentBuilds(router: SandboxRouter, sub: "prepare" | "builds", ref: string): Promise<number> {
+  const report =
+    sub === "prepare" ? await router.environments.prepare(ref, { ...(values.provider?.length ? { providers: values.provider } : {}), wait: values.wait === true }) : undefined;
+  const builds = report?.builds ?? (await router.environments.builds(ref));
+  if (values.json) return out(report ?? builds), 0;
+  const rows = [["PROVIDER", "STATUS", "VERSION", "ATTEMPTS", "BUILT IN", "NOTE"]];
+  for (const b of builds) {
+    const note = b.why ?? b.lastError ?? (b.current === false ? "superseded" : "");
+    rows.push([b.provider, b.status, b.hash, String(b.attempts), b.buildMs === undefined ? "" : `${Math.round(b.buildMs / 1000)} s`, note]);
+  }
+  for (const s of report?.skipped ?? []) rows.push([s.provider, "skipped", "", "", "", s.reason]);
+  out(rows.length > 1 ? table(rows) : `no prepared builds of ${ref}`);
+  // A one-shot command leaves no background work: without --wait the builds stay queued for a
+  // router that runs them (sbr serve, or a sweep with remote).
+  if (sub === "prepare" && !values.wait && builds.some((b) => b.status === "queued")) console.error("[sbr] queued; `sbr serve` builds them, or run this again with --wait");
+  return builds.some((b) => b.status === "failed") ? 1 : 0;
+}
+
 async function main(router: RouterApi): Promise<number> {
   const [cmd, a1, a2] = positionals;
+  // Preparation, ahead of the environment command's other subcommands.
+  if (cmd === "environment" && (a1 === "prepare" || a1 === "builds")) return environmentBuilds(localOnly(router, `environment ${a1}`), a1, need(a2, "environment"));
   switch (cmd) {
     case "providers": {
       const status = await router.status({ refreshUsage: values.refresh });
@@ -553,6 +579,19 @@ async function main(router: RouterApi): Promise<number> {
       };
       const timer = setInterval(() => void sweep(), 5 * 60_000);
       timer.unref();
+      // Prepared environments: a create queues a build where there is none, and this long-lived
+      // process runs queued builds every 30 s (one pass at a time).
+      local.setPrepareDefault("lazy");
+      let building = false;
+      const builds = setInterval(() => {
+        if (building) return;
+        building = true;
+        void local.environments
+          .runBuilds()
+          .catch((e) => console.error(`[sbr] builds: ${(e as Error).message}`))
+          .finally(() => (building = false));
+      }, 30_000);
+      builds.unref();
       await new Promise(() => undefined);
       return 0;
     }

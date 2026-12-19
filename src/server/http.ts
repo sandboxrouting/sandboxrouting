@@ -245,7 +245,7 @@ async function environments(router: SandboxRouter, req: IncomingMessage, res: Se
     return send(
       res,
       405,
-      { error: "this router doesn't take writes to environments over REST (config environments.restWrites is off): its definitions are files, edited with sbr environment create/edit/delete/promote", kind: "unsupported" },
+      { error: "this router doesn't take writes to environments over REST (config environments.restWrites is off): its definitions are files on the router's own machine, changed there, or turn environments.restWrites on in its config", kind: "unsupported" },
       promote ? {} : { allow: "GET" },
     );
   }

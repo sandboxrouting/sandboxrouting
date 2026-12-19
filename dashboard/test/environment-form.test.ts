@@ -1,6 +1,6 @@
 // The environment editor's form: it reads a definition, writes its fields back into the definition
 // as loaded (keeping what it doesn't show), says what's wrong next to each field, and the save
-// dialog's widening summary is back's own.
+// dialog's widening summary is the router's own (src/core/environments/widen.ts).
 import { describe, expect, it } from "vitest";
 import { destinationProblem, emptyForm, errorFor, errorsUnder, formFromSpec, parseGlobs, specFromForm, specChanges, widening, type Spec } from "@/lib/environment-form";
 

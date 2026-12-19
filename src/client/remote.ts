@@ -51,6 +51,11 @@ interface Call {
   raw?: Uint8Array;
   headers?: Record<string, string>;
   retry: Retry;
+  /**
+   * A delete: a 404 on a retry is the answer the caller wanted (an earlier try that lost its
+   * response may have deleted it), so it is returned rather than thrown.
+   */
+  goneOnRetry?: boolean;
 }
 
 /** The error a REST answer stands for, as the router's own class. */
@@ -138,6 +143,7 @@ export class RemoteRouter implements RouterApi {
         await this.pause(attempt, res.headers.get("retry-after"));
         continue;
       }
+      if (res.status === 404 && call.goneOnRetry && attempt > 1) return res;
       if (!res.ok) throw await errorFrom(res);
       return res;
     }
@@ -249,7 +255,8 @@ export class RemoteRouter implements RouterApi {
       save: (name, spec, opts) => this.json<EnvironmentVersion>({ method: "PUT", path: path(name), body: { spec, baseVersion: opts.baseVersion }, retry: "never" }),
       delete: async (name, opts = {}) => {
         try {
-          await this.request({ method: "DELETE", path: `${path(name)}${opts.baseVersion ? `?baseVersion=${encodeURIComponent(opts.baseVersion)}` : ""}`, retry: "safe" });
+          // Retried, and a 404 on a retry counts as deleted: the try whose response was lost may have done it.
+          await this.request({ method: "DELETE", path: `${path(name)}${opts.baseVersion ? `?baseVersion=${encodeURIComponent(opts.baseVersion)}` : ""}`, retry: "safe", goneOnRetry: true });
           return true;
         } catch (err) {
           if (err instanceof SandboxRouterError && err.kind === "not_found") return false;

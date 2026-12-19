@@ -7,7 +7,9 @@
 //                                  list_connections, connect_provider, remove_provider,
 //                                  connect_1password, remove_1password, get_config and set_config,
 //                                  and propose_environment_change when the account allows it
-//   /v1/…                          the router's REST API (src/server/http.ts), without /v1/jobs
+//   /v1/…                          the router's REST API (src/server/http.ts), without /v1/jobs;
+//                                  environment writes, drafts, promote and prepare in the router's
+//                                  shapes, for admin keys (environment-rest.ts)
 //   POST /internal/sweep           sweep token: reconciles every account with sandboxes that may
 //                                  still be running (deadlines the provider doesn't enforce, boxes
 //                                  the ledger closed but the provider still runs) or prepared builds
@@ -38,6 +40,7 @@ import { ONEPASSWORD_HEADER } from "../hosted.js";
 import { accountRouter, type AccountRouterDeps } from "./account.js";
 import { registerVaultTools } from "./tools.js";
 import { registerEnvironmentTools } from "./environment-tools.js";
+import { handleEnvironmentWrite } from "./environment-rest.js";
 import { reconcileGrants } from "./grants.js";
 import { createMcpServer, handleRequest, type BuildView, type PrepareReport, type EnvironmentPlanReport, type EnvironmentSpec, type OpSdkOptions, type ProviderAdapter, type SandboxSpec } from "./from-router.js";
 
@@ -69,6 +72,8 @@ export interface HostedOptions {
 }
 
 const MCP_BODY_LIMIT = 4 * 1024 * 1024;
+/** A definition is at most 256 KiB (environments.ts checkSpec); its request a little more. */
+const ENVIRONMENT_BODY_LIMIT = 512 * 1024;
 
 function send(res: ServerResponse, status: number, payload: unknown, headers: Record<string, string> = {}) {
   const text = JSON.stringify(payload);
@@ -187,12 +192,21 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
     return p;
   }
 
+  const environmentRest = {
+    db,
+    plugins,
+    send,
+    readJson: (req: IncomingMessage) => readJson(req, ENVIRONMENT_BODY_LIMIT),
+    prepare: async (p: Principal, ref: string, providers?: string[]) =>
+      (await accountRouter(deps, { principal: p })).environments.prepare(ref, { ...(providers ? { providers } : {}), wait: false }),
+  };
+
   async function mcp(req: IncomingMessage, res: ServerResponse, p: Principal) {
     const body = await readJson(req, MCP_BODY_LIMIT);
     const router = await accountRouter(deps, { principal: p, onepasswordToken: headerToken(req) });
     const server = createMcpServer(router, { jobs: false, version, proposeTool: false });
     registerVaultTools(server, { db, plugins, secrets: opts.secrets, principal: p, version, ...(opts.onePasswordSdk ? { onePasswordSdk: opts.onePasswordSdk } : {}) });
-    registerEnvironmentTools(server, { db, plugins, principal: p, mayPropose: router.config.environments.mcp.mayPropose });
+    registerEnvironmentTools(server, { db, plugins, principal: p, mayPropose: router.config.environments.mcp.mayPropose, mayUse: router.config.environments.mcp.mayUse });
     // Stateless: no session id, a new server and transport per request, answers as plain JSON.
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
@@ -305,6 +319,7 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
       if (path === "/v1" || path.startsWith("/v1/")) {
         const p = await authenticate(req, res);
         if (!p) return;
+        if (await handleEnvironmentWrite(environmentRest, p, req, res, url, method)) return;
         const router = await accountRouter(deps, { principal: p, onepasswordToken: headerToken(req) });
         return await handleRequest(router, req, res, { jobs: false });
       }

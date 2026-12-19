@@ -212,24 +212,22 @@ export function DefinitionForm({ form, errors, disabled, onChange }: { form: Env
                 <Textarea id="allow" rows={5} spellCheck={false} className="font-mono text-[13px]" value={net.allow} aria-invalid={errorsUnder(errors, "network.allow").length ? true : undefined} disabled={disabled} onChange={(e) => setNet({ allow: e.target.value })} />
               </Field>
               {errorsUnder(errors, "network.allow").length > 0 && <ul className="list-disc pl-5 text-[12px] text-critical">{listErrors("network.allow")}</ul>}
-              <div className="flex flex-wrap items-end gap-6">
-                <Field id="enforcement" label="Weakest enforcement" hint="router (the default) never settles for advisory.">
-                  <select id="enforcement" className={select} value={net.minEnforcement} disabled={disabled} onChange={(e) => setNet({ minEnforcement: e.target.value as EnvironmentForm["network"]["minEnforcement"] })}>
-                    <option value="">router (default)</option>
-                    {ENFORCEMENTS.map((x) => (
-                      <option key={x} value={x}>
-                        {x}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-                <label className="flex items-center gap-2 pb-2 text-[13px]">
-                  <input type="checkbox" checked={net.dns} disabled={disabled} onChange={(e) => setNet({ dns: e.target.checked })} />
-                  DNS to any resolver
-                </label>
-              </div>
+              <label className="flex items-center gap-2 text-[13px]">
+                <input type="checkbox" checked={net.dns} disabled={disabled} onChange={(e) => setNet({ dns: e.target.checked })} />
+                DNS to any resolver
+              </label>
             </>
           )}
+          <Field id="enforcement" label="Weakest enforcement" hint={'What may enforce this network: router (the default) never settles for advisory; provider rules out the router\'s proxy, for "None" too.'}>
+            <select id="enforcement" className={select} value={net.minEnforcement} disabled={disabled} onChange={(e) => setNet({ minEnforcement: e.target.value as EnvironmentForm["network"]["minEnforcement"] })}>
+              <option value="">router (default)</option>
+              {ENFORCEMENTS.map((x) => (
+                <option key={x} value={x}>
+                  {x}
+                </option>
+              ))}
+            </select>
+          </Field>
           {net.mode !== "none" && (
             <>
               <Field id="deny" label="Refused hosts" hint="Refused even when open, one per line. 169.254.169.254 is always refused.">

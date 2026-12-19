@@ -128,6 +128,8 @@ describe("REST: /v1/environments", () => {
     expect(put.headers.get("allow")).toBe("GET");
     expect(put.body).toMatchObject({ kind: "unsupported" });
     expect(put.body.error).toMatch(/environments\.restWrites/);
+    // It doesn't send the person back to the command that just failed (`sbr environment edit` over SBR_ROUTER_URL).
+    expect(put.body.error).not.toMatch(/sbr environment/);
     expect((await call("DELETE", "/environments/py")).status).toBe(405);
     expect(await store.get("new-one")).toBeUndefined();
     expect(await store.get("py")).toBeDefined();
@@ -311,7 +313,7 @@ describe("MCP: environment tools", () => {
     const before = (await store.get("py"))!;
     const proposed = await call("propose_environment_change", { name: "py", spec: { network: { mode: "limited", allow: ["pypi.org", "api.openai.com"] } } });
     expect(proposed.isError).toBe(false);
-    expect(proposed.json()).toMatchObject({ widens: ["network allows api.openai.com"], next: expect.stringMatching(/sbr environment promote py/) });
+    expect(proposed.json()).toMatchObject({ widens: ["network may reach api.openai.com"], next: expect.stringMatching(/sbr environment promote py/) });
     expect((await readdir(dir)).sort()).toEqual([".versions", "py.draft.json", "py.json"]);
     // The draft changes nothing: the store and the routes still see the old version.
     expect((await store.get("py"))!.hash).toBe(before.hash);
@@ -341,17 +343,17 @@ describe("diff and widenings", () => {
     };
     expect(diffEnvironments(a, b).map((c) => c.path)).toEqual(["env.B", "env.C", "image", "minIsolation", "network.allow", "network.deny", "network.minEnforcement", "network.presets", "secrets.K"]);
     expect(widenings(a, b)).toEqual([
-      "network allows evil.test",
-      "network allows preset npm",
-      "network no longer denies 10.0.0.0/8",
-      'network enforcement may be "advisory" (was at least "router")',
-      "secret K (op://V/K/f, preset openai)",
+      "network may reach evil.test",
+      "network may reach the hosts of preset npm",
+      "network no longer refuses 10.0.0.0/8",
+      "network may be advisory only (nothing stops code that ignores the proxy)",
+      "secret K (op://V/K/f), sent to preset openai",
       "variable C reads op://V/I/f",
-      "isolation floor drops from microvm to container",
+      "isolation floor lowered from microvm to container",
     ]);
     expect(widenings(b, b)).toEqual([]);
-    expect(widenings({ name: "e", network: { mode: "none" } }, { name: "e", network: { mode: "limited" } })).toEqual(['network goes from "none" to "limited"']);
-    expect(widenings(undefined, { name: "e", setup: { script: "x" } })).toEqual(['network "open"', "a setup script, run as root by default"]);
+    expect(widenings({ name: "e", network: { mode: "none" } }, { name: "e", network: { mode: "limited" } })).toEqual(['network goes from "none" to "limited"', "network may use any DNS resolver"]);
+    expect(widenings(undefined, { name: "e", setup: { script: "x" } })).toEqual(["network is open: any host", "a setup script, run as root"]);
   });
 
   it("a store with no writes says so", async () => {

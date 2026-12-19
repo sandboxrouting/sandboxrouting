@@ -41,10 +41,20 @@ describe("migrations", () => {
     expect((await db.query("SELECT name, note FROM accounts")).rows).toEqual([{ name: "kept", note: null }]);
   });
 
+  it("versions need not be contiguous: one numbered lower that lands later still runs", async () => {
+    // 0010 (environment secret values) went in before 0009 (the hosted broker's).
+    const db = await emptyDb();
+    const without9 = MIGRATIONS.filter((m) => m.version !== 9);
+    await migrate(db, without9);
+    const nine = { version: 9, name: "lands-later", sql: "ALTER TABLE accounts ADD COLUMN later text" };
+    const all = MIGRATIONS.some((m) => m.version === 9) ? MIGRATIONS : [...MIGRATIONS, nine];
+    expect(await migrate(db, all)).toEqual([9]);
+  });
+
   it("two instances starting together run each migration once", async () => {
     const db = await emptyDb();
     const [a, b] = await Promise.all([migrate(db), migrate(db)]);
-    expect([...a, ...b].sort()).toEqual(MIGRATIONS.map((m) => m.version));
+    expect([...a, ...b].sort((x, y) => x - y)).toEqual(MIGRATIONS.map((m) => m.version));
   });
 });
 

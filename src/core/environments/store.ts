@@ -254,7 +254,10 @@ export class MemoryEnvironmentStore implements WritableEnvironmentStore {
   async remove(name: string, opts: { baseVersion?: string } = {}): Promise<boolean> {
     const cur = this.current.get(name)?.version;
     if (cur !== undefined && opts.baseVersion !== undefined && cur !== opts.baseVersion) throw conflict(name, cur, opts.baseVersion);
-    return this.delete(name);
+    const deleted = this.delete(name);
+    // A proposal for what was deleted goes too: a later promote must not bring it back unseen.
+    if (deleted) this.drafts.delete(name);
+    return deleted;
   }
 
   async saveDraft(name: string, raw: unknown): Promise<EnvironmentVersion> {
@@ -451,6 +454,8 @@ export class FileEnvironmentStore implements WritableEnvironmentStore {
       }
       await rm(path);
       if (script) await rm(script, { force: true });
+      // A proposal for what was deleted goes too: a later promote must not bring it back unseen.
+      await rm(join(dir, `${name}.draft.json`), { force: true });
       return true;
     });
   }

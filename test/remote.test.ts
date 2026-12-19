@@ -109,6 +109,28 @@ describe.each(kinds)("RouterApi (%s)", (_name, make) => {
 });
 
 describe("remote transport", () => {
+  it("a retried environment delete whose first try landed reports deleted, not \"not found\"", async () => {
+    let deletes = 0;
+    let exists = true;
+    // The first DELETE deletes it on the server, and its answer is lost; the retry finds nothing.
+    const lossy: typeof fetch = async (_input, init) => {
+      if (init?.method !== "DELETE") throw new Error("only deletes here");
+      deletes++;
+      const was = exists;
+      exists = false;
+      if (deletes === 1) throw new TypeError("fetch failed: socket hang up");
+      return new Response(JSON.stringify(was ? { name: "py", deleted: true } : { error: 'environment "py" not found' }), { status: was ? 200 : 404 });
+    };
+    const api = await connectRouter({ url: "http://router.invalid", token: "tok", fetch: lossy, retryDelayMs: 1 });
+    expect(await api.environments.delete("py")).toBe(true);
+    expect(deletes).toBe(2);
+    // A first answer of 404 is still "there was none".
+    deletes = 1;
+    const gone: typeof fetch = async () => new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+    const api2 = await connectRouter({ url: "http://router.invalid", token: "tok", fetch: gone, retryDelayMs: 1 });
+    expect(await api2.environments.delete("py")).toBe(false);
+  });
+
   it("retries a create whose answer was lost, and gets the box the first try made", async () => {
     const s = setup();
     const url = await serve(s.router);

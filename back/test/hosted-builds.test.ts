@@ -219,6 +219,34 @@ describe("prepared builds on the hosted router", () => {
     expect(s.fake.creates.at(-1)).toMatchObject({ prepared: `tpl-${s.fake.built[0]}` });
   });
 
+  it("the hosted router's own prepare: admin keys only, queued only (wait is refused), and router keys still read builds", async () => {
+    const s = await setup();
+    expect((await s.f.call("PUT", "/v1/environments/web", { body: { spec: WEB, baseVersion: 0 } })).status).toBe(201);
+    const key = (await s.f.call<CreatedKey>("POST", "/v1/keys", { body: { name: "ci", scope: "router" } })).body;
+
+    const byKey = await rest<{ error: string; kind: string }>(s.url, "POST", "/v1/environments/web/prepare", key.token, {});
+    expect(byKey.status).toBe(403);
+    expect(byKey.body.error).toMatch(/admin key/);
+    // A build runs as long as its setup does: never inside a hosted request.
+    const waiting = await rest<{ error: string; kind: string }>(s.url, "POST", "/v1/environments/web/prepare", s.f.admin, { wait: true });
+    expect(waiting.status).toBe(400);
+    expect(waiting.body.error).toMatch(/sweep runs them/);
+    expect(s.fake.built).toEqual([]);
+
+    const queued = await rest<{ name: string; builds: { provider: string; status: string }[] }>(s.url, "POST", "/v1/environments/web/prepare", s.f.admin, {});
+    expect(queued.status).toBe(202);
+    expect(queued.body).toMatchObject({ name: "web", builds: [{ provider: "e2b", status: "queued" }] });
+    expect(s.fake.built).toEqual([]);
+    // As the router answers it elsewhere: naming an environment that doesn't exist is an invalid request.
+    const nope = await rest<{ error: string }>(s.url, "POST", "/v1/environments/nope/prepare", s.f.admin, {});
+    expect(nope.status).toBe(400);
+    expect(nope.body.error).toMatch(/not found/);
+
+    const builds = await rest<unknown[]>(s.url, "GET", "/v1/environments/web/builds", key.token);
+    expect(builds.status).toBe(200);
+    expect(builds.body).toEqual([expect.objectContaining({ provider: "e2b", status: "queued" })]);
+  });
+
   it("a create from an environment with setup queues its build (lazy by default); the sweep's per-account cap and time budget hold the rest back", async () => {
     const s = await setup({ buildsPerAccount: 1 });
     await s.f.call("PUT", "/v1/environments/web", { body: { spec: WEB, baseVersion: 0 } });

@@ -1310,8 +1310,9 @@ Phase 5, as built:
   History (versions, diffs, drafts with Promote, activity); an Environment column and filter on
   Sandboxes and Jobs; router keys' allow list on API keys.
 - Not yet: a 1Password item picker in the editor (references are typed), build history in the
-  dashboard (phase 4). Self-hosted routers that report must list `sandboxrouting.environment` in
-  `report.metadataKeys` for the Environment column to fill in.
+  dashboard (phase 4). Self-hosted routers that report always send
+  `sandboxrouting.environment` (src/report/wire.ts ALWAYS_REPORTED_METADATA), so the Environment
+  column fills in without `report.metadataKeys` listing it.
 
 Phase 6, as built:
 

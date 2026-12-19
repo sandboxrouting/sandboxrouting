@@ -152,6 +152,19 @@ describe("REST: drafts and promote", () => {
     expect((await store.get("py"))!.spec.cpu).toBe(1);
     expect((await store.promote("py")).spec.cpu).toBe(4);
   });
+
+  it("deleting an environment removes its draft too, so a later promote can't bring it back", async () => {
+    const dir = await tempDir("sbr-delete-draft-");
+    for (const store of [new FileEnvironmentStore({ dir }), new MemoryEnvironmentStore()]) {
+      await store.save("py", { name: "py", cpu: 1 }, { baseVersion: null });
+      await store.saveDraft("py", { name: "py", cpu: 2 });
+      expect(await store.remove("py")).toBe(true);
+      expect(await store.getDraft("py")).toBeUndefined();
+      await expect(store.promote("py")).rejects.toMatchObject({ kind: "not_found" });
+      expect(await store.get("py")).toBeUndefined();
+    }
+    await expect(readFile(join(dir, "py.draft.json"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
 });
 
 describe("MCP: prepare_environment, environment_builds, check_environment", () => {
@@ -224,7 +237,7 @@ describe("repository import: create --from repo:… saves a draft only", () => {
     const o = io();
     expect(await environmentCommand(r, ["create", "app"], { from: `repo:${root}` }, o.io)).toBe(0);
     expect(o.out[0]).toMatch(/^app draft [0-9a-f]{12}$/);
-    expect(o.err.join("\n")).toContain('network "limited" to pypi.org');
+    expect(o.err.join("\n")).toContain("network may reach pypi.org");
     expect(o.err.join("\n")).toContain("| pip install -r requirements.txt");
     expect(o.err.join("\n")).toContain("sbr environment promote app");
     // Only a draft: nothing usable until a person promotes it.

@@ -5,8 +5,9 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { closeAll, fixture, memberSession, type Fixture } from "./helpers.js";
 import { PostgresEnvironmentStore, globMatch } from "../src/environments.js";
-import { specChanges, widening } from "../src/environment-diff.js";
-import { ENVIRONMENT_KEY, environmentHash, type EnvironmentSpec } from "../src/router.js";
+import { specChanges } from "../src/environment-diff.js";
+import { ENVIRONMENT_KEY, environmentHash, widenings as widening, type EnvironmentSpec } from "../src/router.js";
+import type { Principal } from "../src/plugins.js";
 import { ENVIRONMENT_KEY as ROUTER_ENVIRONMENT_KEY } from "../src/hosted-router/from-router.js";
 import type { ApiError, CreatedKey, EnvironmentDeleted, EnvironmentEventsView, EnvironmentSaved, EnvironmentVersionsView, EnvironmentView, EnvironmentsView, KeysView } from "../src/api.js";
 
@@ -96,7 +97,12 @@ describe("saving: compare-and-set on the current version", () => {
       ]);
     await expect(insert({ name: "sealed", secrets: { K: { ref: "op://a/b/c", value: "sk-live" } } })).rejects.toThrow(/check constraint/i);
     await expect(insert({ name: "other" })).rejects.toThrow(/check constraint/i);
-    await insert({ name: "sealed", secrets: { K: { ref: "op://a/b/c" } } });
+    // Deeper, or under an array (migration 0010), and a `secrets` that isn't an object at all.
+    for (const secrets of [[{ value: "sk-live" }], { K: [{ value: "sk-live" }] }, { K: { x: { value: "sk-live" } } }, { K: { x: [[{ value: "sk-live" }]] } }, { K: { value: null } }, "sk-live"]) {
+      await expect(insert({ name: "sealed", secrets }), JSON.stringify(secrets)).rejects.toThrow(/check constraint/i);
+    }
+    // A binding named "value" is a variable name, not a value.
+    await insert({ name: "sealed", secrets: { K: { ref: "op://a/b/c" }, value: { ref: "op://a/v/c", hosts: ["api.x.com"] } } });
   });
 
   it("refuses environment definitions in the routing config: they live on their own page", async () => {
@@ -249,6 +255,40 @@ describe("drafts", () => {
     expect(promote.changes).toEqual(expect.arrayContaining([{ path: "cpu", before: 3, after: 2 }]));
     // Router keys see what was published, not proposals.
     expect((await f.call<EnvironmentEventsView>("GET", "/v1/environments/py-ci/events", { token: key.token })).body.events.map((e) => e.action)).not.toContain("draft");
+  });
+});
+
+describe("a deleted environment made again", () => {
+  it("keeps its scope, so its old versions stay resolvable for whoever used them", async () => {
+    const f = await fixture();
+    expect((await f.call("PUT", "/v1/environments/shared", { body: { spec: { image: "a" }, baseVersion: 0 } })).status).toBe(201);
+    const key = (await f.call<CreatedKey>("POST", "/v1/keys", { body: { name: "agent", scope: "router" } })).body;
+    const store = new PostgresEnvironmentStore(f.db, { principal: { accountId: f.accountId, via: "key", credentialId: key.key.id, scope: "router" } as Principal });
+    expect((await f.call("DELETE", "/v1/environments/shared?baseVersion=1")).status).toBe(200);
+    expect(await store.get("shared@1")).toBeDefined();
+
+    // A member can't take the name over as their own: the account's versions would follow it.
+    const bob = await memberSession(f.db, f.accountId, "bob");
+    const mine = await f.call<{ error: { code: string; message: string } }>("PUT", "/v1/environments/shared", { token: bob.token, body: { spec: { image: "b" }, baseVersion: 0, scope: "member" } });
+    expect(mine.status).toBe(400);
+    expect(mine.body.error.message).toMatch(/shared was account-scoped/);
+    expect((await f.call("GET", "/v1/environments/shared?version=1", { token: key.token })).status).toBe(200);
+    expect(await store.get("shared@1")).toBeDefined();
+
+    // Made again in its own scope (the default for it), it is the account's as before.
+    const again = await f.call<EnvironmentSaved>("PUT", "/v1/environments/shared", { token: bob.token, body: { spec: { image: "b" }, baseVersion: 0 } });
+    expect(again.status).toBe(201);
+    expect(again.body.environment).toMatchObject({ scope: "account", version: 2 });
+    expect((await f.call("GET", "/v1/environments/shared?version=1", { token: key.token })).status).toBe(200);
+
+    // And a member's own deleted environment can't become the account's.
+    const alice = await memberSession(f.db, f.accountId, "alice");
+    expect((await f.call("PUT", "/v1/environments/private", { token: alice.token, body: { spec: { image: "a" }, baseVersion: 0, scope: "member" } })).status).toBe(201);
+    expect((await f.call("DELETE", "/v1/environments/private?baseVersion=1", { token: alice.token })).status).toBe(200);
+    expect((await f.call("PUT", "/v1/environments/private", { token: alice.token, body: { spec: { image: "a" }, baseVersion: 0, scope: "account" } })).status).toBe(400);
+    expect((await f.call("GET", "/v1/environments/private?version=1")).status).toBe(404);
+    const back = await f.call<EnvironmentSaved>("PUT", "/v1/environments/private", { token: alice.token, body: { spec: { image: "b" }, baseVersion: 0 } });
+    expect(back.body.environment).toMatchObject({ scope: "member", version: 2 });
   });
 });
 

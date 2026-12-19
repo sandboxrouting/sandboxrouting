@@ -171,3 +171,98 @@ await router.create({ environment: { name: "adhoc", setup: { script: "apt-get in
 // Jobs pin the version at submit: every box the job moves to is made from the same one.
 await router.jobs.submit({ sandbox: { environment: "python-ci" }, steps: [{ run: "pytest -q" }] });
 ```
+
+## Preparation
+
+A setup that takes minutes runs once per provider instead of on every box: the router builds the
+environment there, keeps the result (a **prepared artifact**: a snapshot or template on the
+provider), and later boxes on that provider start from it with setup already done.
+
+**The cache key.** A build is `<env>@<hash>/<provider>`, the hash the first 12 hex of a sha256
+over what goes into the artifact and nothing else: what it starts from (image, the provider's
+template, OS), the setup (script, `asRoot`, `cwd`, and the network setup ran with), the files,
+the repositories pinned at a full commit id (baked in), the provider, and the adapter's
+`prepareVersion`. Variables and secrets are not in it: they never go into an artifact. A repository
+at a branch or tag is not baked: every box started from the artifact fetches it fresh. The
+artifact is named `sbr-<env>-<hash12>`, the name shortened to fit a provider's limits, never the
+hash.
+
+**The lifecycle** (one transition function, `environments/builds.ts`), kept in the ledger
+(`environmentBuilds`):
+
+```text
+queued ──claim (lease)──▶ building ──▶ ready ──▶ retired ──▶ gone
+   ▲                         │
+   └──── lease lapsed ───────┤ failed (backoff 1 min × 4ⁿ, at most 1 h; maxBuildAttempts, default 3)
+```
+
+`stale` is never stored: a `ready` build reads as stale once the provider's own expiry has passed
+or the adapter's `prepareVersion` moved on, and is rebuilt like a missing one.
+
+**Building.** A box-then-snapshot build makes a box on the provider (labelled
+`sandboxrouting.purpose=prepare`, metered and recorded like any box, routed free-first as always:
+never on paid usage unless `allowPaid`), brings it up as on create, and takes the artifact
+(`snapshotForReuse`). A provider with a declarative builder only (`buildPrepared`) gets the recipe
+instead: base, a Dockerfile, the files and the script, no variables. A build box gets the
+environment's variables and secrets on each command, never at create, so a provider that snapshots
+its create-time environment can't bake them.
+
+**The secret check.** The build box carries a random marker the same way the secrets go. The
+artifact's first boot (a check box) searches for it: every process's environment
+(`/proc/*/environ`), `/etc`, `$HOME`, `/root` and the setup log (`/tmp/sbr-env`). A hit means setup
+wrote a variable to disk: the artifact is deleted and the build fails for good, marked not cacheable
+("setup writes a secret to disk; use brokered secrets for what setup needs"). Boxes keep running
+setup on create.
+
+**Using.** A create on a provider with a usable build starts from it (`prepared.ref`), skips the
+setup and its readiness wait for setup, fetches moving repositories fresh, writes the files and
+runs `ready`. The box's record says `environment.start: "prepared"`. A box from an artifact always
+gets the request's network policy explicitly: Render's snapshots would hand down the build box's,
+Upstash's restore none, and an Upstash ephemeral box's can't be changed once it runs.
+
+**When builds happen.** `environments.prepare` in config: `lazy` (a create on a provider without a
+build queues one) or `explicit` (only `sbr environment prepare`). Unset, `sbr serve` is lazy and
+the one-shot CLI and the SDK are explicit. Queued builds run in `router.environments.runBuilds()`,
+which `sbr serve` calls every 30 seconds and `sweep({ remote: true })` calls at its end; a one-shot
+command never leaves work running behind it (`--wait` runs the builds before it returns).
+
+**The sweep** retires superseded builds `retireAfterSec` (default a day) after their last use,
+expired ones at once, and the least recently used ready ones past `maxPreparedPerProvider`
+(default 20); deletes retired artifacts (`deletePrepared`); puts builds whose lease lapsed back in
+the queue, deleting the half-made artifact; and deletes orphans: artifacts named
+`sbr-<env>-<hash12>` for an environment this router knows that no build record holds (a crash
+between the snapshot and its ledger write). Other names are never touched.
+
+**Routing.** Within its lane, a provider holding a usable build ranks first (after `avoided` and
+`priority`, like `prefer`), and `fastest` and `balanced` add the measured setup time to a provider
+without one (0 with one); see docs/routing.md. Free-first stays free-first: a build never pulls a
+box onto paid usage.
+
+| Provider | Artifact | Listed by name (orphan check) | Tested against |
+|---|---|---|---|
+| docker | `docker commit` image `<name>:prepared`, labelled `sandboxrouting.prepared` | yes | real Docker |
+| e2b | snapshot template (`POST /sandboxes/{id}/snapshots`) | yes | wire mock |
+| daytona | snapshot by name (`POST /sandbox/{id}/snapshot`), waited until `active` | yes | wire mock |
+| morph | instance snapshot, the name in metadata | yes | wire mock |
+| freestyle | VM snapshot, the name as slug | yes | wire mock |
+| together | the snapshot a sandbox takes as it terminates, aliased and tagged; delete retires it | yes | wire mock |
+| blaxel | workspace snapshot, polled until `ready`; boxes fork from it | yes | wire mock |
+| koyeb | filesystem instance snapshot, polled until available | yes | wire mock |
+| render | filesystem snapshot kept until deleted; ref `<group>/<id>` | yes | wire mock |
+| vercel | session snapshot (stops the box), expires after 14 days | no: expiry cleans up | wire mock |
+| modal | `snapshotFilesystem()` Image, 30-day lifetime | no: expiry cleans up | SDK mock |
+| tensorlake | filesystem snapshot | no | wire mock (paths from the SDK's native module) |
+| upstash | box snapshot (the SDK says ephemeral boxes may refuse) | no | wire mock |
+
+```ts
+await router.environments.prepare("python-ci", { providers: ["e2b"], wait: true }); // { builds, skipped }
+await router.environments.builds("python-ci"); // each build: status, usable, why, attempts, buildMs, ref
+await router.environments.runBuilds();          // run queued builds now (sbr serve does this)
+```
+
+```text
+sbr environment prepare python-ci --provider e2b --wait
+sbr environment builds python-ci
+GET  /v1/environments/python-ci/builds
+POST /v1/environments/python-ci/prepare   {"providers": ["e2b"], "wait": true}   (not stable yet)
+```

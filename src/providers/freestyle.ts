@@ -189,12 +189,14 @@ export const freestyleProvider = defineProvider({
     },
     pricing: { vcpuSecondUsd: 0.04032 / 3600, gibSecondUsd: 0.0129 / 3600, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://freestyle.sh/pricing" },
     surfaces: { rest: "https://api.freestyle.sh", sdk: ["freestyle (npm)"], cli: "freestyle" },
+    prepareVersion: "1",
   },
 
   async create(spec, ctx) {
     const vm = await call<{ id: string }>(ctx, "POST", "/v5/vms", {
       body: {
-        snapshotId: spec.nativeTemplate ?? null,
+        // A prepared environment boots from the snapshot of its build box.
+        snapshotId: spec.prepared?.ref ?? spec.nativeTemplate ?? null,
         metadata: spec.metadata,
         ttlSeconds: spec.timeoutSec,
         autoDeleteSeconds: 0, // ephemeral: gone once stopped
@@ -257,5 +259,29 @@ export const freestyleProvider = defineProvider({
   async listAlive(ctx) {
     const { vms } = await call<{ vms: { id: string; state: string }[] }>(ctx, "GET", "/v5/vms", { query: { limit: 1000 } });
     return vms.filter((v) => v.state !== "stopped").map((v) => v.id);
+  },
+
+  // Preparation: the SDK's `vm.snapshot({slug, displayName})` (POST /v5/vms/{id}/snapshot),
+  // memory and disk, private, bootable as soon as it resolves; the artifact's name is the slug.
+  async snapshotForReuse(id, name, ctx) {
+    const r = await call<{ snapshotId: string }>(ctx, "POST", `${vmPath(id)}/snapshot`, { body: { slug: name, displayName: name } });
+    return { ref: r.snapshotId };
+  },
+
+  async deletePrepared(ref, ctx) {
+    try {
+      await call(ctx, "DELETE", `/v5/snapshots/${encodeURIComponent(ref)}`);
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 404)) throw err;
+    }
+  },
+
+  async listPrepared(prefix, ctx) {
+    const out: { ref: string; name: string }[] = [];
+    for (let offset = 0; ; offset += 100) {
+      const r = await call<{ snapshots: { id: string; slug?: string | null }[]; totalCount?: number }>(ctx, "GET", "/v5/snapshots", { query: { limit: 100, offset } });
+      for (const snap of r.snapshots) if (snap.slug?.startsWith(prefix)) out.push({ ref: snap.id, name: snap.slug });
+      if (r.snapshots.length < 100 || offset + 100 >= (r.totalCount ?? 0)) return out;
+    }
   },
 });

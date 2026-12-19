@@ -42,7 +42,8 @@ export function environmentPlan(spec: ResolvedSpec, adapter: ProviderAdapter, ct
 
   const template = spec.template?.[id];
   let start: EnvironmentPlan["start"];
-  if (template) start = { via: "template", ref: template };
+  if (ctx.prepared) start = { via: "prepared", ref: ctx.prepared };
+  else if (template) start = { via: "template", ref: template };
   else if (spec.image && info.capabilities.includes("customImage")) start = { via: "image", ref: spec.image };
   else {
     start = { via: "default" };
@@ -57,9 +58,9 @@ export function environmentPlan(spec: ResolvedSpec, adapter: ProviderAdapter, ct
   const detached = info.detached !== false;
   let setup: EnvironmentPlan["setup"] = { via: "none", detached: false };
   if (s?.script !== undefined || s?.ready !== undefined) {
-    setup = { via: "on-create", detached };
+    setup = { via: ctx.prepared && s.script !== undefined ? "prepared" : "on-create", detached };
     const timeout = s.timeoutSec ?? DEFAULT_SETUP_TIMEOUT_SEC;
-    if (s.script !== undefined && !detached && info.maxExecSec !== undefined && timeout > info.maxExecSec) {
+    if (s.script !== undefined && !ctx.prepared && !detached && info.maxExecSec !== undefined && timeout > info.maxExecSec) {
       problems.push(`setup may run ${timeout}s, over ${id}'s ${info.maxExecSec}s per command, and it can't keep a detached process`);
     }
   }

@@ -56,6 +56,10 @@ async function must(args: string[], opts: RunOpts = {}) {
 }
 
 const LABEL = "sandboxrouting=1";
+/** On images made by `snapshotForReuse` (prepared environments): what `listPrepared` lists. */
+const PREPARED_LABEL = "sandboxrouting.prepared";
+/** The tag of a prepared image: `<name>:prepared`. */
+const PREPARED_TAG = "prepared";
 const NET_LABEL = "sandboxrouting.net";
 /** Default relay image: socat on Alpine. `options.relayImage` picks another with sh, timeout and socat. */
 const RELAY_IMAGE = "alpine/socat:latest";
@@ -125,6 +129,8 @@ export const dockerProvider = defineProvider({
     surfaces: { cli: "docker", rest: "Docker Engine API (unix socket)" },
     // Brokered secrets: an internal network whose only way out is a relay to the broker.
     egressLock: true,
+    // Prepared environments: `docker commit` of the set-up container, a local image.
+    prepareVersion: "1",
   },
 
   isConfigured(ctx) {
@@ -132,7 +138,7 @@ export const dockerProvider = defineProvider({
   },
 
   async create(spec, ctx) {
-    const image = spec.nativeTemplate ?? spec.image ?? String(ctx.options["image"] ?? "python:3.12-slim");
+    const image = spec.prepared?.ref ?? spec.nativeTemplate ?? spec.image ?? String(ctx.options["image"] ?? "python:3.12-slim");
     const args = ["run", "-d", "--rm", "--init", "--label", LABEL, "--label", `sandboxrouting.id=${spec.metadata["sandboxrouting.id"]}`];
     args.push("--cpus", String(spec.cpu), "--memory", `${spec.memoryMiB}m`);
     let env = spec.env;
@@ -207,6 +213,29 @@ export const dockerProvider = defineProvider({
     } finally {
       if (net && net !== "<no value>") await unseal(net);
     }
+  },
+
+  // A prepared environment is the set-up container committed to a local image (filesystem only:
+  // no processes or memory). Its env is the image's own plus whatever the container got at create,
+  // which for a build box is nothing: the router passes a build box's variables per exec.
+  async snapshotForReuse(id, name) {
+    const ref = `${name}:${PREPARED_TAG}`;
+    await must(["commit", "--change", `LABEL ${PREPARED_LABEL}=1`, id, ref], { timeoutMs: 30 * 60_000 });
+    const size = Number((await docker(["image", "inspect", "-f", "{{.Size}}", ref])).stdout.trim());
+    return { ref, ...(Number.isFinite(size) && size > 0 ? { bytes: size } : {}) };
+  },
+
+  async deletePrepared(ref) {
+    const r = await docker(["rmi", "-f", ref]);
+    if (r.exitCode !== 0 && !/No such image/i.test(r.stderr)) throw new SandboxRouterError("transient", `docker rmi: ${r.stderr.trim()}`, "docker");
+  },
+
+  async listPrepared(prefix) {
+    const r = await must(["images", "--filter", `label=${PREPARED_LABEL}=1`, "--format", "{{.Repository}}:{{.Tag}}"]);
+    return r.stdout
+      .split("\n")
+      .filter((l) => l.startsWith(prefix) && l.endsWith(`:${PREPARED_TAG}`))
+      .map((ref) => ({ ref, name: ref.slice(0, -PREPARED_TAG.length - 1) }));
   },
 
   async listAlive() {

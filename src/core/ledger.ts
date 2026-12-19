@@ -11,6 +11,7 @@ import { validateRecord, type SandboxRecord } from "./state.js";
 import type { ErrorKind } from "./errors.js";
 import type { JobRecord } from "./jobs/types.js";
 import { validateJob } from "./jobs/state.js";
+import { validateBuild, type BuildRecord } from "./environments/builds.js";
 
 export type MarkKind = "quota" | "rate_limit" | "auth";
 
@@ -61,9 +62,14 @@ export interface LedgerData {
   health: Record<string, HealthSample[]>;
   /** Jobs: steps plus a workdir that can move between boxes. Lifecycle in jobs/state.ts. */
   jobs: Record<string, JobRecord>;
+  /**
+   * Prepared builds of environments, by `<env>@<hash>/<provider>` (hash: the build's cache key).
+   * Lifecycle in environments/builds.ts.
+   */
+  environmentBuilds: Record<string, BuildRecord>;
 }
 
-export const emptyLedger = (): LedgerData => ({ version: 1, sandboxes: {}, marks: [], archivedUsd: {}, health: {}, jobs: {} });
+export const emptyLedger = (): LedgerData => ({ version: 1, sandboxes: {}, marks: [], archivedUsd: {}, health: {}, jobs: {}, environmentBuilds: {} });
 
 export interface Ledger {
   read(): Promise<LedgerData>;
@@ -120,6 +126,7 @@ export class FileLedger implements Ledger {
     data.archivedUsd ??= {};
     data.health ??= {};
     data.jobs ??= {};
+    data.environmentBuilds ??= {};
     for (const rec of Object.values(data.sandboxes)) {
       const problem = validateRecord(rec);
       if (problem) throw new Error(`${this.path}: sandbox ${rec.id}: ${problem}`);
@@ -127,6 +134,10 @@ export class FileLedger implements Ledger {
     for (const job of Object.values(data.jobs)) {
       const problem = validateJob(job);
       if (problem) throw new Error(`${this.path}: job ${job.id}: ${problem}`);
+    }
+    for (const [key, build] of Object.entries(data.environmentBuilds)) {
+      const problem = validateBuild(key, build);
+      if (problem) throw new Error(`${this.path}: environment build ${key}: ${problem}`);
     }
     return data;
   }

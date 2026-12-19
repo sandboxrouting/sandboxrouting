@@ -10,8 +10,9 @@ test's fake provider (id `fake`, gVisor isolation, any image); with real provide
 do not.
 
 The other routes (`/v1/providers`, `/v1/route`, `/v1/strategies`, `/v1/secrets`, files list and read, `url`,
-`pause`, `resume`, `move`, `/v1/jobs`, `/v1/sweep`) are listed at the top of `src/server/http.ts` and are not
-part of this contract.
+`pause`, `resume`, `move`, `/v1/jobs`, `/v1/sweep`, and preparation's `GET /v1/environments/{ref}/builds` and
+`POST /v1/environments/{ref}/prepare`) are listed at the top of `src/server/http.ts` and are not part of this
+contract: not stable.
 
 ## What is stable
 

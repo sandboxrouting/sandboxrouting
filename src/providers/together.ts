@@ -116,6 +116,9 @@ async function* events(body: AsyncIterable<Uint8Array>): AsyncGenerator<{ id?: s
   }
 }
 
+/** Tag naming a snapshot this router kept of a prepared environment's build box. */
+const PREPARED_TAG = "sandboxrouting.prepared";
+
 /** image → snapshot id, so each image is built once per process. */
 const imageSnapshots = new Map<string, Promise<string>>();
 
@@ -203,12 +206,15 @@ export const togetherProvider = defineProvider({
     // $0.01486 per credit; works out to $0.0446/vCPU-h + $0.0149/GiB-h.
     pricing: { vcpuSecondUsd: 0.0446 / 3600, gibSecondUsd: 0.0149 / 3600, defaultCpu: 1, defaultMemoryMiB: 2048, source: "https://docs.together.ai/docs/together-code-sandbox" },
     surfaces: { rest: "https://api.bartender.codesandbox.io", sdk: ["together-sandbox (npm)", "together-sandbox (PyPI)"], cli: "together-sandbox" },
+    prepareVersion: "1",
   },
 
   async create(spec, ctx) {
     let snapshot: { snapshot_id?: string; snapshot_alias?: string };
     const alias = spec.nativeTemplate ?? (ctx.options["snapshot"] as string | undefined);
-    if (alias) snapshot = { snapshot_alias: alias };
+    // A prepared environment boots from the snapshot its build box left when it terminated.
+    if (spec.prepared) snapshot = { snapshot_id: spec.prepared.ref };
+    else if (alias) snapshot = { snapshot_alias: alias };
     else {
       const image = spec.image ?? String(ctx.options["image"] ?? "python:3.12-slim");
       let pending = imageSnapshots.get(image);
@@ -302,8 +308,11 @@ export const togetherProvider = defineProvider({
 
   async kill(id, ctx) {
     agents.delete(id);
-    await api(ctx, `${sbxPath(id)}/terminate`, { method: "POST", body: {} });
+    // A build box already terminated when its snapshot was taken; the wait says so.
+    const asked = await api(ctx, `${sbxPath(id)}/terminate`, { method: "POST", body: {} }).then(() => undefined, (err: unknown) => err);
     const s = await waitFor(id, ctx);
+    if (asked && s.status === "terminated") return;
+    if (asked) throw asked;
     if (s.status !== "terminated") throw lifecycleError(s, "terminated");
   },
 
@@ -317,5 +326,42 @@ export const togetherProvider = defineProvider({
       cursor = page.next_cursor;
     } while (cursor);
     return ids;
+  },
+
+  // Preparation: a sandbox snapshots itself as it terminates (POST /sandboxes/{id}/terminate
+  // with `snapshot: {memory, aliases, ttl, tags}`, then /wait), so taking the artifact ends the
+  // build box. The artifact's name is an alias and a tag; the snapshot's id boots later
+  // sandboxes. Delete is the SDK's `snapshots.retire(id)`: it can no longer start sandboxes and
+  // goes once nothing references it.
+  async snapshotForReuse(id, name, ctx) {
+    agents.delete(id);
+    await api(ctx, `${sbxPath(id)}/terminate`, { method: "POST", body: { snapshot: { memory: false, aliases: [name], tags: { [PREPARED_TAG]: name } } } });
+    const s = await waitFor(id, ctx);
+    if (s.status !== "terminated") throw lifecycleError(s, "terminated");
+    const snap = await api<{ id: string; byte_size?: number }>(ctx, `/snapshots/@${encodeURIComponent(name)}`);
+    return { ref: snap.id, bytes: snap.byte_size };
+  },
+
+  async deletePrepared(ref, ctx) {
+    try {
+      await api(ctx, `/snapshots/${encodeURIComponent(ref)}/retire`, { method: "POST" });
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 404)) throw err;
+    }
+  },
+
+  async listPrepared(prefix, ctx) {
+    const out: { ref: string; name: string }[] = [];
+    let cursor: string | null | undefined;
+    do {
+      const q = new URLSearchParams({ limit: "100", exclude_retired: "true", ...(cursor ? { cursor } : {}) });
+      const page = await api<{ data: { id: string; tags?: Record<string, string> }[]; next_cursor?: string | null }>(ctx, `/snapshots?${q}`);
+      for (const snap of page.data) {
+        const name = snap.tags?.[PREPARED_TAG];
+        if (name?.startsWith(prefix)) out.push({ ref: snap.id, name });
+      }
+      cursor = page.next_cursor;
+    } while (cursor);
+    return out;
   },
 });

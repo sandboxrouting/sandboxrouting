@@ -4,7 +4,8 @@
 // back to the provider that owns it. Jobs (router.jobs) build on it to move work between boxes.
 
 import { dirname, join, resolve as resolvePath } from "node:path";
-import { ISOLATION_STRENGTH, SANDBOX_OS, SECRET_PROTECTION_STRENGTH, type CreatedSandbox, type NativeSecret, type ProviderAdapter, type ProviderContext, type ProviderUsage, type ResolvedSpec, type SandboxSpec } from "./types.js";
+import { randomBytes } from "node:crypto";
+import { ISOLATION_STRENGTH, SANDBOX_OS, SECRET_PROTECTION_STRENGTH, type CreatedSandbox, type ExecOptions, type NativeSecret, type ProviderAdapter, type ProviderContext, type ProviderUsage, type ResolvedSpec, type SandboxSpec } from "./types.js";
 import { parseConfig, strategyNameFor, type RouterConfig } from "./config.js";
 import { defaultHome, FileLedger, MemoryLedger, newSandboxId, type HealthSample, type Ledger, type LedgerData, type MarkKind } from "./ledger.js";
 import { classify, NoProviderAvailableError, SandboxRouterError, type RouteAttempt } from "./errors.js";
@@ -32,6 +33,26 @@ import { mergeEnvironment } from "./environments/merge.js";
 import { environmentPlan } from "./environments/plan.js";
 import { networkPolicySchema, formatIssues } from "./environments/schema.js";
 import { bringUp, BringUpError, bringUpTimeoutSec, fetchRepoArchive, needsBringUp, type BringUpTransport } from "./environments/bringup.js";
+import { parseEnvironmentRef } from "./environments/store.js";
+import { repoName } from "./environments/schema.js";
+import {
+  ARTIFACT_PREFIX,
+  artifactName,
+  bakedRepo,
+  buildStatus,
+  cacheable,
+  CANARY_ENV,
+  canarySearchScript,
+  canPrepare,
+  claimable,
+  plannedBuild,
+  preparedBuild,
+  recipeDockerfile,
+  transitionBuild,
+  type BuildEvent,
+  type BuildRecord,
+  type BuildView,
+} from "./environments/builds.js";
 
 export interface RouterOptions {
   config?: RouterConfig | unknown;
@@ -83,6 +104,13 @@ export interface RouterOptions {
   environments?: EnvironmentStore;
   /** Fetch, clock and poll interval for bringing up boxes made from environments. For tests. */
   bringUp?: BringUpTransport;
+  /**
+   * Preparation when config `environments.prepare` doesn't say: `lazy` (a create on a provider
+   * without a ready build queues one) or `explicit` (only `environments.prepare`). Default
+   * `explicit`; `sbr serve` uses `lazy` (setPrepareDefault). Queued builds run only in
+   * `environments.runBuilds()`, which `sbr serve` and `sweep({ remote })` call.
+   */
+  prepare?: "lazy" | "explicit";
 }
 
 /** The router's own metadata namespace: keys it sets. A caller's request may not use it (`checkCallerSpec`). */
@@ -95,6 +123,8 @@ export const SECRET_PROTECTION_KEY = "sandboxrouting.secretProtection";
 export const BROKER_KEY = "sandboxrouting.broker";
 /** The environment a sandbox was made from: `name@version`. */
 export const ENVIRONMENT_KEY = "sandboxrouting.environment";
+/** Why the router made a box itself: `prepare` for the boxes that build and check a prepared artifact. */
+export const PURPOSE_KEY = "sandboxrouting.purpose";
 /** A grant outlives its sandbox's deadline by this much, for clocks that disagree. */
 const GRANT_SLACK_MS = 60_000;
 /** How long an idempotency key keeps answering with the sandbox it made. */
@@ -207,10 +237,61 @@ export interface EnvironmentsApi {
   /** `name`, `name@version`. Undefined when there is no such environment or version. */
   get(ref: string): Promise<EnvironmentVersion | undefined>;
   plan(environment: string | EnvironmentSpec, spec?: SandboxSpec): Promise<EnvironmentPlanReport>;
+  /**
+   * Queues a prepared build of the environment on each provider (default: every provider routing
+   * would use that can prepare). With `wait`, runs them here and resolves once each is ready or failed.
+   */
+  prepare(environment: string, opts?: { providers?: string[]; wait?: boolean }): Promise<PrepareReport>;
+  /** The environment's builds on every provider, with their status worked out now. */
+  builds(environment: string): Promise<BuildView[]>;
+  /** Runs queued builds (and failed ones whose backoff is over) to the end. `sbr serve` calls it on an interval. */
+  runBuilds(opts?: { keys?: string[] }): Promise<BuildView[]>;
+}
+
+/** What `environments.prepare` did: the builds it queued (or found), and the providers it couldn't use, with why. */
+export interface PrepareReport {
+  name: string;
+  version: string;
+  builds: BuildView[];
+  skipped: { provider: string; reason: string }[];
+}
+
+/** What a box the router makes for itself is for (`createBox`). */
+interface BoxPurpose {
+  /** A build box: started fresh (never from a prepared build), every variable passed per exec with the canary, the setup network. */
+  build?: { canary: string };
+  /** A check box: started from this artifact (setup skipped, as any create from it). */
+  verify?: { ref: string };
 }
 
 const DAY = 86_400_000;
 const until = (t: number | undefined) => (t === undefined ? {} : { until: t });
+const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/**
+ * What bring-up still does on a box started from a prepared artifact: repositories that weren't
+ * baked (a moving ref) are fetched fresh, files are pushed again, the readiness check is polled;
+ * the setup script already ran on the build box. Its working directory stays what it was.
+ */
+function preparedApplied(applied: AppliedEnvironment): AppliedEnvironment {
+  const out: AppliedEnvironment = { ...applied, repos: (applied.repos ?? []).filter((r) => !bakedRepo(r)) };
+  const s = applied.setup;
+  delete out.setup;
+  if (s?.ready) {
+    const first = applied.repos?.[0];
+    const cwd = s.cwd ?? (first ? (first.path ?? repoName(first.url)) : undefined);
+    out.setup = { ready: s.ready, ...(cwd === undefined ? {} : { cwd }) };
+  }
+  return out;
+}
+
+/** The handle, with `env` added to every command it runs (a build box's variables, passed per exec). */
+function withExecEnv(sbx: Sandbox, env: Record<string, string> | undefined): Sandbox {
+  if (!env) return sbx;
+  const wrapped = Object.create(sbx) as Sandbox & { commands: Sandbox["commands"] };
+  Object.defineProperty(wrapped, "commands", { value: { run: (c: string, o: ExecOptions = {}) => sbx.commands.run(c, { ...o, env: { ...env, ...o.env } }) } });
+  return wrapped;
+}
 
 export class SandboxRouter implements RouterApi {
   readonly config: RouterConfig;
@@ -236,6 +317,10 @@ export class SandboxRouter implements RouterApi {
   /** Named environments (`spec.environment`). */
   readonly environmentStore: EnvironmentStore;
   private readonly bringUpTransport: BringUpTransport;
+  /** `environments.prepare` when config leaves it unset. */
+  private prepareDefault: "lazy" | "explicit";
+  /** Who holds the leases on builds this router runs. */
+  private readonly buildOwner = `bld_${randomBytes(9).toString("base64url")}`;
 
   constructor(opts: RouterOptions = {}) {
     this.config = parseConfig(opts.config ?? {});
@@ -276,6 +361,7 @@ export class SandboxRouter implements RouterApi {
     }
     this.environmentStore = opts.environments ?? new FileEnvironmentStore({ definitions: this.config.environments.definitions });
     this.bringUpTransport = { ...opts.bringUp };
+    this.prepareDefault = opts.prepare ?? "explicit";
     this.registry = new StrategyRegistry();
     for (const s of opts.strategies ?? []) this.registry.register(s);
     for (const p of opts.providers ?? []) this.register(p);
@@ -323,22 +409,38 @@ export class SandboxRouter implements RouterApi {
       list: () => this.environmentStore.list(),
       get: (ref) => this.environmentStore.get(ref),
       plan: (environment, spec = {}) => this.planEnvironment(environment, spec),
+      prepare: (environment, opts = {}) => this.prepareEnvironment(environment, opts),
+      builds: (environment) => this.environmentBuilds(environment),
+      runBuilds: (opts = {}) => this.runBuilds(opts),
     };
+  }
+
+  /** Sets what `environments.prepare` means when config leaves it unset (`sbr serve`: lazy). */
+  setPrepareDefault(mode: "lazy" | "explicit"): void {
+    this.prepareDefault = mode;
+  }
+
+  /** Whether a create queues a prepared build where there is none: config, else the router's default. */
+  get prepareMode(): "lazy" | "explicit" {
+    return this.config.environments.prepare ?? this.prepareDefault;
   }
 
   private async planEnvironment(environment: string | EnvironmentSpec, spec: SandboxSpec): Promise<EnvironmentPlanReport> {
     const resolved = await this.resolveRequest({ ...spec, environment });
     const applied = resolved.environment!;
-    const route = this.planWith(await this.ledger.read(), resolved);
+    const data = await this.ledger.read();
+    const route = this.planWith(data, resolved);
     const skipped = new Map(route.skipped.map((s) => [s.provider, s.reason]));
-    const ctx = { secretCaps: this.secretCaps() };
+    const now = this.now();
     return {
       name: applied.name,
       version: applied.version,
       hash: applied.hash,
       providers: this.providers().map((a) => {
         const reason = skipped.get(a.info.id);
-        return { provider: a.info.id, plan: environmentPlan(resolved, a, ctx), ...(reason === undefined ? {} : { skipped: reason }) };
+        const build = preparedBuild(data, resolved, a, now);
+        const plan = environmentPlan(resolved, a, { secretCaps: this.secretCaps(), ...(build?.ref ? { prepared: build.ref } : {}) });
+        return { provider: a.info.id, plan, ...(reason === undefined ? {} : { skipped: reason }) };
       }),
       route,
     };
@@ -616,12 +718,19 @@ export class SandboxRouter implements RouterApi {
   }
 
   async create(spec: SandboxSpec = {}, opts: CreateOptions = {}): Promise<Sandbox> {
+    return this.createBox(spec, opts, {});
+  }
+
+  /** `create`, or a box the router makes for itself (`purpose`: a prepared build's build or check box). */
+  private async createBox(spec: SandboxSpec, opts: CreateOptions, purpose: BoxPurpose): Promise<Sandbox> {
     const key = opts.idempotencyKey;
     if (key !== undefined && !IDEMPOTENCY_KEY_SHAPE.test(key)) {
       throw new SandboxRouterError("invalid", "an idempotency key is 1 to 200 letters, digits, '.', '_', ':' or '-'");
     }
     await this.sweepLocal();
     const resolved = await this.resolveRequest(key === undefined ? spec : { ...spec, metadata: { ...spec.metadata, [IDEMPOTENCY_KEY]: key } });
+    // A build box runs setup with the network setup asks for; the artifact gets the runtime one at each create.
+    if (purpose.build && resolved.environment?.setup?.network) resolved.network = resolved.environment.setup.network;
     const snapshot = await this.ledger.read();
     // Before planning: the sandbox this key made may be what now fills a free tier or `maxLive`.
     if (key !== undefined) {
@@ -656,7 +765,10 @@ export class SandboxRouter implements RouterApi {
       const id = newSandboxId();
       const sp = this.secretPlan(resolved, adapter);
       const forProvider = this.resolveFor(resolved, adapter, id, sp);
-      const envRecord = resolved.environment ? this.environmentRecord(resolved.environment, environmentPlan(resolved, adapter, { secretCaps: this.secretCaps() })) : undefined;
+      // What the box starts from is decided in the reservation write below: a prepared build that is
+      // still ready there is used (and marked used) in the same write that reserves the box.
+      let startRef: string | undefined;
+      let envRecord: EnvironmentRecord | undefined;
 
       // Reserve under the lock: re-check this provider on fresh data so two callers can't both
       // take the last free slot or the last of a budget. A request planned as free never
@@ -678,6 +790,14 @@ export class SandboxRouter implements RouterApi {
         const problem = billingProblem(again.candidate, entry.billing);
         // Lost to a parallel request: capacity that may come back at any time.
         if (problem) return { reason: `planned as ${entry.billing}, but ${problem}`, until: this.now() };
+        if (resolved.environment) {
+          const now = this.now();
+          const build = purpose.build || purpose.verify ? undefined : preparedBuild(data, resolved, adapter, now);
+          if (build) data.environmentBuilds[build.key] = transitionBuild(build, { type: "used" }, now)!;
+          startRef = purpose.verify?.ref ?? build?.ref;
+          const applied = startRef ? preparedApplied(resolved.environment) : resolved.environment;
+          envRecord = this.environmentRecord(applied, environmentPlan(resolved, adapter, { secretCaps: this.secretCaps(), ...(startRef ? { prepared: startRef } : {}) }));
+        }
         data.sandboxes[id] = {
           id,
           provider: entry.provider,
@@ -698,6 +818,7 @@ export class SandboxRouter implements RouterApi {
         continue;
       }
 
+      if (startRef) forProvider.prepared = { ref: startRef };
       let granted = false;
       if (sp) {
         try {
@@ -712,6 +833,12 @@ export class SandboxRouter implements RouterApi {
         }
       }
 
+      // A build box gets every variable per exec, never at create, so a snapshot of it holds none of them (docs/environments.md, "Preparation").
+      let execEnv: Record<string, string> | undefined;
+      if (purpose.build) {
+        execEnv = { ...forProvider.env, [CANARY_ENV]: purpose.build.canary };
+        forProvider.env = {};
+      }
       const started = this.now();
       let made: CreatedSandbox;
       try {
@@ -762,10 +889,11 @@ export class SandboxRouter implements RouterApi {
       }
       if (problem === undefined) {
         let environment = envRecord;
-        if (needsBringUp(resolved.environment)) {
+        const applied = resolved.environment && startRef ? preparedApplied(resolved.environment) : resolved.environment;
+        if (needsBringUp(applied)) {
           // Never hand over a half-set-up box: it is brought up here, or killed.
           const handle = new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts);
-          const up = await this.bringUpBox(handle, adapter, resolved.environment, archive, granted);
+          const up = await this.bringUpBox(withExecEnv(handle, execEnv), adapter, applied, archive, granted, startRef !== undefined);
           if ("failed" in up) {
             attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: up.failed.slice(0, 300), until: this.now() });
             continue;
@@ -773,6 +901,8 @@ export class SandboxRouter implements RouterApi {
           environment = up.environment;
         }
         attempts.push({ provider: entry.provider, outcome: "created", detail: entry.lane, lane: entry.lane, billing: entry.billing });
+        // Lazy preparation: set up on create this time, so queue a build here for next time.
+        if (!startRef && !purpose.build && !purpose.verify && resolved.environment && this.prepareMode === "lazy") await this.queueLazy(resolved, adapter);
         return new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts, false, environment);
       }
       const error = `created ${made.providerSandboxId}, but ${problem}`;
@@ -782,6 +912,363 @@ export class SandboxRouter implements RouterApi {
       attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: error.slice(0, 300), until: this.now() });
     }
     throw new NoProviderAvailableError(attempts);
+  }
+
+  // ------------------------------------------------------------------ preparation
+
+  /**
+   * Queues a build of `spec`'s environment on `adapter` if there is none (a lazy create). Only for
+   * environments the store knows (an SDK caller's inline definition isn't prepared), and only a
+   * ledger write: queued builds run in `runBuilds`, never inside a create.
+   */
+  private async queueLazy(spec: ResolvedSpec, adapter: ProviderAdapter): Promise<void> {
+    const planned = plannedBuild(spec, adapter);
+    if (!planned) return;
+    try {
+      if ((await this.ledger.read()).environmentBuilds[planned.key]) return;
+      if (!(await this.environmentStore.get(`${planned.environment}@${planned.version}`))) return;
+      await this.ledger.update((data) => {
+        if (data.environmentBuilds[planned.key]) return;
+        data.environmentBuilds[planned.key] = transitionBuild(undefined, { type: "queue", build: planned }, this.now())!;
+      });
+    } catch (err) {
+      process.emitWarning(`sandboxrouting: queueing a prepared build of ${planned.environment} on ${planned.provider} failed: ${errText(err)}`);
+    }
+  }
+
+  private buildView(rec: BuildRecord, now: number, current?: boolean): BuildView {
+    const adapter = this.adapters.get(rec.provider);
+    const view = buildStatus(rec, now, { prepareVersion: adapter?.info.prepareVersion, maxAttempts: this.config.environments.maxBuildAttempts });
+    return current === undefined ? view : { ...view, current };
+  }
+
+  /** For each provider, the key of the build the environment's current version would use there (none when it is gone). */
+  private async currentBuildKeys(environment: string): Promise<Map<string, string> | undefined> {
+    let resolved: ResolvedSpec;
+    try {
+      resolved = await this.resolveRequest({ environment });
+    } catch {
+      return undefined;
+    }
+    const out = new Map<string, string>();
+    for (const a of this.providers()) {
+      const planned = plannedBuild(resolved, a);
+      if (planned) out.set(a.info.id, planned.key);
+    }
+    return out;
+  }
+
+  private async environmentBuilds(environment: string): Promise<BuildView[]> {
+    const ref = parseEnvironmentRef(environment);
+    if (!ref) throw new SandboxRouterError("invalid", `${JSON.stringify(environment)} is not an environment name`);
+    const current = await this.currentBuildKeys(ref.name);
+    const data = await this.ledger.read();
+    const now = this.now();
+    return Object.values(data.environmentBuilds)
+      .filter((b) => b.environment === ref.name)
+      .map((b) => this.buildView(b, now, current?.get(b.provider) === b.key))
+      .sort((a, b) => a.provider.localeCompare(b.provider) || b.createdAt.localeCompare(a.createdAt));
+  }
+
+  private async prepareEnvironment(environment: string, opts: { providers?: string[]; wait?: boolean }): Promise<PrepareReport> {
+    if (typeof environment !== "string") throw new SandboxRouterError("invalid", "prepare takes an environment's name (name or name@version)");
+    const resolved = await this.resolveRequest({ environment });
+    const applied = resolved.environment!;
+    if (!cacheable(applied)) {
+      throw new SandboxRouterError(
+        "invalid",
+        applied.setup?.cacheable === false ? `environment ${applied.name}: setup.cacheable is false` : `environment ${applied.name} has nothing to prepare (no setup script, files or baked repositories)`,
+      );
+    }
+    const data = await this.ledger.read();
+    const route = this.planWith(data, resolved);
+    const routable = new Set(route.ordered.map((e) => e.provider));
+    const skippedBy = new Map(route.skipped.map((x) => [x.provider, x.reason]));
+    const wanted = opts.providers ?? route.ordered.map((e) => e.provider).filter((p) => canPrepare(this.adapter(p)));
+    const skipped: PrepareReport["skipped"] = [];
+    const keys: string[] = [];
+    for (const provider of wanted) {
+      const adapter = this.adapter(provider);
+      const planned = plannedBuild(resolved, adapter);
+      if (!planned) {
+        skipped.push({ provider, reason: `${provider} can't prepare an environment (no snapshotForReuse or buildPrepared)` });
+        continue;
+      }
+      if (!routable.has(provider)) {
+        skipped.push({ provider, reason: skippedBy.get(provider) ?? "routing wouldn't use it" });
+        continue;
+      }
+      const why = await this.ledger.update((d) => {
+        const cur = d.environmentBuilds[planned.key];
+        if (cur?.uncacheable) return `not cacheable: ${cur.uncacheable}`;
+        const next = transitionBuild(cur, { type: "queue", build: planned, reset: true }, this.now());
+        if (next) d.environmentBuilds[planned.key] = next;
+        return undefined;
+      });
+      if (why) skipped.push({ provider, reason: why });
+      else keys.push(planned.key);
+    }
+    if (opts.wait && keys.length) await this.runBuilds({ keys });
+    const after = await this.ledger.read();
+    const now = this.now();
+    const builds = keys.flatMap((k) => (after.environmentBuilds[k] ? [this.buildView(after.environmentBuilds[k], now, true)] : []));
+    return { name: applied.name, version: applied.version, builds, skipped };
+  }
+
+  /** Claims every claimable build (or those in `keys`) under a lease and runs them, in parallel. */
+  async runBuilds(opts: { keys?: string[] } = {}): Promise<BuildView[]> {
+    const data = await this.ledger.read();
+    const max = this.config.environments.maxBuildAttempts;
+    const todo = Object.values(data.environmentBuilds).filter((b) => (!opts.keys || opts.keys.includes(b.key)) && claimable(b, this.now(), max));
+    const ran = await Promise.all(
+      todo.map(async (b): Promise<BuildView | undefined> => {
+        let leaseSec = 3600;
+        try {
+          const v = await this.lookupEnvironment(`${b.environment}@${b.version}`);
+          const setup = v.spec.setup;
+          // Two bring-ups (the build box, then the check box) and the snapshot.
+          leaseSec = 2 * bringUpTimeoutSec({ name: v.name, version: v.version, hash: v.hash, ref: "", ...(setup ? { setup } : {}) }) + 900;
+        } catch {
+          // runBuild says why
+        }
+        const claimed = await this.ledger.update((d) => {
+          const cur = d.environmentBuilds[b.key];
+          const next = cur && transitionBuild(cur, { type: "claim", owner: this.buildOwner, leaseSec, maxAttempts: max }, this.now());
+          if (!next || next === cur) return undefined;
+          d.environmentBuilds[b.key] = next;
+          return next;
+        });
+        return claimed ? this.runBuild(claimed) : undefined;
+      }),
+    );
+    return ran.filter((v): v is BuildView => v !== undefined);
+  }
+
+  /** Writes a build event under the lock; returns the record after it (unchanged when it didn't apply). */
+  private async buildEvent(key: string, ev: BuildEvent): Promise<BuildRecord | undefined> {
+    return this.ledger.update((d) => {
+      const next = transitionBuild(d.environmentBuilds[key], ev, this.now());
+      if (next) d.environmentBuilds[key] = next;
+      else delete d.environmentBuilds[key];
+      return next;
+    });
+  }
+
+  /**
+   * One attempt at a claimed build. Box then snapshot: a create routed to the provider with the
+   * environment's start and setup network, every variable (and a random marker) passed per exec,
+   * brought up exactly as any create; then `snapshotForReuse`, whose ref goes on the record at once;
+   * then a check box started from the artifact, where the marker is searched for (a hit fails the
+   * build for good: setup wrote a secret to disk). Declarative: `buildPrepared` from a recipe.
+   */
+  private async runBuild(rec: BuildRecord): Promise<BuildView> {
+    const owner = this.buildOwner;
+    const started = this.now();
+    const adapter = this.adapters.get(rec.provider);
+    let ref: string | undefined;
+    const kill = (sbx: Sandbox | undefined) => sbx?.kill().catch(() => undefined);
+    const removeArtifact = async () => {
+      if (ref === undefined || !adapter?.deletePrepared) return;
+      const r = ref;
+      await this.contextFor(adapter)
+        .then((ctx) => adapter.deletePrepared!(r, ctx))
+        .catch((err) => process.emitWarning(`sandboxrouting: deleting ${rec.provider} artifact ${r} failed (the sweep retries): ${errText(err)}`));
+    };
+    const finish = async (ev: BuildEvent): Promise<BuildView> => {
+      const after = await this.buildEvent(rec.key, ev);
+      return this.buildView(after ?? rec, this.now());
+    };
+    let box: Sandbox | undefined;
+    let check: Sandbox | undefined;
+    try {
+      if (!adapter || !canPrepare(adapter)) throw new Error(`${rec.provider} can't prepare environments`);
+      const envRef = `${rec.environment}@${rec.version}`;
+      const resolved = await this.resolveRequest({ environment: envRef });
+      const planned = plannedBuild(resolved, adapter);
+      if (planned?.key !== rec.key) throw new Error(`the build for ${envRef} on ${rec.provider} is now ${planned?.key ?? "nothing"} (the adapter's prepare version changed?)`);
+      const applied = resolved.environment!;
+      const ctx = await this.contextFor(adapter);
+      // A retry after a crash may find the artifact its last attempt made: start clean.
+      if (adapter.listPrepared && adapter.deletePrepared) {
+        for (const a of await adapter.listPrepared(rec.artifact, ctx)) if (a.name === rec.artifact) await adapter.deletePrepared(a.ref, ctx);
+      }
+      const spec: SandboxSpec = { environment: envRef, providers: [rec.provider], metadata: { [PURPOSE_KEY]: "prepare" } };
+
+      if (rec.via === "recipe" || !adapter.snapshotForReuse) {
+        // Declarative: no box, no variables (nothing to bake), the recipe from the definition.
+        if (applied.repos?.length) throw new Error("a recipe build can't fetch repositories; this provider needs snapshotForReuse for this environment");
+        const base = resolved.template?.[rec.provider] ?? resolved.image ?? "";
+        const files: Record<string, { content: Uint8Array; mode?: number }> = {};
+        for (const [to, f] of Object.entries(applied.files ?? {})) {
+          if ("content" in f) files[to] = { content: f.encoding === "base64" ? Buffer.from(f.content, "base64") : new TextEncoder().encode(f.content), ...(f.mode === undefined ? {} : { mode: f.mode }) };
+        }
+        const pricing = adapter.info.pricing;
+        const res = await adapter.buildPrepared!(
+          {
+            name: rec.artifact,
+            base: { ...(resolved.image ? { image: resolved.image } : {}), ...(resolved.template?.[rec.provider] ? { template: resolved.template[rec.provider] } : {}) },
+            dockerfile: recipeDockerfile(base || "scratch", applied),
+            files,
+            ...(applied.setup?.script === undefined ? {} : { script: applied.setup.script }),
+            cpu: resolved.cpu || pricing.defaultCpu,
+            memoryMiB: resolved.memoryMiB || pricing.defaultMemoryMiB,
+            timeoutSec: bringUpTimeoutSec(applied),
+            metadata: { [PURPOSE_KEY]: "prepare", [ENVIRONMENT_KEY]: applied.ref },
+          },
+          ctx,
+        );
+        ref = res.ref;
+        await this.buildEvent(rec.key, { type: "snapshotted", owner, ...res });
+        return await finish({ type: "built", owner, buildMs: Math.max(0, this.now() - started), ...res });
+      }
+
+      const canary = `sbrc_${randomBytes(18).toString("hex")}`;
+      box = await this.createBox(spec, {}, { build: { canary } });
+      const setupMs = box.environment?.bringUp?.setupMs;
+      const res = await adapter.snapshotForReuse(box.providerSandboxId, rec.artifact, ctx);
+      ref = res.ref;
+      // Before anything else can fail: a crash after this leaves a record that knows the artifact.
+      const noted = await this.buildEvent(rec.key, { type: "snapshotted", owner, ...res, sandboxId: box.id });
+      if (noted?.ref !== ref) {
+        // Someone else holds the build now (our lease ran out): this artifact is nobody's.
+        await kill(box);
+        await removeArtifact();
+        return this.buildView(noted ?? rec, this.now());
+      }
+      await kill(box);
+      box = undefined;
+
+      // The artifact's first boot: no variables at all, then the marker searched for.
+      check = await this.createBox(spec, {}, { verify: { ref } });
+      const half = Math.floor(canary.length / 2);
+      const found = await check.commands.run(canarySearchScript(), { env: { SBR_CANARY_A: canary.slice(0, half), SBR_CANARY_B: canary.slice(half) }, timeoutSec: Math.max(1, Math.min(120, adapter.info.maxExecSec ?? 120)) });
+      await kill(check);
+      check = undefined;
+      const out = found.stdout.trim();
+      if (out.startsWith("hit")) {
+        await removeArtifact();
+        return await finish({ type: "failed", owner, error: `setup writes a secret to disk: the build's marker was found (${out.slice(4, 300)})`, uncacheable: "setup writes a secret to disk; use brokered secrets for what setup needs" });
+      }
+      if (found.exitCode !== 0 || out !== "clean") throw new Error(`checking the artifact for baked secrets failed (exit ${found.exitCode}): ${(found.stderr || out).slice(0, 300)}`);
+      return await finish({ type: "built", owner, buildMs: Math.max(0, this.now() - started), ...res, ...(setupMs === undefined ? {} : { setupMs }) });
+    } catch (err) {
+      await kill(box);
+      await kill(check);
+      await removeArtifact();
+      const msg = err instanceof NoProviderAvailableError ? `no box for the build: ${err.attempts.map((a) => `${a.provider}: ${a.detail ?? a.outcome}`).join("; ")}` : errText(err);
+      return finish({ type: "failed", owner, error: msg });
+    }
+  }
+
+  /**
+   * Converges prepared builds. Locally: builds whose holder died (lease lapsed) go back to the queue,
+   * builds of superseded versions are retired a grace period after their last use, expired ones at
+   * once, and each provider keeps at most `maxPreparedPerProvider` ready builds. With `remote`:
+   * retired artifacts are deleted, an artifact a dead holder left is deleted before its build is
+   * queued again, and artifacts named like ours that no build record knows (a crash between the
+   * snapshot and its ledger write) are deleted.
+   */
+  private async sweepBuilds(remote: boolean): Promise<void> {
+    const max = this.config.environments.maxBuildAttempts;
+    let data = await this.ledger.read();
+    const lapsed = (b: BuildRecord, now: number) => b.state === "building" && b.lease !== undefined && Date.parse(b.lease.until) <= now;
+    for (const b of Object.values(data.environmentBuilds)) {
+      if (!lapsed(b, this.now())) continue;
+      if (b.ref !== undefined) {
+        const adapter = this.adapters.get(b.provider);
+        if (!remote || !adapter?.deletePrepared) continue;
+        try {
+          await adapter.deletePrepared(b.ref, await this.contextFor(adapter));
+        } catch {
+          continue;
+        }
+      }
+      await this.ledger.update((d) => {
+        const cur = d.environmentBuilds[b.key];
+        // Under the lock: still the same lapsed lease, and no artifact we didn't just delete.
+        if (!cur || !lapsed(cur, this.now()) || (cur.ref !== undefined && cur.ref !== b.ref)) return;
+        const next = transitionBuild(cur, { type: "leaseLapsed", maxAttempts: max }, this.now());
+        if (next) d.environmentBuilds[b.key] = next;
+      });
+    }
+
+    // Retire: superseded (after the grace period), expired, or past the per-provider cap.
+    data = await this.ledger.read();
+    const names = [...new Set(Object.values(data.environmentBuilds).map((b) => b.environment))];
+    const current = new Map<string, Map<string, string> | undefined>();
+    for (const n of names) current.set(n, await this.currentBuildKeys(n));
+    const grace = this.config.environments.retireAfterSec * 1000;
+    const cap = this.config.environments.maxPreparedPerProvider;
+    const lastUse = (b: BuildRecord) => Math.max(Date.parse(b.readyAt ?? b.createdAt), Date.parse(b.usedAt ?? b.createdAt));
+    const retireWhy = (b: BuildRecord, now: number): string | undefined => {
+      const isCurrent = current.get(b.environment)?.get(b.provider) === b.key;
+      if (b.state === "ready") {
+        if (b.expiresAt !== undefined && Date.parse(b.expiresAt) <= now) return "the provider's artifact expired";
+        if (!isCurrent && now - lastUse(b) >= grace) return "superseded by a newer version";
+      } else if ((b.state === "queued" || b.state === "failed") && !isCurrent) return "superseded by a newer version";
+      return undefined;
+    };
+    await this.ledger.update((d) => {
+      const now = this.now();
+      for (const [k, b] of Object.entries(d.environmentBuilds)) {
+        const why = retireWhy(b, now);
+        if (!why) continue;
+        const next = transitionBuild(b, { type: "retire", reason: why }, now);
+        if (next) d.environmentBuilds[k] = next;
+        else delete d.environmentBuilds[k];
+      }
+      const ready = new Map<string, BuildRecord[]>();
+      for (const b of Object.values(d.environmentBuilds)) if (b.state === "ready") ready.set(b.provider, [...(ready.get(b.provider) ?? []), b]);
+      for (const list of ready.values()) {
+        for (const b of list.sort((x, y) => lastUse(y) - lastUse(x)).slice(cap)) {
+          d.environmentBuilds[b.key] = transitionBuild(b, { type: "retire", reason: `over environments.maxPreparedPerProvider (${cap})` }, now)!;
+        }
+      }
+    });
+    if (!remote) return;
+
+    // Delete retired artifacts.
+    data = await this.ledger.read();
+    for (const b of Object.values(data.environmentBuilds)) {
+      if (b.state !== "retired" || b.ref === undefined) continue;
+      const adapter = this.adapters.get(b.provider);
+      if (!adapter?.deletePrepared) continue;
+      try {
+        await adapter.deletePrepared(b.ref, await this.contextFor(adapter));
+      } catch {
+        continue;
+      }
+      await this.buildEvent(b.key, { type: "deleted" });
+    }
+
+    // Orphans: artifacts named like ours (sbr-<one of our environments>-<hash12>) that no record knows.
+    const ours = new Set([...names, ...(await this.environmentStore.list().catch(() => [])).map((e) => e.name)]);
+    for (const adapter of this.providers()) {
+      if (!adapter.listPrepared || !adapter.deletePrepared || !isConfigured(adapter, this.ctxFor(adapter))) continue;
+      let listed: { ref: string; name: string }[];
+      let ctx: ProviderContext;
+      try {
+        ctx = await this.contextFor(adapter);
+        listed = await adapter.listPrepared(ARTIFACT_PREFIX, ctx);
+      } catch {
+        continue;
+      }
+      const fresh = await this.ledger.read();
+      const now = this.now();
+      const known = new Set<string>();
+      const inProgress = new Set<string>();
+      for (const b of Object.values(fresh.environmentBuilds)) {
+        if (b.provider !== adapter.info.id) continue;
+        if (b.ref !== undefined) known.add(b.ref);
+        if (b.state === "building" && !lapsed(b, now)) inProgress.add(b.artifact);
+      }
+      for (const a of listed) {
+        if (known.has(a.ref) || inProgress.has(a.name)) continue;
+        const m = /^sbr-(.+)-([0-9a-f]{12})$/.exec(a.name);
+        if (!m || ![...ours].some((env) => artifactName(env, m[2]!) === a.name)) continue;
+        await adapter.deletePrepared(a.ref, ctx).catch(() => undefined);
+      }
+    }
   }
 
   /** What a box made from `applied` records at reservation, on the provider `plan` is for. */
@@ -829,12 +1316,13 @@ export class SandboxRouter implements RouterApi {
     applied: AppliedEnvironment,
     archive: (repo: RepoSpec) => Promise<Uint8Array>,
     granted: boolean,
+    replaceRepos = false,
   ): Promise<{ environment: EnvironmentRecord } | { failed: string }> {
     const id = sbx.id;
     const provider = adapter.info.id;
     let err: BringUpError;
     try {
-      const out = await bringUp({ sbx, id, info: adapter.info, applied, archive, mask: (t) => this.secrets.mask(t), transport: this.bringUpTransport });
+      const out = await bringUp({ sbx, id, info: adapter.info, applied, archive, mask: (t) => this.secrets.mask(t), transport: this.bringUpTransport, replaceRepos });
       const done = await this.ledger.update((data): EnvironmentRecord | string => {
         const rec = data.sandboxes[id];
         // The sweep gave up on it, or someone killed it meanwhile: it isn't ours to hand over.
@@ -1160,6 +1648,7 @@ export class SandboxRouter implements RouterApi {
    */
   async sweep(opts: { remote?: boolean } = {}): Promise<{ stopped: number; failed: number; reaped: number }> {
     const result = await this.sweepLocal();
+    await this.sweepBuilds(opts.remote === true).catch((err) => process.emitWarning(`sandboxrouting: sweeping prepared builds failed: ${errText(err)}`));
     if (!opts.remote) return result;
     for (const adapter of this.providers()) {
       if (!adapter.listAlive || !isConfigured(adapter, this.ctxFor(adapter))) continue;
@@ -1206,6 +1695,8 @@ export class SandboxRouter implements RouterApi {
           );
       }
     }
+    // Queued builds run here too (and in `sbr serve`'s loop): this is where a long-lived router converges.
+    await this.runBuilds().catch((err) => process.emitWarning(`sandboxrouting: running prepared builds failed: ${errText(err)}`));
     return result;
   }
 

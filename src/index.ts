@@ -27,6 +27,8 @@ export {
   type StrategyInfo,
   type EnvironmentsApi,
   type EnvironmentPlanReport,
+  type PrepareReport,
+  PURPOSE_KEY,
 } from "./core/router.js";
 export type * from "./core/environments/types.js";
 export { LOCKABLE_FIELDS, NETWORK_MODE_WIDTH, NETWORK_ENFORCEMENT_STRENGTH } from "./core/environments/types.js";
@@ -47,6 +49,7 @@ export { networkFacet } from "./core/environments/network.js";
 export { environmentSourceSchema, environmentStoredSchema, networkPolicySchema, ENVIRONMENT_NAME } from "./core/environments/schema.js";
 export { parseNetworkEntry, covers, type NetworkEntry } from "./core/environments/entries.js";
 export { BringUpError, fetchRepoArchive, type BringUpTransport, type BringUpOutcome } from "./core/environments/bringup.js";
+export { buildStatus, transitionBuild, type BuildRecord, type BuildState, type BuildStatus, type BuildView, type BuildEvent } from "./core/environments/builds.js";
 export { pushArchive } from "./client/transfer.js";
 export { Sandbox } from "./core/sandbox.js";
 export type { RouterApi, SandboxHandle } from "./core/api.js";

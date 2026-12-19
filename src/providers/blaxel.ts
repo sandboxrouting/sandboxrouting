@@ -176,6 +176,39 @@ async function uploadParts(base: string, path: string, data: Uint8Array, ctx: Pr
   }
 }
 
+/** How long a snapshot may take to become `ready`, and a fork of one to deploy. */
+const SNAPSHOT_WAIT_MS = 900_000;
+const FORK_WAIT_MS = 300_000;
+
+/**
+ * A sandbox started from a prepared snapshot: the SDK's `snapshot.fork(name)` (POST
+ * /snapshots/{id}/fork {targetName, targetType: "sandbox", envs}), then the record polled until
+ * DEPLOYED. The fork runs with the snapshot's own spec (image, memory, ports); the router's
+ * deadline, not a TTL, ends it. Not checked against the live API: the fork response carries only
+ * the name, and the wait for DEPLOYED is what the create path does after an edge timeout.
+ */
+async function forkPrepared(ref: string, name: string, envs: { name: string; value: string }[], ctx: ProviderContext): Promise<string> {
+  const r = await api<{ name?: string }>(ctx, `/snapshots/${encodeURIComponent(ref)}/fork`, {
+    method: "POST",
+    body: { targetName: name, targetType: "sandbox", ...(envs.length ? { envs } : {}) },
+  });
+  const id = r.name || name;
+  const deadline = Date.now() + FORK_WAIT_MS;
+  for (;;) {
+    const record = await api<SandboxRecord>(ctx, sbxPath(id)).catch((err: unknown) => {
+      if (err instanceof HttpError && err.status === 404) return undefined; // the record can lag the fork
+      throw err;
+    });
+    if (record?.status === "DEPLOYED") {
+      remember(id, record, ctx);
+      return id;
+    }
+    if (record?.status === "FAILED") throw new Error(`blaxel: sandbox ${id} forked from snapshot ${ref} failed to deploy`);
+    if (Date.now() > deadline) throw new Error(`blaxel: sandbox ${id} forked from snapshot ${ref} not deployed after ${FORK_WAIT_MS / 1000} s`);
+    await sleep(pollMs(ctx, 1000));
+  }
+}
+
 export const blaxelProvider = defineProvider({
   info: {
     id: "blaxel",
@@ -196,6 +229,7 @@ export const blaxelProvider = defineProvider({
     },
     pricing: { vcpuSecondUsd: 0, gibSecondUsd: 0.0000115, defaultCpu: 2, defaultMemoryMiB: 2048, source: "https://blaxel.ai/pricing" },
     surfaces: { rest: "https://api.blaxel.ai/v0", sdk: ["@blaxel/core (npm)", "blaxel (PyPI)"], cli: "bl", mcp: "per-sandbox MCP server" },
+    prepareVersion: "1",
   },
 
   async create(spec, ctx) {
@@ -203,6 +237,7 @@ export const blaxelProvider = defineProvider({
     const name = `sbr-${createHash("sha256").update(spec.metadata["sandboxrouting.id"] ?? String(Date.now())).digest("hex").slice(0, 16)}`;
     const ports = (ctx.options["ports"] as number[] | undefined) ?? [];
     const envs = Object.entries(spec.env).map(([name, value]) => ({ name, value }));
+    if (spec.prepared) return { providerSandboxId: await forkPrepared(spec.prepared.ref, name, envs, ctx) };
     // The SDK's shorthand, expanded as it expands it (empty lists are left out).
     const body = {
       metadata: { name },
@@ -318,5 +353,40 @@ export const blaxelProvider = defineProvider({
   async kill(id, ctx) {
     sandboxUrls.delete(id);
     await api(ctx, sbxPath(id), { method: "DELETE" });
+  },
+
+  // Preparation: the SDK's `Snapshot.create({name, source: {name, kind: "sandbox"}})` (POST
+  // /snapshots), a workspace snapshot that outlives its source, polled until `ready`. Names are
+  // unique only per source sandbox, so the id is the ref.
+  async snapshotForReuse(id, name, ctx) {
+    let snap = await api<{ id: string; name?: string; status?: string }>(ctx, "/snapshots", { method: "POST", body: { name, source: { name: id, kind: "sandbox" } } });
+    const deadline = Date.now() + SNAPSHOT_WAIT_MS;
+    while (snap.status !== "ready") {
+      if (snap.status === "failed") throw new Error(`blaxel: snapshot ${name} of ${id} failed`);
+      if (Date.now() > deadline) throw new Error(`blaxel: snapshot ${name} of ${id} not ready after ${SNAPSHOT_WAIT_MS / 1000} s (status ${snap.status})`);
+      await sleep(pollMs(ctx, 2000));
+      snap = await api(ctx, `/snapshots/${encodeURIComponent(snap.id)}`);
+    }
+    return { ref: snap.id };
+  },
+
+  async deletePrepared(ref, ctx) {
+    try {
+      await api(ctx, `/snapshots/${encodeURIComponent(ref)}`, { method: "DELETE" });
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 404)) throw err;
+    }
+  },
+
+  async listPrepared(prefix, ctx) {
+    const out: { ref: string; name: string }[] = [];
+    let cursor: string | undefined;
+    do {
+      const q = new URLSearchParams({ limit: "100", ...(cursor ? { cursor } : {}) });
+      const page = await api<{ data?: { id: string; name: string }[]; meta?: { nextCursor?: string } }>(ctx, `/snapshots?${q}`);
+      for (const snap of page.data ?? []) if (snap.name.startsWith(prefix)) out.push({ ref: snap.id, name: snap.name });
+      cursor = page.meta?.nextCursor || undefined;
+    } while (cursor);
+    return out;
   },
 });

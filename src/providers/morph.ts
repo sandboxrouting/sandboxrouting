@@ -6,7 +6,7 @@
 // 0.0.20, Apache-2.0) makes; commands go through its HTTP exec endpoints, not SSH. MORPH_BASE_URL
 // overrides the base URL, as it does for the SDK. CLI: `morphcloud`.
 
-import { defineProvider, http, httpJson, shArgv } from "./util.js";
+import { defineProvider, http, httpJson, HttpError, shArgv } from "./util.js";
 import { pollMs, sleep } from "./rest-helpers.js";
 import type { ProviderContext } from "../core/types.js";
 
@@ -29,6 +29,9 @@ function api<T>(ctx: ProviderContext, path: string, init: { method?: string; bod
   return httpJson<T>(`${apiUrl(ctx)}${path}`, { ...init, headers: headers(ctx), timeoutMs: init.timeoutMs ?? API_MS });
 }
 const getInstance = (ctx: ProviderContext, id: string) => api<Instance>(ctx, box(id));
+
+/** Metadata key naming a snapshot this router took of a prepared environment's build box. */
+const PREPARED_KEY = "sandboxrouting.prepared";
 
 /** size key → snapshot id; Morph dedupes by digest too, this saves the round trip. */
 const snapshots = new Map<string, Promise<string>>();
@@ -135,10 +138,12 @@ export const morphProvider = defineProvider({
     // $0.05 per MCU; an MCU is 1 vCPU-hour or 4 GB-hours, billed as the larger of the two.
     pricing: { vcpuSecondUsd: 0.05 / 3600, gibSecondUsd: 0, defaultCpu: 1, defaultMemoryMiB: 4096, source: "https://cloud.morph.so/docs/documentation/setup/plans" },
     surfaces: { rest: "https://cloud.morph.so/api", sdk: ["morphcloud (npm)", "morphcloud (PyPI)"], cli: "morphcloud" },
+    prepareVersion: "1",
   },
 
   async create(spec, ctx) {
-    let snapshotId = spec.nativeTemplate;
+    // A prepared environment boots from the snapshot of its build box (memory included).
+    let snapshotId = spec.prepared?.ref ?? spec.nativeTemplate;
     if (!snapshotId) {
       const vcpus = Math.max(1, Math.round(spec.cpu));
       const memory = Math.max(1024, spec.memoryMiB);
@@ -217,5 +222,34 @@ export const morphProvider = defineProvider({
   async listAlive(ctx) {
     const res = await api<{ data: Instance[] }>(ctx, "/instance");
     return res.data.filter((i) => String(i.status).toLowerCase() !== "stopped").map((i) => i.id);
+  },
+
+  // Preparation: the SDK's `instance.snapshot({digest, metadata})` (POST
+  // /instance/{id}/snapshot?digest=…, body {metadata}); the snapshot's id boots later instances.
+  // The artifact's name rides in metadata, so the base snapshots this adapter makes per size
+  // (digest `sbr-<image>:…`) are never listed as preparation. The SDK does not wait on a
+  // snapshot it takes, so neither does this.
+  async snapshotForReuse(id, name, ctx) {
+    const snap = await api<{ id: string }>(ctx, `${box(id, "/snapshot")}?${new URLSearchParams({ digest: name })}`, {
+      method: "POST",
+      body: { metadata: { [PREPARED_KEY]: name } },
+    });
+    return { ref: snap.id };
+  },
+
+  async deletePrepared(ref, ctx) {
+    try {
+      await api(ctx, `/snapshot/${encodeURIComponent(ref)}`, { method: "DELETE" });
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 404)) throw err;
+    }
+  },
+
+  async listPrepared(prefix, ctx) {
+    const res = await api<{ data: { id: string; metadata?: Record<string, string> }[] }>(ctx, "/snapshot");
+    return res.data.flatMap((s) => {
+      const name = s.metadata?.[PREPARED_KEY];
+      return name?.startsWith(prefix) ? [{ ref: s.id, name }] : [];
+    });
   },
 });

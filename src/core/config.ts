@@ -167,8 +167,10 @@ const environmentsSchema = z
       .default({}),
     /** Attempts per prepared build before it stays failed. */
     maxBuildAttempts: z.number().int().positive().default(3),
-    /** Prepared artifacts kept per provider. */
+    /** Prepared artifacts kept per provider (the sweep retires the least recently used beyond it). */
     maxPreparedPerProvider: z.number().int().positive().default(20),
+    /** A prepared build of a superseded version is retired this long after it was last used. */
+    retireAfterSec: z.number().int().nonnegative().default(86_400),
     /** More network presets, or overrides of the built-in ones, by name. */
     networkPresets: z.record(z.object({ hosts: z.array(z.string().min(1)).min(1) }).strict()).default({}),
     mcp: z
@@ -184,8 +186,8 @@ const environmentsSchema = z
     restWrites: z.boolean().default(false),
     /**
      * `lazy`: the first create on a provider queues a prepared build there. `explicit`: only
-     * `sbr environment prepare`. Unset: lazy for `sbr serve` and the hosted router, explicit for the
-     * one-shot CLI and the SDK. (Preparation is not built yet.)
+     * `sbr environment prepare`. Unset: lazy for `sbr serve`, explicit for the
+     * one-shot CLI and the SDK (`RouterOptions.prepare`, `router.setPrepareDefault`).
      */
     prepare: z.enum(["lazy", "explicit"]).optional(),
   })

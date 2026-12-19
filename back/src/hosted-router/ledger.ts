@@ -36,6 +36,7 @@ export function ledgerFrom(raw: unknown, accountId: string): LedgerData {
   data.archivedUsd ??= {};
   data.health ??= {};
   data.jobs ??= {};
+  data.environmentBuilds ??= {};
   data.marks ??= [];
   data.sandboxes ??= {};
   for (const rec of Object.values(data.sandboxes)) {

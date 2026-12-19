@@ -160,7 +160,8 @@ function assess(input: PolicyInput, adapter: ProviderAdapter, budget: Budget | u
     const build = spec.environment ? preparedBuild(data, spec, adapter, now) : undefined;
     prepared = build !== undefined;
     // The environment's facets (start, network, setup, repos), on the merged spec.
-    const ep = environmentPlan(spec, adapter, { ...(input.secretCaps ? { secretCaps: input.secretCaps } : {}), ...(build?.ref ? { prepared: build.ref } : {}) });
+    const caps = input.environmentCaps ?? (input.secretCaps ? { secretCaps: input.secretCaps } : {});
+    const ep = environmentPlan(spec, adapter, { ...caps, ...(build?.ref ? { prepared: build.ref } : {}) });
     if (ep.problem) return { reason: ep.problem };
     setupMs = prepared || spec.environment?.setup?.script === undefined ? 0 : measuredSetupMs(data, spec.environment.name, id);
   }

@@ -48,6 +48,15 @@ const providerConfigSchema = z
      * to the broker yourself (a VPC rule, a Kubernetes NetworkPolicy). See docs/brokered-secrets.md.
      */
     secretProtection: z.enum(["injected", "brokered", "sealed", "native"]).optional(),
+    /**
+     * Egress the router can't set per box but an operator did (a template, an account or VPC
+     * policy): `none` (no egress at all) or `egress-to-proxy` (locked to the router's proxy, used
+     * once phase 3 builds it). `sbr environment check` verifies it. See docs/environments.md, "Network".
+     */
+    network: z
+      .object({ declared: z.enum(["none", "egress-to-proxy"]) })
+      .strict()
+      .optional(),
   })
   .strict();
 

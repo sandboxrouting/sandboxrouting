@@ -27,12 +27,15 @@ import { hasSecretRefs, isSecretRef, onePasswordResolver, Secrets } from "./secr
 import { autoBrokerEnv, normalizeSecrets, planSecrets, SECRET_PRESETS, SECRET_PROTECTIONS, type Binding, type SecretPreset, type SecretPlan } from "./secrets/bindings.js";
 import { HttpBrokerClient, type BrokerClient, type GrantSecret } from "../broker/client.js";
 import { packageVersion } from "../version.js";
-import type { AppliedEnvironment, EnvironmentPlan, EnvironmentRecord, EnvironmentSpec, EnvironmentSummary, EnvironmentVersion, RepoSpec } from "./environments/types.js";
+import type { AppliedEnvironment, CompiledNetwork, EnvironmentPlan, EnvironmentPlanContext, EnvironmentRecord, EnvironmentSpec, EnvironmentSummary, EnvironmentVersion, RepoSpec } from "./environments/types.js";
 import { contentVersion, FileEnvironmentStore, isWritable, loadEnvironment, type EnvironmentStore, type WritableEnvironmentStore } from "./environments/store.js";
 import { mergeEnvironment } from "./environments/merge.js";
 import { environmentPlan } from "./environments/plan.js";
+import { networkSteps, ROUTER_PROXY_UNAVAILABLE, type NetworkSteps } from "./environments/network.js";
+import { expandPresets, presetTable, type NetworkPreset } from "./environments/presets.js";
+import { checkEnvironment, type CheckOptions, type EnvironmentCheckReport } from "./environments/check.js";
 import { networkPolicySchema, formatIssues } from "./environments/schema.js";
-import { bringUp, BringUpError, bringUpTimeoutSec, fetchRepoArchive, needsBringUp, type BringUpTransport } from "./environments/bringup.js";
+import { bringUp, BringUpError, bringUpTimeoutSec, fetchRepoArchive, needsBringUp, type BringUpNetwork, type BringUpTransport } from "./environments/bringup.js";
 import { parseEnvironmentRef } from "./environments/store.js";
 import { repoName } from "./environments/schema.js";
 import {
@@ -261,6 +264,8 @@ export interface EnvironmentsApi {
   builds(environment: string): Promise<BuildView[]>;
   /** Runs queued builds (and failed ones whose backoff is over) to the end. `sbr serve` calls it on an interval. */
   runBuilds(opts?: { keys?: string[] }): Promise<BuildView[]>;
+  /** Creates a box per provider from the environment and probes it from inside (`sbr environment check`). */
+  check(environment: string | EnvironmentSpec, opts?: CheckOptions): Promise<EnvironmentCheckReport>;
 }
 
 /** What `environments.prepare` did: the builds it queued (or found), and the providers it couldn't use, with why. */
@@ -329,6 +334,8 @@ export class SandboxRouter implements RouterApi {
   /** Why there is no broker, when config asked for one. */
   private readonly brokerProblem?: string;
   private readonly presets: Record<string, SecretPreset>;
+  /** Network presets: built-in, config's (`environments.networkPresets`), `llm-apis` from the secret presets. */
+  readonly networkPresets: Record<string, NetworkPreset>;
   /** Named environments (`spec.environment`). */
   readonly environmentStore: EnvironmentStore;
   private readonly bringUpTransport: BringUpTransport;
@@ -367,6 +374,7 @@ export class SandboxRouter implements RouterApi {
         now: this.now,
       });
     this.presets = { ...SECRET_PRESETS, ...(sc.broker.presets as Record<string, SecretPreset>) };
+    this.networkPresets = presetTable(this.config.environments.networkPresets, this.presets);
     if (opts.broker) this.broker = opts.broker;
     else if (sc.broker.url) {
       const token = this.env["SBR_BROKER_TOKEN"];
@@ -437,6 +445,7 @@ export class SandboxRouter implements RouterApi {
       prepare: (environment, opts = {}) => this.prepareEnvironment(environment, opts),
       builds: (environment) => this.environmentBuilds(environment),
       runBuilds: (opts = {}) => this.runBuilds(opts),
+      check: (environment, opts = {}) => checkEnvironment(this, environment, opts),
     };
   }
 
@@ -462,6 +471,7 @@ export class SandboxRouter implements RouterApi {
     const route = this.planWith(data, resolved);
     const skipped = new Map(route.skipped.map((s) => [s.provider, s.reason]));
     const now = this.now();
+    const ctx = this.environmentCaps();
     return {
       name: applied.name,
       version: applied.version,
@@ -469,7 +479,7 @@ export class SandboxRouter implements RouterApi {
       providers: this.providers().map((a) => {
         const reason = skipped.get(a.info.id);
         const build = preparedBuild(data, resolved, a, now);
-        const plan = environmentPlan(resolved, a, { secretCaps: this.secretCaps(), ...(build?.ref ? { prepared: build.ref } : {}) });
+        const plan = environmentPlan(resolved, a, { ...ctx, ...(build?.ref ? { prepared: build.ref } : {}) });
         return { provider: a.info.id, plan, ...(reason === undefined ? {} : { skipped: reason }) };
       }),
       route,
@@ -501,9 +511,10 @@ export class SandboxRouter implements RouterApi {
     if (ref === undefined || ref === "") {
       const rest = { ...spec };
       delete rest.environment;
+      if (rest.network) rest.network = expandPresets(rest.network, this.networkPresets);
       return { spec: rest };
     }
-    return mergeEnvironment(await this.lookupEnvironment(ref), spec);
+    return mergeEnvironment(await this.lookupEnvironment(ref), spec, { presets: this.networkPresets });
   }
 
   /** `resolve`, after merging the request's environment: what create and plan route. */
@@ -607,6 +618,27 @@ export class SandboxRouter implements RouterApi {
     };
   }
 
+  /**
+   * Whether the router's forward proxy can enforce a network policy (plan 6.4, `router`). It isn't
+   * built yet: phase 3 makes this answer `{ available: true }` once the proxy is configured, and
+   * nothing else in the network facet changes.
+   */
+  private routerProxy(): NonNullable<EnvironmentPlanContext["routerProxy"]> {
+    return { available: false, reason: ROUTER_PROXY_UNAVAILABLE };
+  }
+
+  /** What the environment facets know about this router. */
+  environmentCaps(): EnvironmentPlanContext {
+    const declared: Record<string, "none" | "egress-to-proxy"> = {};
+    for (const [id, p] of Object.entries(this.config.providers)) if (p.network?.declared) declared[id] = p.network.declared;
+    return { secretCaps: this.secretCaps(), routerProxy: this.routerProxy(), ...(Object.keys(declared).length ? { declared } : {}) };
+  }
+
+  /** The network policies the router hands this adapter, and when (create, after create, after setup). */
+  private networkStepsFor(spec: ResolvedSpec, adapter: ProviderAdapter, prepared = false): NetworkSteps {
+    return networkSteps(spec.network, adapter, this.environmentCaps(), prepared ? undefined : spec.environment?.setup?.network);
+  }
+
   /** How `adapter` would carry `spec`'s brokered secrets (routing already checked it can). */
   private secretPlan(spec: ResolvedSpec, adapter: ProviderAdapter): SecretPlan | undefined {
     const bindings = spec.secretBindings;
@@ -642,9 +674,13 @@ export class SandboxRouter implements RouterApi {
       metadata: { ...spec.metadata, ...this.stamp, ...(this.owner ? { [OWNER_KEY]: this.owner.tag } : {}), ...secretMeta, "sandboxrouting.id": id },
     };
     delete out.secretBindings;
-    // Router-internal: bring-up is the router's job, and no adapter enforces a network policy yet.
+    // Router-internal: bring-up is the router's job. The network policy goes to the adapter only
+    // compiled, and only when its egress control expresses it exactly and is set at create.
     delete out.environment;
     delete out.network;
+    delete out.compiledNetwork;
+    const create = this.networkStepsFor(spec, adapter).create;
+    if (create) out.compiledNetwork = create;
     return out;
   }
 
@@ -740,6 +776,7 @@ export class SandboxRouter implements RouterApi {
       ctxFor: (a) => this.ctxFor(a),
       reported: Object.fromEntries([...this.usageCache].map(([k, v]) => [k, v.usage])),
       secretCaps: this.secretCaps(),
+      environmentCaps: this.environmentCaps(),
     };
   }
 
@@ -803,6 +840,7 @@ export class SandboxRouter implements RouterApi {
       // still ready there is used (and marked used) in the same write that reserves the box.
       let startRef: string | undefined;
       let envRecord: EnvironmentRecord | undefined;
+      const caps = this.environmentCaps();
 
       // Reserve under the lock: re-check this provider on fresh data so two callers can't both
       // take the last free slot or the last of a budget. A request planned as free never
@@ -830,7 +868,7 @@ export class SandboxRouter implements RouterApi {
           if (build) data.environmentBuilds[build.key] = transitionBuild(build, { type: "used" }, now)!;
           startRef = purpose.verify?.ref ?? build?.ref;
           const applied = startRef ? preparedApplied(resolved.environment) : resolved.environment;
-          envRecord = this.environmentRecord(applied, environmentPlan(resolved, adapter, { secretCaps: this.secretCaps(), ...(startRef ? { prepared: startRef } : {}) }));
+          envRecord = this.environmentRecord(applied, environmentPlan(resolved, adapter, { ...caps, ...(startRef ? { prepared: startRef } : {}) }));
         }
         data.sandboxes[id] = {
           id,
@@ -854,6 +892,12 @@ export class SandboxRouter implements RouterApi {
       }
 
       if (startRef) forProvider.prepared = { ref: startRef };
+      // The network, now that the start is known: a box started from a prepared build skips setup,
+      // so it gets the runtime policy at create (never whatever the artifact was built with) and
+      // no setup network to narrow later; the post-create lock still applies.
+      const net = this.networkStepsFor(resolved, adapter, startRef !== undefined);
+      delete forProvider.compiledNetwork;
+      if (net.create) forProvider.compiledNetwork = net.create;
       let granted = false;
       if (sp) {
         try {
@@ -928,12 +972,14 @@ export class SandboxRouter implements RouterApi {
         if (adapter.info.envAtCreate === false) this.execEnvs.set(id, { ...forProvider.env });
         let environment = envRecord;
         const applied = resolved.environment && startRef ? preparedApplied(resolved.environment) : resolved.environment;
+        // A lock set after create, or a setup network narrowed after setup: through setNetwork.
+        const lock = this.networkLock(adapter, made.providerSandboxId, net);
         if (needsBringUp(applied)) {
           // Never hand over a half-set-up box: it is brought up here, or killed.
           const handle = new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts);
           let up: Awaited<ReturnType<typeof this.bringUpBox>>;
           try {
-            up = await this.bringUpBox(withExecEnv(handle, buildExecEnv), adapter, applied, archive, granted, startRef !== undefined);
+            up = await this.bringUpBox(withExecEnv(handle, buildExecEnv), adapter, applied, archive, granted, { replaceRepos: startRef !== undefined, ...(lock ? { network: lock } : {}) });
           } catch (err) {
             this.execEnvs.delete(id);
             throw err;
@@ -944,6 +990,14 @@ export class SandboxRouter implements RouterApi {
             continue;
           }
           environment = up.environment;
+        } else if (lock) {
+          // Nothing else to bring up: the lock alone, before the box is handed over.
+          const failed = await this.lockOnly(adapter, id, made.providerSandboxId, lock, granted);
+          if (failed) {
+            this.execEnvs.delete(id);
+            attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: failed.slice(0, 300), until: this.now() });
+            continue;
+          }
         }
         attempts.push({ provider: entry.provider, outcome: "created", detail: entry.lane, lane: entry.lane, billing: entry.billing });
         // Lazy preparation: set up on create this time, so queue a build here for next time.
@@ -1349,6 +1403,44 @@ export class SandboxRouter implements RouterApi {
     }
   }
 
+  /** The setNetwork calls bring-up makes for these steps, or undefined when there are none. */
+  private networkLock(adapter: ProviderAdapter, providerSandboxId: string, steps: NetworkSteps): BringUpNetwork | undefined {
+    if (!steps.afterCreate && !steps.afterSetup) return undefined;
+    const apply = (n: CompiledNetwork, when: string) => async () => {
+      if (!adapter.setNetwork) throw new BringUpError("infrastructure", `${adapter.info.id} can't set egress ${when}`);
+      try {
+        await adapter.setNetwork(providerSandboxId, n, await this.contextFor(adapter));
+      } catch (err) {
+        throw new BringUpError("infrastructure", `setting the network policy ${when} failed: ${err instanceof Error ? err.message : String(err)}`, undefined, {}, { cause: err });
+      }
+    };
+    return {
+      ...(steps.afterCreate ? { afterCreate: apply(steps.afterCreate, "after create") } : {}),
+      ...(steps.afterSetup ? { afterSetup: apply(steps.afterSetup, "after setup") } : {}),
+    };
+  }
+
+  /** Applies a network lock to a box with nothing else to bring up. Answers why it failed (the box is then killed), or undefined. */
+  private async lockOnly(adapter: ProviderAdapter, id: string, providerSandboxId: string, lock: BringUpNetwork, granted: boolean): Promise<string | undefined> {
+    try {
+      await lock.afterCreate?.();
+      await lock.afterSetup?.();
+      return undefined;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // The provider's trouble: it counts toward its health, and create tries the next one.
+      await this.ledger
+        .update((data) => {
+          const now = this.now();
+          recordHealth(data, adapter.info.id, { at: new Date(now).toISOString(), op: "create", ok: false, kind: "transient" }, this.config.routing.healthSamples);
+        })
+        .catch(() => undefined);
+      await this.discard(adapter, id, providerSandboxId, `network lock: ${msg}`);
+      if (granted) await this.broker!.revoke(id).catch(() => undefined);
+      return `network lock: ${msg}`;
+    }
+  }
+
   /** What a box made from `applied` records at reservation, on the provider `plan` is for. */
   private environmentRecord(applied: AppliedEnvironment, plan: EnvironmentPlan): EnvironmentRecord {
     return {
@@ -1394,13 +1486,13 @@ export class SandboxRouter implements RouterApi {
     applied: AppliedEnvironment,
     archive: (repo: RepoSpec) => Promise<Uint8Array>,
     granted: boolean,
-    replaceRepos = false,
+    opts: { replaceRepos?: boolean; network?: BringUpNetwork } = {},
   ): Promise<{ environment: EnvironmentRecord } | { failed: string }> {
     const id = sbx.id;
     const provider = adapter.info.id;
     let err: BringUpError;
     try {
-      const out = await bringUp({ sbx, id, info: adapter.info, applied, archive, mask: (t) => this.secrets.mask(t), transport: this.bringUpTransport, replaceRepos });
+      const out = await bringUp({ sbx, id, info: adapter.info, applied, archive, mask: (t) => this.secrets.mask(t), transport: this.bringUpTransport, replaceRepos: opts.replaceRepos ?? false, ...(opts.network ? { network: opts.network } : {}) });
       const done = await this.ledger.update((data): EnvironmentRecord | string => {
         const rec = data.sandboxes[id];
         // The sweep gave up on it, or someone killed it meanwhile: it isn't ours to hand over.

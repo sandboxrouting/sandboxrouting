@@ -3,6 +3,7 @@
 // decides, per provider, how each binding would be delivered and how well it would be protected.
 // Pure: no I/O. See docs/brokered-secrets.md.
 
+import { locksEgress } from "../environments/egress.js";
 import { randomBytes } from "node:crypto";
 import { SandboxRouterError } from "../errors.js";
 import { SECRET_PROTECTION_STRENGTH, type ProviderAdapter, type SecretBindingSpec, type SecretProtection } from "../types.js";
@@ -170,7 +171,7 @@ export interface SecretCapabilities {
   /** Why there is no broker, when config asked for one. */
   noBroker?: string;
   /**
-   * The request wants `sealed` or stronger: an adapter with `egressLock` then confines the box to
+   * The request wants `sealed` or stronger: an adapter that locks egress (`locksEgress`) then confines the box to
    * the broker. Without it the box keeps its network and the gateway counts as `brokered`.
    */
   seal?: boolean;
@@ -193,7 +194,7 @@ export function planSecrets(adapter: ProviderAdapter, bindings: Binding[], caps:
       levels[b.name] = "native";
     } else if (caps.broker && b.baseUrlEnv && !b.hosts[0]!.startsWith("*.")) {
       delivery[b.name] = "gateway";
-      levels[b.name] = info.egressLock && caps.seal ? "sealed" : "brokered";
+      levels[b.name] = locksEgress(info) && caps.seal ? "sealed" : "brokered";
     } else if (!caps.broker && b.baseUrlEnv) {
       return { reason: `can't broker ${b.name}: it doesn't inject secrets itself, and ${caps.noBroker ?? "no broker is configured (secrets.broker.url)"}` };
     } else {

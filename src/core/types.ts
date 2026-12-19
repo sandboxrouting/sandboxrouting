@@ -2,7 +2,7 @@
 // SDK, REST API, CLI and MCP server all share. One definition; nothing else redefines these.
 
 import type { Binding } from "./secrets/bindings.js";
-import type { AppliedEnvironment, EnvironmentSpec, NetworkPolicy } from "./environments/types.js";
+import type { AppliedEnvironment, CompiledNetwork, EnvironmentSpec, NetworkPolicy } from "./environments/types.js";
 
 /** What the caller asks for. Everything is optional; adapters map it to their own API. */
 export interface SandboxSpec {
@@ -74,8 +74,8 @@ export interface SandboxSpec {
   environment?: string | EnvironmentSpec;
   /**
    * What the sandbox may reach. With an environment, a request may only narrow the environment's
-   * policy. Only `open` is honoured so far: `limited` and `none` skip every provider until network
-   * enforcement is built (docs/environments.md).
+   * policy. `limited` and `none` route only to providers that can enforce exactly that policy
+   * (`ProviderInfo.egress`), and skip the rest with the reason (docs/environments.md, "Network").
    */
   network?: NetworkPolicy;
 }
@@ -267,10 +267,19 @@ export interface ProviderInfo {
    */
   secretInjection?: { source?: string; checked?: string };
   /**
-   * The adapter can confine a sandbox's outbound traffic to the hosts in `ResolvedSpec.egressAllow`
-   * (enforced outside the box), which makes the router's broker `sealed` there.
+   * Legacy override of whether the adapter confines a sandbox's outbound traffic to the hosts in
+   * `ResolvedSpec.egressAllow` (the router's broker, which makes it `sealed` there). Built-in
+   * adapters leave it unset: it is derived from `egress` (`locksEgress()` in
+   * src/core/environments/egress.ts), the one description of a provider's egress control.
    */
   egressLock?: boolean;
+  /**
+   * What the provider's own egress control can express, which the network facet compares an
+   * environment's compiled policy against (exact or skip). Set only on adapters that implement
+   * it: they map `ResolvedSpec.compiledNetwork` (and `setNetwork` where `setAt` is
+   * `after-create` or `liveUpdate` is true). Absent: the provider can't limit egress.
+   */
+  egress?: ProviderEgress;
   /**
    * Whether a process started detached (`setsid … &`) survives the exec that started it. Default:
    * assumed yes. False makes an environment's setup run in the foreground, so a provider with a
@@ -324,6 +333,77 @@ export interface PrepareRequest {
   memoryMiB: number;
   timeoutSec: number;
   metadata: Record<string, string>;
+}
+
+/** One kind of destination a provider's egress control can match. */
+export type EgressMatch =
+  /** An exact host name. */
+  | "host"
+  /** `*.x`: any subdomain at any depth, not the apex (the environment's meaning). */
+  | "wildcard"
+  /** The provider's `*.x` also matches the apex `x`. */
+  | "wildcard-apex"
+  /** The provider's `*.x` matches one label only. */
+  | "wildcard-one-label"
+  /** An exact IPv4 address. */
+  | "ip"
+  /** An exact IPv6 address. */
+  | "ipv6"
+  | "cidr4"
+  | "cidr6"
+  /** A port per entry (`example.com:8443`, `203.0.113.7:5432`). */
+  | "port";
+
+/**
+ * A provider's egress control, from the research in docs/environments-providers.json (plan 6.7).
+ * One source of truth for both network policies and sealed brokered secrets.
+ */
+export interface ProviderEgress {
+  /**
+   * `allowlist`: the provider's own list. `toggle`: on or off only. `force-proxy`: the adapter puts
+   * the box behind an egress proxy the router runs for it (Docker), which counts as `router`
+   * enforcement. `none`: nothing.
+   */
+  control: "none" | "toggle" | "allowlist" | "force-proxy";
+  /** What `allow` entries it can express exactly. An IPv4 or IPv6 address also fits a `cidr4`/`cidr6` (as /32, /128). */
+  match: EgressMatch[];
+  /**
+   * The ports host names are matched on when the provider takes no port per entry (SNI and Host
+   * only: `[443]` or `[80, 443]`). Unset: every port. A destination without a port is honoured
+   * either way; one with a port needs `match: "port"` or `hostPorts` equal to just that port.
+   */
+  hostPorts?: number[];
+  /** Most entries one policy may hold. */
+  maxEntries?: number;
+  /** Kinds a deny list can hold. Unset: no deny list. */
+  denylist?: EgressMatch[];
+  /** A deny entry beats an allow entry that covers it (else allow wins, and a deny inside an allowed range can't be expressed). */
+  denyWins?: boolean;
+  /** false: the deny list works only beside an allowlist, so an `open` policy with a deny list can't be expressed. Default true. */
+  openDeny?: boolean;
+  /** Where the policy is set: on the create call, by a call right after it (bring-up applies and confirms it), or only by an operator. */
+  setAt: "create" | "after-create" | "template" | "account";
+  /** A running box's policy can be replaced (`ProviderAdapter.setNetwork`). */
+  liveUpdate?: boolean;
+  /**
+   * DNS under an allowlist: `allowed` (any name resolves), `blocked`, `filtered` (only allowed names
+   * resolve), `configurable` (the adapter sets it from `dns`), `proxy` (names resolve at the egress proxy).
+   * Unset: unknown.
+   */
+  dnsWithAllowlist?: "allowed" | "blocked" | "filtered" | "configurable" | "proxy";
+  /** `inside`: root in the box could undo it, which counts as no enforcement. */
+  enforced: "outside" | "inside";
+  /** Addresses it always refuses (private ranges), which an allow list can't open. */
+  blocksPrivate?: boolean;
+  /**
+   * Why a mode isn't exact on this provider yet although the adapter can send it (a widening the
+   * research found, or a rule nobody confirmed live). The facet skips with this reason.
+   */
+  inexact?: { limited?: string; none?: string };
+  /** Why a kind the provider has is still refused (semantics unconfirmed, a widening). */
+  refused?: Partial<Record<EgressMatch, string>>;
+  source?: string;
+  checked?: string;
 }
 
 /** Usage the provider itself reports, when it has an API for it. */
@@ -382,6 +462,13 @@ export interface ProviderAdapter {
   deletePrepared?(ref: string, ctx: ProviderContext): Promise<void>;
   /** The artifacts whose name starts with `prefix` (the sweep's orphan check). */
   listPrepared?(prefix: string, ctx: ProviderContext): Promise<PreparedArtifact[]>;
+  /**
+   * Replaces a running box's egress policy, for `info.egress.setAt: "after-create"` (bring-up
+   * locks it before anything runs) and `info.egress.liveUpdate` (a wider setup network narrowed
+   * to the runtime one after setup). Resolves once the provider confirms the policy is in force,
+   * reading it back where the API can; throws otherwise.
+   */
+  setNetwork?(id: string, network: CompiledNetwork, ctx: ProviderContext): Promise<void>;
 }
 
 /** A spec after defaults are applied, as handed to an adapter. */
@@ -397,11 +484,18 @@ export interface ResolvedSpec extends Omit<SandboxSpec, "environment"> {
   nativeSecrets?: NativeSecret[];
   /**
    * Set when the sandbox may reach only these origins (`scheme://host:port`, the router's broker),
-   * for adapters with `info.egressLock`. An adapter without it never gets this. Variables that
-   * point at one of these origins start with it, so an adapter that reaches the broker another way
-   * (Docker's relay) can rewrite them.
+   * for adapters that lock egress (`locksEgress`: `info.egressLock`, or an egress proxy forced at
+   * create, as Docker's). Others never get this. Variables that point at one of these origins start
+   * with it, so an adapter that reaches the broker another way (Docker's relay) can rewrite them.
    */
   egressAllow?: string[];
+  /**
+   * The network policy to enforce, compiled (sorted, typed entries). Set only for adapters whose
+   * `info.egress` can express it exactly and whose `setAt` is `create`; deleted for every other
+   * adapter. For a `limited` policy whose setup network is wider, this is the setup network:
+   * the router narrows it with `setNetwork` after setup.
+   */
+  compiledNetwork?: CompiledNetwork;
   /** The request's brokered secrets, normalized. Router-internal: adapters never get it. */
   secretBindings?: Binding[];
   /**

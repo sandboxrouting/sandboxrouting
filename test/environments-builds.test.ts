@@ -323,7 +323,7 @@ describe("preparation through the router", () => {
     // The process dies right after the provider made the artifact: nothing after it runs.
     a.onSnapshot = () => new Promise<void>(() => undefined);
     void dying.r.environments.prepare("py", { wait: true });
-    for (let i = 0; i < 200 && a.snapshots === 0; i++) await new Promise((ok) => setTimeout(ok, 10));
+    for (let i = 0; i < 200 && a.artifacts.size === 0; i++) await new Promise((ok) => setTimeout(ok, 10));
     expect(a.snapshots).toBe(1);
     expect(a.artifacts.size).toBe(1);
     const [stuck] = Object.values((await ledger.read()).environmentBuilds);
@@ -414,6 +414,39 @@ describe("preparation through the router", () => {
     const home = a.dirs.get(sbx.providerSandboxId)!;
     expect(await readFile(join(home, "moving/VERSION"), "utf8")).toBe("fetch-4\n");
     expect(await readFile(join(home, "pinned/VERSION"), "utf8")).toMatch(/^fetch-[12]\n$/);
+  });
+
+  it("network: the build box runs with the setup network; a box from the build gets the runtime one at create, nothing to narrow", async () => {
+    const a = await preparable("a");
+    const created: Parameters<ProviderAdapter["create"]>[0][] = [];
+    const nets: string[] = [];
+    const create = a.create.bind(a);
+    a.create = (spec, ctx) => (created.push(spec), create(spec, ctx));
+    a.setNetwork = async (_id, n) => void nets.push(`${n.mode} ${n.allow.map((e) => e.text).join(",")}`);
+    a.info = { ...a.info, egress: { control: "allowlist", match: ["host", "wildcard", "ip", "cidr4"], setAt: "create", liveUpdate: true, enforced: "outside" } };
+    const env: EnvironmentSpec = {
+      ...counted,
+      network: { mode: "limited", allow: ["pypi.org"] },
+      setup: { ...counted.setup!, network: { mode: "limited", allow: ["pypi.org", "files.pythonhosted.org"] } },
+    };
+    const { r } = routerWith([a], [env]);
+    expect((await r.environments.prepare("py", { wait: true })).builds[0]!.status).toBe("ready");
+    const allow = (s: (typeof created)[number]) => s.compiledNetwork?.allow.map((e) => e.text);
+    // The build box: the setup network for its whole life, never narrowed (nothing hands it over).
+    expect(created[0]!.prepared).toBeUndefined();
+    expect(allow(created[0]!)).toEqual(["files.pythonhosted.org", "pypi.org"]);
+    // The check box and a create: started from the artifact, with the runtime network at create.
+    const sbx = await r.create({ environment: "py" });
+    for (const s of created.slice(1)) {
+      expect(s.prepared).toBeDefined();
+      expect(allow(s)).toEqual(["pypi.org"]);
+    }
+    expect(nets).toEqual([]);
+    const rec = (await r.ledger.read()).sandboxes[sbx.id]!;
+    expect(rec.environment).toMatchObject({ start: "prepared", network: { mode: "limited", enforcement: "provider" } });
+    // The plan for a prepared start leaves the setup network out: setup won't run there.
+    const plan = await r.environments.plan("py");
+    expect(plan.providers[0]!.plan.network).toMatchObject({ mode: "limited", enforcement: "provider" });
   });
 
   it("a provider with only buildPrepared gets the recipe: base, Dockerfile, files and script, no variables", async () => {

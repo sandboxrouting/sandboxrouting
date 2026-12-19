@@ -3,6 +3,7 @@
 // orders the candidates that survive them. See docs/routing.md.
 
 import type { ProviderAdapter, ProviderContext, ProviderInfo, ResolvedSpec } from "../types.js";
+import type { EnvironmentPlanContext } from "../environments/types.js";
 import type { ProviderConfig, RouterConfig } from "../config.js";
 import type { LedgerData } from "../ledger.js";
 import type { FreeStatus } from "../metering.js";
@@ -176,4 +177,6 @@ export interface PolicyInput {
    * whether providers may inject natively. Absent: no broker, native allowed.
    */
   secretCaps?: { broker: boolean; nativeAllowed: boolean; noBroker?: string };
+  /** What the environment facets may know about the router (the router's proxy, declared egress). Absent: built from `secretCaps`. */
+  environmentCaps?: EnvironmentPlanContext;
 }

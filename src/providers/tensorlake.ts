@@ -9,7 +9,9 @@
 
 import { defineProvider, http, httpJson, HttpError } from "./util.js";
 import { ENV_FILE, envFileBody, pollMs, sleep, sse, withEnvFile } from "./rest-helpers.js";
+import { cidrs, hostNames } from "./egress.js";
 import type { ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 const base = (ctx: ProviderContext) => String(ctx.env["TENSORLAKE_API_URL"] ?? "https://api.tensorlake.ai").replace(/\/+$/, "");
 const auth = (ctx: ProviderContext) => ({ authorization: `Bearer ${ctx.env["TENSORLAKE_API_KEY"]}` });
@@ -18,10 +20,25 @@ const box = (ctx: ProviderContext, id: string, path = "") => `${base(ctx)}/sandb
 const proxy = (ctx: ProviderContext, id: string, path: string) =>
   `${String(ctx.env["TENSORLAKE_SANDBOX_URL"] ?? "https://{id}.sandbox.tensorlake.ai").replace("{id}", id).replace(/\/+$/, "")}/api/v1${path}`;
 
+interface WireNetwork {
+  allow_internet_access: boolean;
+  allow_out: string[];
+  deny_out: string[];
+}
+
 interface SandboxInfo {
   id: string;
   status: string;
   exposed_ports?: number[];
+  network?: WireNetwork | null;
+}
+
+/** The `network` field of create and update: deny_out wins over allow_out, and a non-empty allow_out denies the rest. */
+export function tensorlakeNetwork(n: CompiledNetwork): WireNetwork {
+  if (n.mode === "none") return { allow_internet_access: false, allow_out: [], deny_out: [] };
+  const deny_out = [...hostNames(n.deny), ...cidrs(n.deny, { v4: true })];
+  if (n.mode === "open") return { allow_internet_access: true, allow_out: [], deny_out };
+  return { allow_internet_access: true, allow_out: [...hostNames(n.allow), ...cidrs(n.allow, { v4: true })], deny_out };
 }
 
 export const tensorlakeProvider = defineProvider({
@@ -55,6 +72,19 @@ export const tensorlakeProvider = defineProvider({
     },
     surfaces: { rest: "https://api.tensorlake.ai", sdk: ["@tensorlakeai/tensorlake (npm)", "tensorlake (PyPI)"], cli: "tl sbx" },
     prepareVersion: "1",
+    // network {allow_internet_access, allow_out, deny_out}: names, IPv4 addresses and CIDRs, deny
+    // winning; replaced on a running sandbox in one atomic swap (PATCH /sandboxes/{id}).
+    egress: {
+      control: "allowlist",
+      match: ["host", "ip", "cidr4"],
+      denylist: ["host", "ip", "cidr4"],
+      denyWins: true,
+      setAt: "create",
+      liveUpdate: true,
+      enforced: "outside",
+      source: "https://docs.tensorlake.ai/sandboxes/networking",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -65,7 +95,13 @@ export const tensorlakeProvider = defineProvider({
     const r = await httpJson<{ sandbox_id: string; status: string }>(`${base(ctx)}/sandboxes`, {
       headers: auth(ctx),
       // A prepared environment restores the filesystem snapshot of its build box.
-      body: { ...(spec.prepared ? { snapshot_id: spec.prepared.ref } : { image: spec.nativeTemplate }), resources: { cpus, memory_mb }, timeout_secs: Math.max(1, Math.ceil(spec.timeoutSec)), wait: true },
+      body: {
+        ...(spec.prepared ? { snapshot_id: spec.prepared.ref } : { image: spec.nativeTemplate }),
+        resources: { cpus, memory_mb },
+        timeout_secs: Math.max(1, Math.ceil(spec.timeoutSec)),
+        wait: true,
+        ...(spec.compiledNetwork ? { network: tensorlakeNetwork(spec.compiledNetwork) } : {}),
+      },
       timeoutMs: 300_000,
     });
     if (r.status !== "running") {
@@ -128,6 +164,16 @@ export const tensorlakeProvider = defineProvider({
     const exposed_ports = [...new Set([...(cur.exposed_ports ?? []), port])];
     await http(box(ctx, id), { method: "PATCH", headers: auth(ctx), body: { exposed_ports, allow_unauthenticated_access: true } });
     return `https://${port}-${id}.sandbox.tensorlake.ai`;
+  },
+
+  async setNetwork(id, network, ctx) {
+    const want = tensorlakeNetwork(network);
+    await http(box(ctx, id), { method: "PATCH", headers: auth(ctx), body: { network: want } });
+    const got = (await httpJson<SandboxInfo>(box(ctx, id), { headers: auth(ctx) })).network;
+    const same = (a: string[] | undefined, b: string[]) => JSON.stringify([...(a ?? [])].sort()) === JSON.stringify([...b].sort());
+    if (!got || got.allow_internet_access !== want.allow_internet_access || !same(got.allow_out, want.allow_out) || !same(got.deny_out, want.deny_out)) {
+      throw new Error(`tensorlake sandbox ${id} didn't take the network policy`);
+    }
   },
 
   async kill(id, ctx) {

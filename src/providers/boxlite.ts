@@ -9,7 +9,9 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineProvider, loadSdk } from "./util.js";
+import { cidrs, hostNames } from "./egress.js";
 import type { ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 type BoxliteSdk = typeof import("@boxlite-ai/boxlite");
 type Runtime = ReturnType<BoxliteSdk["JsBoxlite"]["rest"]>;
@@ -37,6 +39,16 @@ async function get(id: string, ctx: ProviderContext): Promise<Box> {
   if (!box) throw Object.assign(new Error(`boxlite box ${id} not found`), { status: 404 });
   cache.set(id, box);
   return box;
+}
+
+/**
+ * The outbound spec of create and `box.network.updateOutbound`. Mode is always sent: an empty
+ * allowNet means unrestricted (a `limited` policy always has an entry; empty compiles to none).
+ */
+export function boxliteOutbound(n: CompiledNetwork): { mode: "enabled" | "disabled"; allowNet?: string[] } {
+  if (n.mode === "none") return { mode: "disabled" };
+  if (n.mode === "open") return { mode: "enabled" };
+  return { mode: "enabled", allowNet: [...hostNames(n.allow), ...cidrs(n.allow, { v4: true })] };
 }
 
 /** Drains one of BoxLite's pull streams (`next()` until null). */
@@ -68,6 +80,18 @@ export const boxliteProvider = defineProvider({
     },
     pricing: { vcpuSecondUsd: 0.0504 / 3600, gibSecondUsd: 0.0144 / 3600, defaultCpu: 1, defaultMemoryMiB: 1024, source: "https://docs.boxlite.ai/cloud/pricing" },
     surfaces: { rest: "https://api.boxlite.ai", sdk: ["@boxlite-ai/boxlite (npm)", "boxlite (PyPI)"], cli: "boxlite", mcp: "boxlite MCP server" },
+    // network.outbound: disabled, or enabled with allowNet (names, IPv4 and IPv4 CIDRs, no ports);
+    // replaced on a running box by box.network.updateOutbound.
+    egress: {
+      control: "allowlist",
+      match: ["host", "ip", "cidr4"],
+      setAt: "create",
+      liveUpdate: true,
+      enforced: "outside",
+      refused: { wildcard: "boxlite takes wildcard host names but doesn't say whether they match the apex or every depth" },
+      source: "https://github.com/boxlite-ai/boxlite",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -78,6 +102,7 @@ export const boxliteProvider = defineProvider({
       env: Object.entries(spec.env).map(([key, value]) => ({ key, value })),
       // Idle auto-stop would pause a box while the caller still holds it; keep it up until the deadline.
       autoStop: spec.timeoutSec,
+      ...(spec.compiledNetwork ? { network: { outbound: boxliteOutbound(spec.compiledNetwork) } } : {}),
     });
     const info = await box.info();
     cache.set(info.id, box);
@@ -94,6 +119,15 @@ export const boxliteProvider = defineProvider({
       execution.wait(),
     ]);
     return { stdout, stderr, exitCode: result.exitCode };
+  },
+
+  async setNetwork(id, network, ctx) {
+    const box = await get(id, ctx);
+    const want = boxliteOutbound(network);
+    await box.network.updateOutbound(want);
+    const got = (await box.info()).network?.outbound;
+    const same = got && got.mode === want.mode && (want.mode === "disabled" || JSON.stringify([...got.allowNet].sort()) === JSON.stringify([...(want.allowNet ?? [])].sort()));
+    if (!same) throw new Error(`boxlite box ${id} didn't take the network policy`);
   },
 
   async readFile(id, path, ctx) {

@@ -49,10 +49,14 @@ export {
 export { diffEnvironments, widenings, type FieldChange } from "./core/environments/diff.js";
 export { mergeEnvironment, narrows, type MergeResult } from "./core/environments/merge.js";
 export { environmentPlan, repoVia, isGitHub } from "./core/environments/plan.js";
-export { networkFacet } from "./core/environments/network.js";
+export { networkFacet, networkSteps, restricts, ROUTER_PROXY_UNAVAILABLE, DEFAULT_MIN_ENFORCEMENT, type NetworkSteps } from "./core/environments/network.js";
+export { compileNetwork, entryText, sameNetwork, METADATA_ENDPOINTS } from "./core/environments/compile.js";
+export { egressProblem, locksEgress } from "./core/environments/egress.js";
+export { NETWORK_PRESETS, expandPresets, presetTable, type NetworkPreset } from "./core/environments/presets.js";
+export { checkEnvironment, type CheckOptions, type CheckRow, type CheckResult, type ProviderCheck, type EnvironmentCheckReport } from "./core/environments/check.js";
 export { environmentSourceSchema, environmentStoredSchema, networkPolicySchema, ENVIRONMENT_NAME } from "./core/environments/schema.js";
 export { parseNetworkEntry, covers, type NetworkEntry } from "./core/environments/entries.js";
-export { BringUpError, fetchRepoArchive, type BringUpTransport, type BringUpOutcome } from "./core/environments/bringup.js";
+export { BringUpError, fetchRepoArchive, type BringUpTransport, type BringUpOutcome, type BringUpNetwork } from "./core/environments/bringup.js";
 export { buildStatus, transitionBuild, type BuildRecord, type BuildState, type BuildStatus, type BuildView, type BuildEvent } from "./core/environments/builds.js";
 export { pushArchive } from "./client/transfer.js";
 export { Sandbox } from "./core/sandbox.js";

@@ -2,8 +2,9 @@
 // before anyone gets it. Through the same handle every caller uses, so no adapter grows a setup
 // implementation. In order:
 //
-//   $HOME ─▶ repos (archive fetched by the router and pushed, or git clone in the box) ─▶ files
-//         ─▶ setup script (detached: setsid, log, exit file; polled with short execs) ─▶ ready
+//   network lock set after create (confirmed) ─▶ $HOME ─▶ repos (archive fetched by the router and
+//   pushed, or git clone in the box) ─▶ files ─▶ setup script (detached: setsid, log, exit file;
+//   polled with short execs) ─▶ ready ─▶ the setup network narrowed to the runtime one (confirmed)
 //
 // A failure says whose fault it is (BringUpError.fault): the environment's (the script exited
 // non-zero, ready never passed, a repository couldn't be fetched) or the infrastructure's (an exec
@@ -52,6 +53,17 @@ export interface BringUpOutcome {
   asRoot?: BringUpRecord["asRoot"];
 }
 
+/**
+ * The network steps of a bring-up (docs/environments-plan.md 6.6), each resolving once the
+ * provider confirms the policy (router.ts makes them from `ProviderAdapter.setNetwork`).
+ */
+export interface BringUpNetwork {
+  /** A provider that sets egress after create: locked before anything else runs in the box. */
+  afterCreate?: () => Promise<void>;
+  /** A setup network wider than the runtime one: narrowed after setup and the ready check. */
+  afterSetup?: () => Promise<void>;
+}
+
 export interface BringUpInput {
   sbx: SandboxHandle;
   /** The router id, for the scratch directory (/tmp/sbr-env/<id>). */
@@ -68,6 +80,7 @@ export interface BringUpInput {
    * repositories: each one's directory is emptied before it is fetched again.
    */
   replaceRepos?: boolean;
+  network?: BringUpNetwork;
 }
 
 /** How long a bring-up may take after the box is created: room for repos and files, the setup and the readiness check. */
@@ -114,6 +127,8 @@ async function steps(input: BringUpInput): Promise<BringUpOutcome> {
   const now = t.now ?? Date.now;
   const sleep = t.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const shortSec = Math.max(1, Math.min(30, info.maxExecSec ?? 30));
+  // First: nothing runs in the box until a lock set after create is in force.
+  await input.network?.afterCreate?.();
 
   const homeR = await sbx.commands.run(`printf '%s' "$HOME"`, { timeoutSec: shortSec });
   const home = homeR.stdout.trim();
@@ -265,6 +280,8 @@ async function steps(input: BringUpInput): Promise<BringUpOutcome> {
     }
     out.readyMs = Math.max(0, now() - started);
   }
+  // Last: the box is handed over with the runtime network, never the setup one.
+  await input.network?.afterSetup?.();
   return out;
 }
 

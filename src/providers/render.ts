@@ -9,7 +9,9 @@
 
 import { defineProvider, http, httpJson, HttpError } from "./util.js";
 import { inline, pollMs, sbrName, sleep, sse } from "./rest-helpers.js";
+import { hostNames } from "./egress.js";
 import type { ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 const base = (ctx: ProviderContext) => String(ctx.env["RENDER_API_URL"] ?? "https://api.render.com/v1").replace(/\/+$/, "");
 const auth = (ctx: ProviderContext) => ({ authorization: `Bearer ${ctx.env["RENDER_API_KEY"]}` });
@@ -36,6 +38,13 @@ interface RenderSnapshot {
 export function renderPlan(cpu: number, memoryMiB: number): { plan: string; cpu: number; memoryMiB: number } {
   const plans = [1, 2, 4, 8].map((c) => ({ plan: `${c}c-${c * 2}g`, cpu: c, memoryMiB: c * 2048 }));
   return plans.find((p) => p.cpu >= cpu && p.memoryMiB >= memoryMiB) ?? plans[plans.length - 1]!;
+}
+
+/** The create call's `networkPolicy`. */
+export function renderNetworkPolicy(n: CompiledNetwork): { type: string; rules?: { domain: string; protocol: "https" }[] } {
+  if (n.mode === "none") return { type: "deny-all" };
+  if (n.mode === "open") return { type: "allow-all" };
+  return { type: "allow-list", rules: hostNames(n.allow).map((domain) => ({ domain, protocol: "https" })) };
 }
 
 interface Sandbox {
@@ -72,6 +81,17 @@ export const renderProvider = defineProvider({
     pricing: { vcpuSecondUsd: 0.12 / 3600, gibSecondUsd: 0.019 / 3600, defaultCpu: 1, defaultMemoryMiB: 2048, billing: "active-cpu", source: "https://render.com/pricing" },
     surfaces: { rest: "https://api.render.com/v1", sdk: ["@renderinc/sdk (npm)", "render (PyPI)"], cli: "render sandboxes" },
     prepareVersion: "1",
+    // networkPolicy deny-all, or allow-list: exact host names over HTTPS, everything else blocked.
+    egress: {
+      control: "allowlist",
+      match: ["host"],
+      hostPorts: [443],
+      setAt: "create",
+      enforced: "outside",
+      refused: { wildcard: "render's wildcards are leftmost-label only, and it doesn't say how deep they match" },
+      source: "https://render.com/docs/sandboxes-creating",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -91,8 +111,9 @@ export const renderProvider = defineProvider({
         // A build is Render's imported OCI image; a template names one.
         buildName: prepared ? undefined : spec.nativeTemplate,
         // A prepared environment starts from its build box's snapshot, which would hand down that
-        // box's network policy: the box's own is always given (open, the only one honoured yet).
-        ...(prepared ? { snapshotId: prepared.id, networkPolicy: { type: "allow-all" } } : {}),
+        // box's network policy: the box's own is always given (open when the spec has none).
+        ...(prepared ? { snapshotId: prepared.id, networkPolicy: spec.compiledNetwork ? renderNetworkPolicy(spec.compiledNetwork) : { type: "allow-all" } } : {}),
+        ...(!prepared && spec.compiledNetwork ? { networkPolicy: renderNetworkPolicy(spec.compiledNetwork) } : {}),
       },
     });
     try {

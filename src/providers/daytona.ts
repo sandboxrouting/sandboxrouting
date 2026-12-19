@@ -17,6 +17,7 @@ const WAIT_SEC = 60;
 interface SandboxDto {
   id: string;
   state?: string;
+  networkBlockAll?: boolean;
   errorReason?: string;
   toolboxProxyUrl?: string;
 }
@@ -107,6 +108,18 @@ export const daytonaProvider = defineProvider({
     },
     surfaces: { rest: "https://app.daytona.io/api", sdk: ["@daytona/sdk (npm)", "daytona (PyPI)"], cli: "daytona", mcp: "daytona mcp start" },
     prepareVersion: "1",
+    // networkBlockAll cuts a sandbox off; networkAllowList / domainAllowList allow a list, but its
+    // own services and package registries stay reachable beside it, so `limited` isn't exact.
+    egress: {
+      control: "allowlist",
+      match: ["host", "wildcard", "cidr4"],
+      setAt: "create",
+      liveUpdate: true,
+      enforced: "outside",
+      inexact: { limited: "daytona keeps its own services and package registries reachable beside an allowlist, so it would allow more than the policy" },
+      source: "https://www.daytona.io/docs/en/network-limits",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -128,12 +141,21 @@ export const daytonaProvider = defineProvider({
         autoStopInterval: 0,
         // Ephemeral: deleted as soon as it stops.
         autoDeleteInterval: 0,
+        // Only `none` is ever handed over (info.egress).
+        networkBlockAll: spec.compiledNetwork?.mode === "none" ? true : undefined,
       },
       timeoutMs: WAIT_SEC * 1000,
     });
     await toolbox(dto.id, ctx, dto);
     await waitFor(dto.id, ctx, ["started"], dto);
     return { providerSandboxId: dto.id };
+  },
+
+  async setNetwork(id, network, ctx) {
+    if (network.mode !== "none") throw new Error(`daytona can only cut a sandbox off, not apply a ${network.mode} policy`);
+    await api(ctx, `/sandbox/${encodeURIComponent(id)}/network-settings`, { method: "PUT", body: { networkBlockAll: true } });
+    const s = await api<SandboxDto>(ctx, `/sandbox/${encodeURIComponent(id)}`);
+    if (s.networkBlockAll !== true) throw new Error(`daytona sandbox ${id} still has network access after blocking it`);
   },
 
   async exec(id, command, o, ctx) {

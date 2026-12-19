@@ -8,7 +8,9 @@
 
 import { defineProvider, httpJson, HttpError } from "./util.js";
 import { inline, pollMs, sleep } from "./rest-helpers.js";
+import { cidrs, hostNames } from "./egress.js";
 import type { ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 /** Where the SDK starts every box's working directory; relative file paths resolve against it. */
 const WORKSPACE = "/workspace/home";
@@ -26,6 +28,14 @@ const box = (id: string) => `/v2/box/${id}`;
 const resolve = (path: string) => (path.startsWith("/") ? path : `${WORKSPACE}/${path}`);
 
 const RUNTIMES = ["node", "python", "golang", "ruby", "rust", "node-alpine", "python-alpine", "golang-alpine", "ruby-alpine", "rust-alpine"] as const;
+
+/** The create call's `network_policy` (the SDK's serializeNetworkPolicy wire shape). */
+export function upstashNetworkPolicy(n: CompiledNetwork): Record<string, unknown> | undefined {
+  if (n.mode === "none") return { mode: "deny-all" };
+  if (n.mode === "open") return undefined;
+  const denied = cidrs(n.deny, { v4: true });
+  return { mode: "custom", allowed_domains: hostNames(n.allow), allowed_cidrs: cidrs(n.allow, { v4: true }), ...(denied.length ? { denied_cidrs: denied } : {}) };
+}
 
 interface ExecResponse {
   output?: string;
@@ -54,21 +64,42 @@ export const upstashProvider = defineProvider({
     pricing: { vcpuSecondUsd: 0.05 / 3600, gibSecondUsd: 0, defaultCpu: 2, defaultMemoryMiB: 4096, billing: "active-cpu", source: "https://upstash.com/docs/box/overall/pricing" },
     surfaces: { rest: "https://us-east-1.box.upstash.com", sdk: ["@upstash/box (npm)", "upstash-box (PyPI)"], cli: "@upstash/box-cli" },
     prepareVersion: "1",
+    // deny-all, or custom: allowed domains (`*.x` any depth, not the apex) and CIDRs, denied CIDRs
+    // winning. Private ranges are always blocked. An ephemeral box can't change it later.
+    egress: {
+      control: "allowlist",
+      match: ["host", "wildcard", "ip", "cidr4"],
+      denylist: ["ip", "cidr4"],
+      denyWins: true,
+      openDeny: false,
+      setAt: "create",
+      enforced: "outside",
+      blocksPrivate: true,
+      source: "https://upstash.com/docs/box/overall/network-policy",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
     // A template names a runtime here; an OCI image can't be used.
     const runtime = (RUNTIMES as readonly string[]).includes(spec.nativeTemplate ?? "") ? spec.nativeTemplate : "python";
     const size = spec.cpu > 4 ? "large" : spec.cpu > 2 ? "medium" : "small";
+    const policy = spec.compiledNetwork && upstashNetworkPolicy(spec.compiledNetwork);
     // An ephemeral box answers ready: unlike a regular box there is no "creating" state to poll.
     // A prepared environment restores the snapshot of its build box (`EphemeralBox.fromSnapshot`).
     // A restored box inherits no network policy, and an ephemeral box's policy can't be changed
-    // once it runs, so it is given here, every time: open (the only policy honoured so far).
+    // once it runs, so it is given here, every time: the runtime policy, else open.
     const created = await api<{ id: string }>(ctx, spec.prepared ? "/v2/box/from-snapshot" : "/v2/box", {
       method: "POST",
-      body: spec.prepared
-        ? { snapshot_id: spec.prepared.ref, ephemeral: true, size, ttl: Math.min(259_200, spec.timeoutSec), runtime, env_vars: spec.env, network_policy: { mode: "allow-all" } }
-        : { ephemeral: true, size, ttl: Math.min(259_200, spec.timeoutSec), runtime, env_vars: spec.env },
+      body: {
+        ...(spec.prepared ? { snapshot_id: spec.prepared.ref } : {}),
+        ephemeral: true,
+        size,
+        ttl: Math.min(259_200, spec.timeoutSec),
+        runtime,
+        env_vars: spec.env,
+        ...(policy ? { network_policy: policy } : spec.prepared ? { network_policy: { mode: "allow-all" } } : {}),
+      },
     });
     return { providerSandboxId: created.id, cpu: size === "small" ? 2 : size === "medium" ? 4 : 8 };
   },

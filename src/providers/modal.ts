@@ -3,6 +3,8 @@
 
 import { defineProvider, loadSdk } from "./util.js";
 import type { ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
+import { cidrs, hostNames } from "./egress.js";
 
 type ModalSdk = typeof import("modal");
 type MClient = InstanceType<ModalSdk["ModalClient"]>;
@@ -27,6 +29,17 @@ async function get(id: string, ctx: ProviderContext): Promise<MSandbox> {
 }
 
 const appName = (ctx: ProviderContext) => String(ctx.options["app"] ?? "sandboxrouting");
+
+/**
+ * A compiled network policy as Modal's sandbox fields: `none` blocks the network; `limited` is an
+ * allowlist of domains and CIDRs (an empty list blocks that dimension). Sent explicitly, so a box
+ * never starts open by omission. Open policies send nothing (Modal has no deny list).
+ */
+export function modalNetwork(n: CompiledNetwork): { blockNetwork?: boolean; outboundDomainAllowlist?: string[]; outboundCidrAllowlist?: string[] } {
+  if (n.mode === "none") return { blockNetwork: true };
+  if (n.mode === "open") return {};
+  return { outboundDomainAllowlist: hostNames(n.allow), outboundCidrAllowlist: cidrs(n.allow, { v4: true }) };
+}
 
 export const modalProvider = defineProvider({
   info: {
@@ -56,6 +69,19 @@ export const modalProvider = defineProvider({
     },
     surfaces: { sdk: ["modal (npm)", "modal (PyPI)"], cli: "modal" },
     prepareVersion: "1",
+    // blockNetwork / outboundDomainAllowlist / outboundCidrAllowlist on create (modal 0.11), and
+    // Sandbox.updateNetworkPolicy on a running one. The domain list has no ports; enforced outside
+    // the gVisor sandbox.
+    egress: {
+      control: "allowlist",
+      match: ["host", "ip", "cidr4"],
+      setAt: "create",
+      liveUpdate: true,
+      enforced: "outside",
+      refused: { wildcard: "modal's *. domain wildcards aren't documented to exclude the apex" },
+      source: "https://modal.com/docs/guide/sandbox-networking (npm modal 0.11.1 SandboxCreateParams, SandboxUpdateNetworkPolicyParams)",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -75,6 +101,7 @@ export const modalProvider = defineProvider({
       env: spec.env,
       encryptedPorts: ports.length ? ports : undefined,
       regions: spec.region ? [spec.region] : undefined,
+      ...(spec.compiledNetwork ? modalNetwork(spec.compiledNetwork) : {}),
     });
     await sbx.setTags(spec.metadata).catch(() => undefined);
     cache.set(sbx.sandboxId, sbx);
@@ -113,6 +140,13 @@ export const modalProvider = defineProvider({
     const t = tunnels[port];
     if (!t) throw new Error(`port ${port} is not exposed; set providers.modal.options.ports`);
     return t.url;
+  },
+
+  async setNetwork(id, n, ctx) {
+    // Both dimensions, always: an empty list blocks that dimension. Open has no exact form (no deny list).
+    if (n.mode === "open") throw new Error("modal can't reopen a sandbox's network exactly");
+    const m = modalNetwork(n);
+    await (await get(id, ctx)).updateNetworkPolicy({ outboundDomainAllowlist: m.outboundDomainAllowlist ?? [], outboundCidrAllowlist: m.outboundCidrAllowlist ?? [] });
   },
 
   async kill(id, ctx) {

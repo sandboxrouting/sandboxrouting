@@ -33,15 +33,15 @@ describe("environmentPlan facets", () => {
     expect(environmentPlan(base({ environment: applied("py") }), c)).toMatchObject({ start: { via: "default" }, network: { mode: "open", enforcement: "none" }, env: { via: "create" } });
   });
 
-  it("network: open is fine everywhere; limited, none and deny lists aren't enforced yet", () => {
+  it("network: open is fine everywhere; limited, none and deny lists need a provider that can enforce them", () => {
     expect(environmentPlan(base({ environment: applied("py"), network: { mode: "open" } }), a).problem).toBeUndefined();
     expect(environmentPlan(base({ environment: applied("py"), network: { mode: "limited", allow: ["x.example.com"] } }), a).problem).toBe(
-      'environment py: network "limited": network policies are not enforced yet',
+      'environment py: network "limited": alpha can\'t limit egress',
     );
     expect(environmentPlan(base({ environment: applied("py"), network: { mode: "none" } }), a).problem).toMatch(/network "none"/);
     expect(environmentPlan(base({ environment: applied("py"), network: { mode: "open", deny: ["x.example.com"] } }), a).problem).toMatch(/deny list/);
     // A request's own network, with no environment: the same verdict, without the prefix.
-    expect(environmentPlan(base({ network: { mode: "none" } }), a).problem).toBe('network "none": network policies are not enforced yet');
+    expect(environmentPlan(base({ network: { mode: "none" } }), a).problem).toBe('network "none": alpha can\'t limit egress');
   });
 
   it("setup: detached where the provider keeps detached processes; else it must fit one command", () => {
@@ -77,7 +77,11 @@ describe("routing with an environment", () => {
     expect(skips(plan)).toEqual({ beta: "environment py: setup may run 900s, over beta's 30s per command, and it can't keep a detached process" });
     const ld = await router.plan({ environment: "locked-down" });
     expect(ld.ordered).toEqual([]);
-    expect(new Set(Object.values(skips(ld)))).toEqual(new Set(['environment locked-down: network "limited": network policies are not enforced yet']));
+    expect(skips(ld)).toEqual({
+      alpha: 'environment locked-down: network "limited": alpha can\'t limit egress',
+      beta: 'environment locked-down: network "limited": beta can\'t limit egress',
+      gamma: 'environment locked-down: network "limited": gamma can\'t limit egress',
+    });
   });
 
   it("the merged fields route like any request: providers, image, isolation", async () => {

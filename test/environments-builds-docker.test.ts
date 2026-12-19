@@ -93,6 +93,27 @@ describe.skipIf(!dockerUp)("preparation on Docker (real containers)", () => {
     expect((await r2.ledger.read()).environmentBuilds).toEqual({});
   }, 180_000);
 
+  it("with a network policy: the image keeps none of the build box's proxy variables or network; a box from it gets its own", async () => {
+    const env: EnvironmentSpec = { name: `net-${tag}`, image: IMAGE, network: { mode: "none" }, setup: { script: "echo ok > /root/done" } };
+    const { r } = routerFor([env]);
+    const build = (await r.environments.prepare(env.name, { wait: true })).builds[0]!;
+    if (build.ref) made.add(build.ref);
+    expect(build).toMatchObject({ status: "ready", usable: true });
+    expect(docker("image", "inspect", "-f", "{{json .Config.Env}}", build.ref!)).not.toContain("sbr-egress");
+    expect(docker("image", "inspect", "-f", '{{index .Config.Labels "sandboxrouting.net"}}', build.ref!)).toBe("");
+
+    const sbx = await r.create({ environment: env.name });
+    try {
+      expect((await r.ledger.read()).sandboxes[sbx.id]!.environment).toMatchObject({ start: "prepared", network: { mode: "none", enforcement: "router" } });
+      expect((await sbx.commands.run("cat /root/done")).stdout).toBe("ok\n");
+      // Its own internal network, as any box with a policy.
+      expect(docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", sbx.providerSandboxId)).toMatch(/^sbr-net-/);
+      expect(docker("inspect", "-f", '{{index .Config.Labels "sandboxrouting.net"}}', sbx.providerSandboxId)).toMatch(/^sbr-net-/);
+    } finally {
+      await sbx.kill();
+    }
+  }, 180_000);
+
   it("a setup script that writes the marker to a file fails the build, and leaves no image", async () => {
     const env: EnvironmentSpec = { name: `leak-${tag}`, image: IMAGE, env: { API_TOKEN: "tok-123456" }, setup: { script: "printenv > /etc/build-env" } };
     const { r } = routerFor([env]);

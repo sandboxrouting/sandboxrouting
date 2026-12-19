@@ -1136,10 +1136,10 @@ N providers" with a number we measured.
 | --- | --- |
 | 0. Research | not started |
 | 1. Model and setup on create | done: core, and every surface (CLI, REST routes, MCP tools, remote client, GitHub Action) |
-| 2. Network, provider-enforced | not started |
+| 2. Network, provider-enforced | built (wave 1); live `check` on cloud providers not yet run |
 | 3. Network through the router's proxy | not started (shares brokered secrets phase 4) |
-| 4. Preparation | not started |
-| 5. Hosted and dashboard | built (see below); build rows and the ledger mapping wait for phase 4 |
+| 4. Preparation | built: docker for real, the other adapters against mocked wire or SDK; live cloud builds not yet run |
+| 5. Hosted and dashboard | built (see below); build rows and the ledger mapping not yet done |
 | 6. The rest | GitHub Action `environment` input, drafts with `propose_environment_change` and `sbr environment promote` done; the rest not started |
 | 7. Hardening | not started |
 
@@ -1182,8 +1182,58 @@ Phase 1 core, as built (the recommended default of every decision in section 13;
   morph, quave, saas-sandbox, together and vers; the router adds the create's variables to every
   command there (resolved values in memory, `SandboxRecord.execEnv` unresolved, dropped when the
   record ends), and the plan's `env` facet is `per-exec`.
-- Not yet: presets data, network enforcement (phases 2 and 3), preparation (phase 4), `git` clones
-  with `auth`, archives from hosts other than GitHub.
+- Not yet: `git` clones with `auth`, archives from hosts other than GitHub (presets data, network
+  enforcement and preparation came with phases 2 and 4, below; the router's proxy is phase 3).
+
+Phase 2, as built:
+
+- `presets.ts` (`NETWORK_PRESETS` with source and checked dates; config `environments.networkPresets`
+  adds or replaces; presets expand into `allow` at merge, so `narrows` compares hosts), `compile.ts`
+  (`compileNetwork`: typed, sorted, de-duplicated, covered entries dropped, the metadata endpoints
+  always denied, `limited` with nothing allowed is `none`), `egress.ts` (`egressProblem`: the
+  exact-or-skip reasons; `locksEgress`, which derives `egressLock` from `info.egress`),
+  `network.ts` (`networkFacet`, `networkSteps`), `check.ts` (`checkEnvironment`).
+- `ProviderInfo.egress` (`ProviderEgress`, with `source` and `checked`), `ProviderAdapter.setNetwork`,
+  `ResolvedSpec.compiledNetwork` (set in `resolveFor` only when the facet accepted the provider
+  natively and `setAt` is `create`; deleted otherwise). Config `providers.<id>.network.declared`.
+- The router-proxy path is behind one flag: `SandboxRouter.routerProxy()` answers
+  `{available: false, reason: ROUTER_PROXY_UNAVAILABLE}`; phase 3 makes it `{available: true}`, and
+  `EnvironmentPlanContext.routerProxy` carries it to the facet.
+- Bring-up: `afterCreate` (applied and confirmed before files, repositories and setup; failure is
+  the provider's) and `afterSetup` (the runtime policy, after setup and the ready check); a box with
+  nothing else to bring up still gets its after-create lock before `create` returns.
+- Adapters: docker (internal network; `limited` and `open`+`deny` through an egress proxy container;
+  live updates), e2b (not its clones), vercel, modal, daytona (`none` only), upstash, tensorlake,
+  render, digitalocean (addresses only), sprites (after create), koyeb (CIDRs and `none`),
+  freestyle (CIDRs and `none`), agent37, boxlite, tenki; azure-sandboxes declares why it takes
+  nothing yet. Runloop and Northflank were not in this wave.
+- CLI `sbr environment check <ref> [--provider]... [--json]`; SDK `router.environments.check`.
+- Not yet: live `check` runs on cloud providers, the external canary (DNS leaks), REST and MCP
+  surfaces for `check`.
+
+Phase 4, as built:
+
+- `builds.ts`: one transition function for queued → building → ready → retired → gone (leases like
+  jobs, backoff, `maxBuildAttempts`), stored in `LedgerData.environmentBuilds` keyed
+  `<env>@<hash>/<provider>`; stale and usable derived on read; the cache key (with
+  `ProviderInfo.prepareVersion`); artifact names `sbr-<env>-<hash12>`.
+- Router: box-then-snapshot builds (`snapshotForReuse`; metered, labelled
+  `sandboxrouting.purpose=prepare`, free-first) or declarative `buildPrepared`; a build box gets
+  every variable per exec, never at create, and runs with the environment's setup network; the
+  secret-baking check on the artifact's first boot (a verify box); a create starts from a usable
+  build (`ResolvedSpec.prepared`, chosen and marked used in the reservation write) and skips setup;
+  lazy builds; `runBuilds`; the sweep retires, deletes, re-queues lapsed leases and deletes orphans
+  (`listPrepared`, `deletePrepared`).
+- With phase 2: a box started from a prepared build gets the runtime network explicitly at create
+  (`compiledNetwork`) and never relies on what the artifact was built with; it has no setup network
+  to narrow, but a lock set after create is still applied and confirmed before bring-up goes on.
+  Docker's committed image drops the build box's proxy variables and network label.
+- Adapters: docker (`docker commit`, real), e2b, daytona, morph, freestyle, together, vercel,
+  blaxel, koyeb, tensorlake, upstash, render, modal (mocked wire or SDK).
+- Routing: a prepared provider goes first in its lane; fastest and balanced add measured setup time.
+- SDK `environments.prepare/builds/runBuilds`, CLI `sbr environment prepare|builds`, REST builds and
+  prepare routes (not stable); `sbr serve` is lazy and runs builds every 30 s.
+- Not yet: live builds on cloud providers, build history in the dashboard.
 
 Phase 5, as built:
 

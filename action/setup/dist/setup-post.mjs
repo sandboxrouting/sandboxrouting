@@ -186,6 +186,7 @@ var RemoteRouter = class {
         await this.pause(attempt, res.headers.get("retry-after"));
         continue;
       }
+      if (res.status === 404 && call.goneOnRetry && attempt > 1) return res;
       if (!res.ok) throw await errorFrom(res);
       return res;
     }
@@ -245,6 +246,55 @@ var RemoteRouter = class {
   async move(id, opts = {}) {
     const view = await this.json({ method: "POST", path: `/sandboxes/${encodeURIComponent(id)}/move`, body: opts, retry: "never" });
     return this.handle(view, view.route ?? [], false);
+  }
+  /** The server decides whether a switch may widen (environments.restWrites); `mayWiden: false` asks it not to. */
+  switchNetwork(id, target, opts = {}) {
+    const body = typeof target === "string" ? { environment: target } : target;
+    return this.json({ method: "POST", path: `/sandboxes/${encodeURIComponent(id)}/network`, body: { ...body, ...opts.mayWiden === false ? { widen: false } : {} }, retry: "never" });
+  }
+  /**
+   * Named environments on the server: definitions, versions and per-provider plans. Writes need
+   * the server to take them (config `environments.restWrites`); a create names one with
+   * `create({ environment: "name" })`.
+   */
+  get environments() {
+    const path = (name) => `/environments/${encodeURIComponent(name)}`;
+    return {
+      list: () => this.json({ method: "GET", path: "/environments", retry: "safe" }),
+      get: async (ref) => {
+        const at = ref.indexOf("@");
+        const name = at < 0 ? ref : ref.slice(0, at);
+        const query = at < 0 ? "" : `?version=${encodeURIComponent(ref.slice(at + 1))}`;
+        try {
+          return await this.json({ method: "GET", path: `${path(name)}${query}`, retry: "safe" });
+        } catch (err) {
+          if (err instanceof SandboxRouterError && err.kind === "not_found") return void 0;
+          throw err;
+        }
+      },
+      plan: (name, spec) => this.json({ method: "POST", path: `${path(name)}/plan`, body: spec === void 0 ? {} : { spec }, retry: "safe" }),
+      // Not retried: a retry of a save that landed would answer 409 against its own version.
+      save: (name, spec, opts) => this.json({ method: "PUT", path: path(name), body: { spec, baseVersion: opts.baseVersion }, retry: "never" }),
+      delete: async (name, opts = {}) => {
+        try {
+          await this.request({ method: "DELETE", path: `${path(name)}${opts.baseVersion ? `?baseVersion=${encodeURIComponent(opts.baseVersion)}` : ""}`, retry: "safe", goneOnRetry: true });
+          return true;
+        } catch (err) {
+          if (err instanceof SandboxRouterError && err.kind === "not_found") return false;
+          throw err;
+        }
+      },
+      draft: async (name) => {
+        try {
+          return await this.json({ method: "GET", path: `${path(name)}/draft`, retry: "safe" });
+        } catch (err) {
+          if (err instanceof SandboxRouterError && err.kind === "not_found") return void 0;
+          throw err;
+        }
+      },
+      // Not retried: a retry of a promote that landed would find no draft (404).
+      promote: (name, opts = {}) => this.json({ method: "POST", path: `${path(name)}/promote`, body: opts.draft === void 0 ? {} : { draft: opts.draft }, retry: "never" })
+    };
   }
   /** Reconciles the server's ledger with its providers. */
   sweep() {

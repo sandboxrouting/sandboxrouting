@@ -60,7 +60,7 @@ export { parseNetworkEntry, covers, type NetworkEntry } from "./core/environment
 export { BringUpError, fetchRepoArchive, type BringUpTransport, type BringUpOutcome, type BringUpNetwork } from "./core/environments/bringup.js";
 export { buildStatus, transitionBuild, type BuildRecord, type BuildState, type BuildStatus, type BuildView, type BuildEvent } from "./core/environments/builds.js";
 export { widerNetwork } from "./core/environments/switch.js";
-export { imageBuilderTarget, imageBuildProblem, imageTag, canUseImage, IMAGE_TARGET, type ImageBuilderOptions } from "./core/environments/image.js";
+export { imageBuilderTarget, imageBuildProblem, imageTag, canUseImage, deleteFromRegistry, parseImageRef, IMAGE_TARGET, type ImageBuilderOptions } from "./core/environments/image.js";
 export { importFromRepo, REPO_DEFINITION } from "./core/environments/import.js";
 export { pushArchive } from "./client/transfer.js";
 export { Sandbox } from "./core/sandbox.js";

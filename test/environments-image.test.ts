@@ -4,10 +4,14 @@
 // build of their own. A fake `docker` first (what is run, what is pushed), then real Docker with a
 // local image and no registry.
 
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   defineProvider,
+  deleteFromRegistry,
   dockerProvider,
   IMAGE_TARGET,
   imageBuilderTarget,
@@ -15,6 +19,7 @@ import {
   imageTag,
   MemoryEnvironmentStore,
   MemoryLedger,
+  parseImageRef,
   SandboxRouter,
   type EnvironmentSpec,
   type ExecResult,
@@ -41,7 +46,13 @@ function fakeDocker(o: { fail?: RegExp } = {}) {
     if (args[0] === "rmi") images.delete(args[2]!);
     return { stdout: "", stderr: "", exitCode: 0 };
   };
-  return { runs, images, run };
+  // The registry: nothing pushed is found there (deletion has its own tests below).
+  const fetched: string[] = [];
+  const fetch = (async (url: string | URL, init?: RequestInit) => {
+    fetched.push(`${init?.method ?? "GET"} ${String(url)}`);
+    return new Response(null, { status: 404 });
+  }) as typeof globalThis.fetch;
+  return { runs, images, run, fetch, fetched };
 }
 
 function customImageProvider(id: string, o: { prepares?: boolean } = {}) {
@@ -118,7 +129,7 @@ describe("the image tier's rules", () => {
     await expect(local.buildPrepared!({ ...req, setupNetwork: { mode: "limited", allow: ["pypi.org"] } }, { env: {}, options: {} })).rejects.toThrow(/can't enforce/);
 
     const p = fakeDocker();
-    const pushed = imageBuilderTarget({ via: "docker", registry: "reg.example/envs" }, p.run);
+    const pushed = imageBuilderTarget({ via: "docker", registry: "reg.example/envs" }, p.run, p.fetch);
     expect((await pushed.buildPrepared!(req, { env: {}, options: {} })).ref).toBe("reg.example/envs/sbr-py:0123456789ab");
     expect(p.runs.map((r) => r[0])).toEqual(["build", "image", "push"]);
     expect(p.runs[0]!.slice(0, 3)).toEqual(["build", "--network", "default"]);
@@ -134,7 +145,7 @@ describe("image builds in the builds lifecycle", () => {
   it("prepare queues an oci-image build; a customImage provider without builds of its own starts from it, setup skipped", async () => {
     const d = fakeDocker();
     const p = customImageProvider("p");
-    const r = router([p.adapter], imageBuilderTarget({ via: "docker", registry: "reg.example/envs" }, d.run), [PY], "reg.example/envs");
+    const r = router([p.adapter], imageBuilderTarget({ via: "docker", registry: "reg.example/envs" }, d.run, d.fetch), [PY], "reg.example/envs");
     const report = await r.environments.prepare("py", { wait: true });
     expect(report.skipped).toEqual([]);
     expect(report.builds).toHaveLength(1);
@@ -172,7 +183,7 @@ describe("image builds in the builds lifecycle", () => {
   it("skips environments it can't build, with the reason; the tier off says so", async () => {
     const d = fakeDocker();
     const p = customImageProvider("p");
-    const r = router([p.adapter], imageBuilderTarget({ via: "docker", registry: "reg.example/x" }, d.run), [
+    const r = router([p.adapter], imageBuilderTarget({ via: "docker", registry: "reg.example/x" }, d.run, d.fetch), [
       { name: "repo", image: "alpine:3.20", repos: [{ url: "https://github.com/a/b", via: "git" }], setup: { script: "true" } },
       { name: "lim", image: "alpine:3.20", network: { mode: "limited", allow: ["pypi.org"], minEnforcement: "advisory" }, setup: { script: "true" } },
     ], "reg.example/x");
@@ -191,7 +202,7 @@ describe("image builds in the builds lifecycle", () => {
       ledger: new MemoryLedger(),
       env: {},
       environments: store,
-      imageBuilder: imageBuilderTarget({ via: "docker", registry: "reg.example/envs" }, d.run),
+      imageBuilder: imageBuilderTarget({ via: "docker", registry: "reg.example/envs" }, d.run, d.fetch),
       now: () => now,
       config: { environments: { retireAfterSec: 60, imageBuilder: { via: "docker", registry: "reg.example/envs" } }, providers: { p: { freeTier: { kind: "unlimited" } } } },
     });
@@ -211,6 +222,8 @@ describe("image builds in the builds lifecycle", () => {
     expect(removed).toEqual(expect.arrayContaining([first.ref, `reg.example/envs/sbr-py:aaaaaaaaaaaa-${id}`]));
     expect(removed).not.toContain("reg.example/envs/sbr-py:bbbbbbbbbbbb-0000ffff");
     expect(removed).not.toContain("reg.example/envs/sbr-py:cccccccccccc");
+    // The pushed copy was looked for in the registry too (this one answers 404: already gone).
+    expect(d.fetched).toContain(`HEAD https://reg.example/v2/envs/sbr-py/manifests/${first.ref!.split(":").pop()}`);
     // The sweep ran the queued... nothing: the new version's image is built only when asked or lazily.
     expect(after.every((x) => x.status !== "retired")).toBe(true);
   });
@@ -220,13 +233,98 @@ describe("image builds in the builds lifecycle", () => {
     const p = customImageProvider("p");
     // Files only: the fake box runs no setup script, but files make it worth an image too.
     const files: EnvironmentSpec = { name: "py", image: "python:3.12-slim", files: { "conf.txt": { content: "x=1\n" } } };
-    const r = router([p.adapter], imageBuilderTarget({ via: "docker", registry: "reg.example/envs" }, d.run), [files], "reg.example/envs");
+    const r = router([p.adapter], imageBuilderTarget({ via: "docker", registry: "reg.example/envs" }, d.run, d.fetch), [files], "reg.example/envs");
     r.setPrepareDefault("lazy");
     await r.create({ environment: "py" });
     expect((await r.environments.builds("py")).map((b) => [b.provider, b.status])).toEqual([[IMAGE_TARGET, "queued"]]);
     await r.environments.runBuilds();
     await r.create({ environment: "py" });
     expect(p.images.at(-1)).toMatch(/^reg\.example\/envs\/sbr-py:/);
+  });
+});
+
+/** A registry in memory: tags to digests, deletion on or off, optionally behind a login. */
+function fakeRegistry(o: { tags: Record<string, string>; deletes?: boolean; auth?: "basic" | "bearer" }) {
+  const tags = { ...o.tags };
+  const calls: string[] = [];
+  const fetch = (async (input: string | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? "GET";
+    const auth = new Headers(init?.headers).get("authorization");
+    calls.push(`${method} ${url.pathname}${auth ? ` (${auth.split(" ")[0]})` : ""}`);
+    if (url.pathname === "/token") return auth === "Basic dTpw" ? Response.json({ token: "tok" }) : new Response(null, { status: 401 });
+    if (o.auth === "basic" && auth !== "Basic dTpw") return new Response(null, { status: 401, headers: { "www-authenticate": 'Basic realm="r"' } });
+    if (o.auth === "bearer" && auth !== "Bearer tok") return new Response(null, { status: 401, headers: { "www-authenticate": `Bearer realm="${url.origin}/token",service="reg"` } });
+    const m = /^\/v2\/(.+)\/(manifests|tags)\/(.+)$/.exec(url.pathname)!;
+    if (m[2] === "tags") return Response.json({ name: m[1], tags: Object.keys(tags).length ? Object.keys(tags) : null });
+    const ref = m[3]!;
+    if (method === "DELETE") {
+      if (!o.deletes) return new Response(null, { status: 405 });
+      const had = Object.entries(tags).filter(([, d]) => d === ref);
+      for (const [t] of had) delete tags[t];
+      return new Response(null, { status: had.length ? 202 : 404 });
+    }
+    const digest = tags[ref];
+    return digest ? new Response(null, { status: 200, headers: { "docker-content-digest": digest } }) : new Response(null, { status: 404 });
+  }) as typeof globalThis.fetch;
+  return { tags, calls, fetch };
+}
+
+describe("deleting a pushed image from its registry", () => {
+  it("reads refs as Docker does: a host part, else Docker Hub; plain HTTP only on loopback", () => {
+    expect(parseImageRef("localhost:5000/sbr/sbr-py:abc")).toEqual({ host: "localhost:5000", base: "http://localhost:5000", repo: "sbr/sbr-py", tag: "abc" });
+    expect(parseImageRef("ghcr.io/acme/sbr-py:abc")).toMatchObject({ base: "https://ghcr.io", repo: "acme/sbr-py" });
+    expect(parseImageRef("acme/sbr-py:abc")).toMatchObject({ host: "registry-1.docker.io", repo: "acme/sbr-py" });
+    expect(() => parseImageRef("localhost:5000/sbr/x")).toThrow(/no tag/);
+  });
+
+  it("deletes the tag's manifest by digest; already gone is fine", async () => {
+    const reg = fakeRegistry({ tags: { a: "sha256:1", b: "sha256:2" }, deletes: true });
+    expect(await deleteFromRegistry("localhost:5000/sbr/sbr-py:a", reg.fetch)).toBe("deleted");
+    expect(reg.tags).toEqual({ b: "sha256:2" });
+    expect(reg.calls).toContain("DELETE /v2/sbr/sbr-py/manifests/sha256:1");
+    expect(await deleteFromRegistry("localhost:5000/sbr/sbr-py:a", reg.fetch)).toBe("gone");
+  });
+
+  it("keeps a manifest another tag points at, and leaves it to a registry that won't delete", async () => {
+    const shared = fakeRegistry({ tags: { a: "sha256:1", b: "sha256:1" }, deletes: true });
+    expect(await deleteFromRegistry("localhost:5000/sbr/sbr-py:a", shared.fetch)).toBe("shared");
+    expect(shared.calls.some((c) => c.startsWith("DELETE"))).toBe(false);
+    const off = fakeRegistry({ tags: { a: "sha256:1" } });
+    expect(await deleteFromRegistry("localhost:5000/sbr/sbr-py:a", off.fetch)).toBe("refused");
+    const locked = fakeRegistry({ tags: { a: "sha256:1" }, deletes: true, auth: "basic" });
+    const old = process.env["DOCKER_CONFIG"];
+    process.env["DOCKER_CONFIG"] = "/nonexistent-sbr-docker-config";
+    try {
+      expect(await deleteFromRegistry("localhost:5000/sbr/sbr-py:a", locked.fetch)).toBe("refused");
+    } finally {
+      if (old === undefined) delete process.env["DOCKER_CONFIG"];
+      else process.env["DOCKER_CONFIG"] = old;
+    }
+    // Unreachable: transient, so the sweep tries again.
+    const down = (async () => {
+      throw new Error("ECONNREFUSED");
+    }) as typeof globalThis.fetch;
+    await expect(deleteFromRegistry("localhost:5000/sbr/sbr-py:a", down)).rejects.toMatchObject({ kind: "transient" });
+  });
+
+  it("answers a login challenge with Docker's saved login (Basic, or a Bearer token from the realm)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbr-docker-config-"));
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ auths: { "localhost:5000": { auth: "dTpw" } } }));
+    const old = process.env["DOCKER_CONFIG"];
+    process.env["DOCKER_CONFIG"] = dir;
+    try {
+      const basic = fakeRegistry({ tags: { a: "sha256:1" }, deletes: true, auth: "basic" });
+      expect(await deleteFromRegistry("localhost:5000/sbr/sbr-py:a", basic.fetch)).toBe("deleted");
+      const bearer = fakeRegistry({ tags: { a: "sha256:1" }, deletes: true, auth: "bearer" });
+      expect(await deleteFromRegistry("localhost:5000/sbr/sbr-py:a", bearer.fetch)).toBe("deleted");
+      expect(bearer.calls).toContain("GET /token (Basic)");
+      expect(bearer.calls).toContain("DELETE /v2/sbr/sbr-py/manifests/sha256:1 (Bearer)");
+    } finally {
+      if (old === undefined) delete process.env["DOCKER_CONFIG"];
+      else process.env["DOCKER_CONFIG"] = old;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -282,5 +380,104 @@ describe.skipIf(!dockerUp)("the image tier on real Docker (local image, no regis
     } finally {
       await sbx.kill();
     }
+  }, 300_000);
+});
+
+let registryImage = false;
+try {
+  if (dockerUp) {
+    execFileSync("docker", ["image", "inspect", "registry:2"], { stdio: "ignore", timeout: 10_000 });
+    registryImage = true;
+  }
+} catch {
+  /* skip */
+}
+
+describe.skipIf(!registryImage)("the image tier on real Docker, pushed to a real registry", () => {
+  let container = "";
+  let registry = "";
+  let base = "";
+  const made: string[] = [];
+  beforeAll(async () => {
+    // registry:2 on a free loopback port, with deletion on (it is off by default).
+    container = execFileSync("docker", ["run", "-d", "--rm", "-e", "REGISTRY_STORAGE_DELETE_ENABLED=true", "-p", "127.0.0.1::5000", "--label", "sandboxrouting.test=registry", "registry:2"]).toString().trim();
+    const port = execFileSync("docker", ["port", container, "5000/tcp"]).toString().trim().split("\n")[0]!.split(":").pop();
+    registry = `localhost:${port}/sbr`;
+    base = `http://localhost:${port}`;
+    for (let i = 0; i < 50; i++) {
+      if (await fetch(`${base}/v2/`).then((r) => r.ok, () => false)) return;
+      await new Promise((ok) => setTimeout(ok, 200));
+    }
+    throw new Error("the registry didn't come up");
+  }, 60_000);
+  afterAll(() => {
+    for (const t of made) execFileSync("docker", ["rmi", "-f", t], { stdio: "ignore" });
+    if (container) execFileSync("docker", ["rm", "-f", container], { stdio: "ignore" });
+  });
+
+  const localImage = (ref: string) => {
+    try {
+      execFileSync("docker", ["image", "inspect", ref], { stdio: "ignore" });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it("prepare pushes; a box starts from the pulled image with setup done; retiring deletes it from the registry", async () => {
+    const env: EnvironmentSpec = {
+      name: "regtest",
+      image: "alpine:3.20",
+      network: { mode: "none" },
+      files: { "/etc/sbr-registry.conf": { content: "from=registry\n" } },
+      setup: { script: "echo pushed > /opt-marker; date +%s%N > /built-at" },
+    };
+    const store = new MemoryEnvironmentStore([env]);
+    let now = Date.now();
+    const r = new SandboxRouter({
+      providers: [dockerProvider],
+      ledger: new MemoryLedger(),
+      env: {},
+      environments: store,
+      now: () => now,
+      config: { defaults: { timeoutSec: 120 }, environments: { retireAfterSec: 60, imageBuilder: { via: "docker", registry } } },
+    });
+    const report = await r.environments.prepare("regtest", { providers: [IMAGE_TARGET], wait: true });
+    const b = report.builds[0]!;
+    expect(b, JSON.stringify(report)).toMatchObject({ status: "ready", provider: IMAGE_TARGET });
+    made.push(b.ref!);
+    const tag = `${b.hash}-${(await r.ledger.read()).id}`;
+    expect(b.ref).toBe(`${registry}/sbr-regtest:${tag}`);
+
+    // In the registry: the tag, and its manifest.
+    const tags = (await (await fetch(`${base}/v2/sbr/sbr-regtest/tags/list`)).json()) as { tags: string[] };
+    expect(tags.tags).toEqual([tag]);
+    const manifest = await fetch(`${base}/v2/sbr/sbr-regtest/manifests/${tag}`, { method: "HEAD", headers: { Accept: "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json" } });
+    expect(manifest.status).toBe(200);
+    expect(manifest.headers.get("docker-content-digest")).toMatch(/^sha256:/);
+
+    // Gone from this machine: the box's create pulls it from the registry.
+    execFileSync("docker", ["rmi", "-f", b.ref!], { stdio: "ignore" });
+    expect(localImage(b.ref!)).toBe(false);
+    const sbx = await r.create({ environment: "regtest" });
+    try {
+      expect(sbx.environment).toMatchObject({ start: "image", build: b.key });
+      expect(localImage(b.ref!)).toBe(true);
+      expect((await sbx.commands.run("cat /opt-marker /etc/sbr-registry.conf")).stdout).toBe("pushed\nfrom=registry\n");
+      // Setup ran at build time, not in the box.
+      expect((await sbx.commands.run("test -s /built-at && echo yes")).stdout).toBe("yes\n");
+    } finally {
+      await sbx.kill();
+    }
+
+    // A new version supersedes it; after the grace period the sweep retires it and deletes both copies.
+    await store.save("regtest", { ...env, setup: { script: "echo v2 > /opt-marker" } }, { baseVersion: (await store.get("regtest"))!.hash });
+    now += 120_000;
+    await r.sweep({ remote: true });
+    expect((await r.environments.builds("regtest")).find((x) => x.key === b.key)).toBeUndefined();
+    expect(localImage(b.ref!)).toBe(false);
+    const after = (await (await fetch(`${base}/v2/sbr/sbr-regtest/tags/list`)).json()) as { tags: string[] | null };
+    expect(after.tags ?? []).not.toContain(tag);
+    expect((await fetch(`${base}/v2/sbr/sbr-regtest/manifests/${tag}`, { method: "HEAD" })).status).toBe(404);
   }, 300_000);
 });

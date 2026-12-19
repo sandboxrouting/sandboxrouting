@@ -76,7 +76,9 @@ export function Builds({ name }: { name: string }) {
               {prepare.report.builds.map((b) => `${b.provider}: ${STATUS[b.status].text}`).join(" · ")}
             </p>
           ) : (
-            <p className="text-muted-foreground">Nothing was queued.</p>
+            <p className="text-muted-foreground">
+              Nothing was queued{prepare.report.skipped.length ? "." : ": none of the providers routing would use can prepare it. Compatibility shows which could make it."}
+            </p>
           )}
           {prepare.report.skipped.length > 0 && (
             <ul className="mt-1 list-disc pl-5 text-muted-foreground">
@@ -105,7 +107,7 @@ export function Builds({ name }: { name: string }) {
         (s.view.builds.length === 0 ? (
           <p className="text-[13px] text-muted-foreground">No builds yet. A box made from this environment queues one; so does Prepare now.</p>
         ) : (
-          <div className="rounded-xl border bg-card">
+          <div className="rounded-xl border bg-card px-3">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -126,7 +128,7 @@ export function Builds({ name }: { name: string }) {
                       @{b.version} <span className="text-faint">{b.hash}</span>
                       {b.current && <span className="ml-1.5 rounded bg-brand-wash px-1.5 py-0.5 font-sans text-[11px] text-brand-ink">current</span>}
                     </TableCell>
-                    <TableCell className={cn("text-[12.5px]", STATUS[b.status].tone)}>
+                    <TableCell className={cn("max-w-[32ch] whitespace-normal text-[12.5px]", STATUS[b.status].tone)}>
                       {STATUS[b.status].text}
                       {b.why && <span className="block text-[11.5px] text-muted-foreground">{b.why}</span>}
                     </TableCell>
@@ -135,7 +137,7 @@ export function Builds({ name }: { name: string }) {
                       {relative(b.readyAt ?? b.createdAt, Date.parse(s.view.now))}
                     </TableCell>
                     <TableCell className="text-[12.5px]">{ms(b.buildMs ?? undefined)}</TableCell>
-                    <TableCell className="max-w-[40ch] break-words text-[12.5px] text-critical/90">{b.lastError ?? <span className="text-faint">—</span>}</TableCell>
+                    <TableCell className="min-w-56 max-w-[40ch] whitespace-normal break-words text-[12.5px] text-critical/90">{b.lastError ?? <span className="text-faint">—</span>}</TableCell>
                   </TableRow>
                 ))}
               </TableBody>

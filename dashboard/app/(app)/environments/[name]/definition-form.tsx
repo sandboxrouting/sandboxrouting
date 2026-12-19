@@ -20,7 +20,7 @@ import { Segmented } from "@/components/ui/segmented";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 
-const select = "h-9 rounded-md border border-input bg-background px-2 text-sm outline-none focus-visible:border-brand focus-visible:ring-2 focus-visible:ring-brand/25 disabled:opacity-50";
+const select = "block h-9 rounded-md border border-input bg-background px-2 text-sm outline-none focus-visible:border-brand focus-visible:ring-2 focus-visible:ring-brand/25 disabled:opacity-50";
 
 function Field({ id, label, hint, error, children, className }: { id: string; label: string; hint?: string; error?: string; children: React.ReactNode; className?: string }) {
   return (
@@ -94,7 +94,7 @@ export function DefinitionForm({ form, errors, disabled, onChange }: { form: Env
             <Input id="image" className="font-mono" value={form.image} disabled={disabled} onChange={(e) => set({ image: e.target.value })} />
           </Field>
           <div className="space-y-2">
-            <span className="text-[13px] font-medium">Templates per provider</span>
+            <span className="block text-[13px] font-medium">Templates per provider</span>
             {form.templates.map((t, i) => (
               <div key={i} className="space-y-1">
                 <div className="flex gap-2">

@@ -31,3 +31,7 @@ export type { ProviderHealth } from "../../src/core/routing/types.js";
 export type { ProviderConfig } from "../../src/core/config.js";
 export type { FreeTier, Pricing, ProviderInfo } from "../../src/core/types.js";
 export * from "../../src/report/wire.js";
+export { ENVIRONMENT_KEY } from "../../src/core/router.js";
+export { COUNTER, HASH, environmentHash, parseEnvironmentRef, type EnvironmentStore } from "../../src/core/environments/store.js";
+export { ENVIRONMENT_NAME, environmentStoredSchema, formatIssues, parseStoredEnvironment } from "../../src/core/environments/schema.js";
+export type { EnvironmentSpec, EnvironmentSummary, EnvironmentVersion } from "../../src/core/environments/types.js";

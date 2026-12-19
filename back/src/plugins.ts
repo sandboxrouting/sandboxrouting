@@ -37,8 +37,11 @@ export interface AuthProvider {
   stillAuthorized(p: Principal, q: import("./db.js").Queryable): Promise<boolean>;
 }
 
-/** `route`: a call to the hosted router (a request rate or a plan limit can refuse it). */
-export type Action = "ingest" | "read" | "keys.manage" | "credentials.manage" | "config.manage" | "sweep" | "route";
+/**
+ * `route`: a call to the hosted router (a request rate or a plan limit can refuse it).
+ * `environments.manage`: save, delete or promote an environment (admin keys and sign-ins only).
+ */
+export type Action = "ingest" | "read" | "keys.manage" | "credentials.manage" | "config.manage" | "environments.manage" | "sweep" | "route";
 
 export type Decision = { ok: true } | { ok: false; status: 402 | 403 | 429; reason: string };
 

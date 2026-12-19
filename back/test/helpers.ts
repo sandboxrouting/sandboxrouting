@@ -8,7 +8,8 @@ import { inject } from "vitest";
 import pg from "pg";
 import { createApp, type AppOptions } from "../src/app.js";
 import { pgDb, pgliteDb, type Db } from "../src/db.js";
-import { createKey, createAccount } from "../src/keys.js";
+import { createKey, createAccount, hashToken } from "../src/keys.js";
+import { newSessionToken } from "../src/sessions.js";
 import { migrate } from "../src/migrate.js";
 import type { BackPlugins } from "../src/plugins.js";
 import type { GitHubConfig } from "../src/github.js";
@@ -73,11 +74,22 @@ export interface Fixture {
   send: (install: string, events: WireEvent[], token?: string) => Promise<{ status: number; body: IngestResponse }>;
 }
 
-export async function fixture(opts: { plugins?: BackPlugins; sweepToken?: string; db?: Db; github?: GitHubConfig; secrets?: SecretBox; operatorToken?: string } = {}): Promise<Fixture> {
+export async function fixture(
+  opts: { plugins?: BackPlugins; sweepToken?: string; db?: Db; github?: GitHubConfig; secrets?: SecretBox; operatorToken?: string; planEnvironment?: AppOptions["planEnvironment"] } = {},
+): Promise<Fixture> {
   const db = opts.db ?? (await freshDb());
   const { accountId, adminToken } = await createAccount(db, "test");
   const ingestKey = await db.tx(async (q) => (await createKey(q, accountId, "router", "ingest")).token);
-  const appOpts: AppOptions = { db, log: () => undefined, ...(opts.plugins ? { plugins: opts.plugins } : {}), ...(opts.sweepToken ? { sweepToken: opts.sweepToken } : {}), ...(opts.github ? { github: opts.github } : {}), ...(opts.secrets ? { secrets: opts.secrets } : {}), ...(opts.operatorToken ? { operatorToken: opts.operatorToken } : {}) };
+  const appOpts: AppOptions = {
+    db,
+    log: () => undefined,
+    ...(opts.plugins ? { plugins: opts.plugins } : {}),
+    ...(opts.sweepToken ? { sweepToken: opts.sweepToken } : {}),
+    ...(opts.github ? { github: opts.github } : {}),
+    ...(opts.secrets ? { secrets: opts.secrets } : {}),
+    ...(opts.operatorToken ? { operatorToken: opts.operatorToken } : {}),
+    ...(opts.planEnvironment ? { planEnvironment: opts.planEnvironment } : {}),
+  };
   const app = createApp(appOpts);
   const call: Fixture["call"] = async (method, path, o = {}) => {
     const res = await app.request(path, {
@@ -152,6 +164,23 @@ export function routerSide(providers: ProviderAdapter[], config: unknown = {}, s
       return (await outbox.read()).installId;
     },
   };
+}
+
+/**
+ * Another person signed in to the account (a second member): their user, membership and a live
+ * session. Returns the session token and the user's id.
+ */
+export async function memberSession(db: Db, accountId: string, login: string): Promise<{ token: string; userId: string }> {
+  const token = newSessionToken();
+  const githubId = 1_000_000 + Math.floor(Math.random() * 1_000_000_000);
+  const userId = await db.tx(async (q) => {
+    const { rows } = await q.query<{ id: string }>("INSERT INTO users (github_id, login) VALUES ($1, $2) RETURNING id", [githubId, login]);
+    const id = rows[0]!.id;
+    await q.query("INSERT INTO account_members (account_id, user_id, role) VALUES ($1, $2, 'owner')", [accountId, id]);
+    await q.query("INSERT INTO sessions (account_id, user_id, hash, expires_at) VALUES ($1, $2, $3, now() + interval '1 day')", [accountId, id, hashToken(token)]);
+    return id;
+  });
+  return { token, userId };
 }
 
 export const HOUR = 3_600_000;

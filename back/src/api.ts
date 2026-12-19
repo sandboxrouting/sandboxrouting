@@ -122,6 +122,8 @@ export interface SandboxView {
   gibHours: number;
   costUsd: number | null;
   metadata: Record<string, string>;
+  /** The environment it was made from (`name@version`, its `sandboxrouting.environment` metadata), if any. */
+  environment: string | null;
   observedAt: string;
 }
 
@@ -155,6 +157,8 @@ export interface JobView {
   reason: string | null;
   placements: { sandboxId: string; provider: string; lane: string | null; billing: string | null; placedAt: string; endedAt: string | null; endReason: string | null }[];
   moves: JobMove[];
+  /** The environment its current (or last) box was made from (`name@version`), if any and reported. */
+  environment: string | null;
 }
 
 export interface JobsView extends Timed {
@@ -186,9 +190,13 @@ export interface RefusalsView extends Timed {
   infraFailures: FailedCreateDay[];
 }
 
+/**
+ * `environments`: the environment names (globs such as `python-*`; `*` is every one) a router key
+ * may read and create sandboxes from. Other scopes don't use it.
+ */
 export type KeyView =
-  | { id: string; name: string; scope: KeyScope; prefix: string; state: "active"; createdAt: string; lastUsedAt: string | null }
-  | { id: string; name: string; scope: KeyScope; prefix: string; state: "revoked"; createdAt: string; revokedAt: string; lastUsedAt: string | null };
+  | { id: string; name: string; scope: KeyScope; prefix: string; environments: string[]; state: "active"; createdAt: string; lastUsedAt: string | null }
+  | { id: string; name: string; scope: KeyScope; prefix: string; environments: string[]; state: "revoked"; createdAt: string; revokedAt: string; lastUsedAt: string | null };
 
 export interface KeysView extends Timed {
   keys: KeyView[];
@@ -202,7 +210,7 @@ export interface CreatedKey {
 
 /** Errors are `{ error: { code, message } }`, with the HTTP status saying the class. */
 export interface ApiError {
-  error: { code: string; message: string; key?: KeyView; connection?: ConnectionView; config?: RouterConfigView };
+  error: { code: string; message: string; key?: KeyView; connection?: ConnectionView; config?: RouterConfigView; environment?: EnvironmentView };
 }
 
 /** A provider's saved credentials as a list may show them: never a secret, only its hints. */
@@ -236,6 +244,106 @@ export interface RouterConfigView extends Timed {
   updatedAt?: string;
   /** The routing strategies a config may name (routing.strategy). */
   strategies: { name: string; description: string }[];
+}
+
+// ------------------------------------------------------------------ environments (/v1/environments)
+// Named, versioned definitions of the box a piece of work needs (docs/environments.md). Versions
+// are counted per name (1, 2, 3…) and carry the router's content hash; a reference is `name`,
+// `name@7` or `name@<hash12>`. 'member' scope: one signed-in person's own.
+
+export type EnvironmentScope = "account" | "member";
+
+/** One environment's current version, as a list shows it. */
+export interface EnvironmentListItem {
+  name: string;
+  scope: EnvironmentScope;
+  version: number;
+  hash: string;
+  description?: string;
+  updatedAt: string;
+  /** Who last changed it: a person's login or "key <name>", else the raw "session:<id>"/"key:<id>". */
+  updatedBy: string;
+  /** Drafts waiting for a person to promote them (0 for callers who may not see drafts). */
+  drafts: number;
+}
+
+/** GET /v1/environments. `mayEdit`: this caller may save, delete and promote (admin keys and sign-ins). */
+export interface EnvironmentsView extends Timed {
+  environments: EnvironmentListItem[];
+  mayEdit: boolean;
+}
+
+/** GET /v1/environments/:name[?version=]: one version, its definition as stored (references only, never a value). */
+export interface EnvironmentView extends Timed {
+  name: string;
+  scope: EnvironmentScope;
+  version: number;
+  hash: string;
+  status: "draft" | "published";
+  /** The version a create with just the name uses. Saves are compare-and-set on it (`baseVersion`). */
+  currentVersion: number;
+  spec: Record<string, unknown>;
+  note: string | null;
+  createdAt: string;
+  createdBy: string;
+}
+
+export interface EnvironmentVersionItem {
+  version: number;
+  hash: string;
+  status: "draft" | "published";
+  current: boolean;
+  note: string | null;
+  createdAt: string;
+  createdBy: string;
+}
+
+/** GET /v1/environments/:name/versions, newest first. */
+export interface EnvironmentVersionsView extends Timed {
+  name: string;
+  currentVersion: number;
+  versions: EnvironmentVersionItem[];
+}
+
+export interface EnvironmentChange {
+  path: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface EnvironmentEventView {
+  id: number;
+  at: string;
+  actor: string;
+  action: "create" | "update" | "draft" | "promote" | "delete";
+  version: number | null;
+  changes: EnvironmentChange[];
+  /** What this change allowed that wasn't allowed before. */
+  widens: string[];
+}
+
+/** GET /v1/environments/:name/events, newest first. */
+export interface EnvironmentEventsView extends Timed {
+  name: string;
+  events: EnvironmentEventView[];
+}
+
+/**
+ * PUT /v1/environments/:name (201, or 200 when nothing changed) and POST …/promote: the version as
+ * it now stands, and what it allows that the previous current version didn't.
+ */
+export interface EnvironmentSaved {
+  environment: EnvironmentView;
+  outcome: "saved" | "unchanged" | "promoted";
+  widens: string[];
+}
+
+/** DELETE /v1/environments/:name: its versions stay, for boxes and jobs made from them. */
+export interface EnvironmentDeleted {
+  name: string;
+  deleted: true;
+  /** The version that was current. */
+  version: number;
 }
 
 // ------------------------------------------------------------------ operator (GET /v1/operator/stats)

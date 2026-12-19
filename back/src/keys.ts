@@ -81,16 +81,17 @@ interface KeyRow {
   name: string;
   scope: Scope;
   prefix: string;
+  environments: string[];
   state: "active" | "revoked";
   created_at: Date | string;
   revoked_at: Date | string | null;
   last_used_at: Date | string | null;
 }
 
-const KEY_COLUMNS = "id, name, scope, prefix, state, created_at, revoked_at, last_used_at";
+const KEY_COLUMNS = "id, name, scope, prefix, environments, state, created_at, revoked_at, last_used_at";
 
 function keyView(r: KeyRow): KeyView {
-  const base = { id: r.id, name: r.name, scope: r.scope, prefix: r.prefix, createdAt: iso(r.created_at), lastUsedAt: isoOrUndefined(r.last_used_at) ?? null };
+  const base = { id: r.id, name: r.name, scope: r.scope, prefix: r.prefix, environments: r.environments, createdAt: iso(r.created_at), lastUsedAt: isoOrUndefined(r.last_used_at) ?? null };
   return r.state === "revoked" ? { ...base, state: "revoked", revokedAt: iso(r.revoked_at) } : { ...base, state: "active" };
 }
 
@@ -99,12 +100,15 @@ export async function listKeys(q: Queryable, accountId: string): Promise<KeyView
   return rows.map(keyView);
 }
 
-/** Makes a key. The caller holds the account's lock. Returns the key's one-time token. */
-export async function createKey(q: Queryable, accountId: string, name: string, scope: Scope): Promise<{ key: KeyView; token: string }> {
+/**
+ * Makes a key. The caller holds the account's lock. Returns the key's one-time token.
+ * `environments`: for a router key, the environment names (globs) it may use; default every one.
+ */
+export async function createKey(q: Queryable, accountId: string, name: string, scope: Scope, environments: string[] = ["*"]): Promise<{ key: KeyView; token: string }> {
   const token = newToken();
   const { rows } = await q.query<KeyRow>(
-    `INSERT INTO api_keys (account_id, name, scope, prefix, hash) VALUES ($1, $2, $3, $4, $5) RETURNING ${KEY_COLUMNS}`,
-    [accountId, name, scope, displayPrefix(token), hashToken(token)],
+    `INSERT INTO api_keys (account_id, name, scope, prefix, hash, environments) VALUES ($1, $2, $3, $4, $5, $6) RETURNING ${KEY_COLUMNS}`,
+    [accountId, name, scope, displayPrefix(token), hashToken(token), environments],
   );
   return { key: keyView(rows[0]!), token };
 }
@@ -139,7 +143,9 @@ export async function createAccount(db: Db, name: string): Promise<{ accountId: 
   return db.tx(async (q) => {
     const { rows } = await q.query<{ id: string }>("INSERT INTO accounts (name) VALUES ($1) RETURNING id", [name]);
     const accountId = rows[0]!.id;
-    const { token } = await createKey(q, accountId, "admin", "admin");
+    // Only the columns every schema since the first has, so the CLI (and the migration tests) work on any.
+    const token = newToken();
+    await q.query("INSERT INTO api_keys (account_id, name, scope, prefix, hash) VALUES ($1, 'admin', 'admin', $2, $3)", [accountId, displayPrefix(token), hashToken(token)]);
     return { accountId, adminToken: token };
   });
 }

@@ -364,6 +364,26 @@ function preparedApplied(applied: AppliedEnvironment): AppliedEnvironment {
   return out;
 }
 
+/** How a stored variable writes the grant's credential (`SandboxRecord.execEnv.grant`). */
+export const GRANT_MARK = "{grant}";
+/** How long a reconnecting process waits before asking the broker again after it couldn't be reached. */
+const CREDENTIAL_RETRY_MS = 30_000;
+
+/**
+ * What brokering added to a box's variables beyond the placeholders (gateway base URLs, proxy and
+ * CA variables), with the grant's token written as GRANT_MARK: what a box that takes its variables
+ * per command records, so another process can rebuild them with the token read from the broker.
+ */
+function grantTemplates(before: Record<string, string>, after: Record<string, string>, token: string, bindings: Binding[]): Record<string, string> | undefined {
+  const names = new Set(bindings.map((b) => b.name));
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(after)) {
+    if (names.has(k) || before[k] === v) continue;
+    out[k] = v.split(token).join(GRANT_MARK);
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 /** The handle, with `env` added to every command it runs (a build box's variables, passed per exec). */
 function withExecEnv(sbx: Sandbox, env: Record<string, string> | undefined): Sandbox {
   if (!env) return sbx;
@@ -403,6 +423,11 @@ export class SandboxRouter implements RouterApi {
    * router adds to every command. In this process's memory only; the record keeps them unresolved.
    */
   private readonly execEnvs = new Map<string, Record<string, string>>();
+  /**
+   * Per box whose grant-bearing variables couldn't be rebuilt on reconnect: why, and whether (and
+   * when) to ask the broker again. Warned about once per box in this process.
+   */
+  private readonly grantProblems = new Map<string, { problem: string; retryAt?: number }>();
   /** `environments.prepare` when config leaves it unset. */
   private prepareDefault: "lazy" | "explicit";
   /** Who holds the leases on builds this router runs. */
@@ -766,7 +791,9 @@ export class SandboxRouter implements RouterApi {
   /**
    * Puts brokered secrets in a provider's spec: each variable holds its placeholder; native ones
    * go to the adapter resolved, gateway ones get a grant on the broker and their base-URL
-   * variable pointing at it. Returns whether a grant was made (so a failed create revokes it).
+   * variable pointing at it. Returns the grant's token when one was made (so a failed create
+   * revokes it, and a box that takes its variables per command records where the token goes).
+   * `readable`: the broker keeps the token so a process that reconnects can read it back.
    */
   private async applySecrets(
     spec: ResolvedSpec,
@@ -775,7 +802,8 @@ export class SandboxRouter implements RouterApi {
     id: string,
     values: () => Promise<Map<string, string>>,
     proxy?: { network: CompiledNetwork; info: ProxyInfo; reachAt?: string },
-  ): Promise<boolean> {
+    readable = false,
+  ): Promise<string | undefined> {
     const env = { ...spec.env };
     const native: NativeSecret[] = [];
     const gateway: Binding[] = [];
@@ -787,7 +815,7 @@ export class SandboxRouter implements RouterApi {
       } else gateway.push(b);
     }
     if (native.length) spec.nativeSecrets = native;
-    let granted = false;
+    let granted: string | undefined;
     if (gateway.length || proxy) {
       const broker = this.broker!;
       const byRouter = !broker.resolves || this.config.secrets.broker.resolve === "router";
@@ -805,8 +833,9 @@ export class SandboxRouter implements RouterApi {
         expiresAt: this.now() + spec.timeoutSec * 1000 + GRANT_SLACK_MS,
         secrets,
         ...(proxy ? { network: toWireNetwork(proxy.network), proxy: true } : {}),
+        ...(readable ? { readable: true } : {}),
       });
-      granted = true;
+      granted = token;
       for (const b of gateway) env[b.baseUrlEnv!] = `${broker.url}/g/${token}/${b.name}${b.baseUrlPath}`;
       if (proxy) {
         // The grant is the proxy's password: `https://sbr:<grant>@broker:port`.
@@ -1023,6 +1052,9 @@ export class SandboxRouter implements RouterApi {
       delete forProvider.compiledNetwork;
       if (net.create) forProvider.compiledNetwork = net.create;
       let granted = false;
+      // A box that takes its variables per command: the ones that carry its grant, with the token
+      // as `{grant}`, for the record (a process that reconnects fills the token in from the broker).
+      let grantEnv: Record<string, string> | undefined;
       let proxyInfo: ProxyInfo | undefined;
       if (sp || net.proxy) {
         try {
@@ -1030,7 +1062,19 @@ export class SandboxRouter implements RouterApi {
             if (!this.broker?.proxyInfo) throw new SandboxRouterError("invalid", "the broker can't say where its forward proxy is");
             proxyInfo = await this.broker.proxyInfo();
           }
-          granted = await this.applySecrets(forProvider, bindings, sp, id, values, proxyInfo && net.proxy ? { network: net.proxy.initial, info: proxyInfo, reachAt: net.proxy.reachAt } : undefined);
+          const perExec = adapter.info.envAtCreate === false && !purpose.build;
+          const before = forProvider.env;
+          const token = await this.applySecrets(
+            forProvider,
+            bindings,
+            sp,
+            id,
+            values,
+            proxyInfo && net.proxy ? { network: net.proxy.initial, info: proxyInfo, reachAt: net.proxy.reachAt } : undefined,
+            perExec && Boolean(this.broker?.credential),
+          );
+          granted = token !== undefined;
+          if (token !== undefined && perExec) grantEnv = grantTemplates(before, forProvider.env, token, bindings);
         } catch (err) {
           // Not this provider's failure: a reference that can't be read, or the broker refusing.
           await this.ledger.update((data) => {
@@ -1137,7 +1181,7 @@ export class SandboxRouter implements RouterApi {
             const now = this.now();
             data.sandboxes[id] = transition(
               rec,
-              { type: "created", providerSandboxId: made.providerSandboxId, timeoutSec: forProvider.timeoutSec, cpu: made.cpu, memoryMiB: made.memoryMiB },
+              { type: "created", providerSandboxId: made.providerSandboxId, timeoutSec: forProvider.timeoutSec, cpu: made.cpu, memoryMiB: made.memoryMiB, ...(grantEnv ? { grantEnv } : {}) },
               now,
             );
             recordHealth(data, entry.provider, { at: new Date(now).toISOString(), op: "create", ok: true, ms: Math.max(0, now - started) }, keep);
@@ -1189,8 +1233,8 @@ export class SandboxRouter implements RouterApi {
   /**
    * What the record of a box on a provider that takes no variables at create keeps of them: the
    * request's variables and envFrom as given, plus brokered placeholders (not secret). Not the
-   * broker's base URLs: they carry the grant's token, so a box reached from another process has
-   * its brokered variables' placeholders but not the URLs that use them.
+   * grant's token: the variables that carry it (gateway base URLs, the proxy URL) are recorded by
+   * `created` with the token written as `{grant}` (`grantTemplates`), and filled in from the broker.
    */
   private execEnvRecord(unresolved: { env: Record<string, string>; envFrom?: EnvSource[] }, bindings: Binding[]): SandboxRecord["execEnv"] {
     const env = { ...unresolved.env };
@@ -1202,7 +1246,15 @@ export class SandboxRouter implements RouterApi {
   /**
    * The variables to add to every command in a box on a provider that takes none at create:
    * this process's own copy when it made the box, else the record's, references read again (and
-   * checked against the allow list, as at create). Undefined for every other provider.
+   * checked against the allow list, as at create), and the grant-bearing ones rebuilt with the
+   * grant's credential read from the broker (`BrokerClient.credential`). Undefined for every other
+   * provider.
+   *
+   * When the credential can't be had (the grant was revoked or has expired, the broker can't be
+   * reached or can't read credentials back), commands still run, without the variables that need
+   * it: a process warning says so once per box, and `grantProblem` (and `connect`'s `warnings`)
+   * give the reason. A broker that couldn't be reached is asked again after 30 seconds; a refusal
+   * stands.
    */
   async execEnvFor(id: string, provider: string): Promise<Record<string, string> | undefined> {
     if (this.adapters.get(provider)?.info.envAtCreate !== false) return undefined;
@@ -1214,9 +1266,51 @@ export class SandboxRouter implements RouterApi {
       this.execEnvs.set(id, {});
       return undefined;
     }
-    const env = hasSecretRefs(src.env) || src.envFrom?.length ? await this.secrets.callerEnv(src.env, src.envFrom) : src.env;
+    const base = hasSecretRefs(src.env) || src.envFrom?.length ? await this.secrets.callerEnv(src.env, src.envFrom) : src.env;
+    if (!src.grant) {
+      this.execEnvs.set(id, base);
+      return base;
+    }
+    const held = this.grantProblems.get(id);
+    let token: string | undefined;
+    let problem = held && (held.retryAt === undefined || held.retryAt > this.now()) ? held.problem : undefined;
+    if (problem === undefined) {
+      try {
+        if (!this.broker) throw new SandboxRouterError("invalid", this.brokerProblem ? `no broker: ${this.brokerProblem}` : "no broker is configured (secrets.broker.url)");
+        if (!this.broker.credential) throw new SandboxRouterError("invalid", "this router's broker can't read a grant's credential back");
+        token = (await this.broker.credential(id)).token;
+      } catch (err) {
+        const e = classify(err, "broker");
+        problem = e.message.replace(/^broker: /, "");
+        this.grantProblems.set(id, { problem, ...(e.kind === "transient" || e.kind === "rate_limit" ? { retryAt: this.now() + CREDENTIAL_RETRY_MS } : {}) });
+        if (!held) {
+          const names = Object.entries(src.grant).filter(([, v]) => v.includes(GRANT_MARK)).map(([k]) => k);
+          process.emitWarning(`sandboxrouting: ${id}: commands run without ${names.join(", ")}, which carry its broker grant: ${problem}`);
+        }
+      }
+    }
+    const env: Record<string, string> = { ...base };
+    for (const [k, v] of Object.entries(src.grant)) {
+      if (!v.includes(GRANT_MARK)) env[k] = v;
+      else if (token !== undefined) env[k] = v.split(GRANT_MARK).join(token);
+    }
+    if (token === undefined) {
+      // A refusal stands, so this is what the box's commands get here from now on; a broker that
+      // couldn't be reached is asked again once its wait is over.
+      if (this.grantProblems.get(id)?.retryAt === undefined) this.execEnvs.set(id, env);
+      return env;
+    }
+    this.grantProblems.delete(id);
     this.execEnvs.set(id, env);
     return env;
+  }
+
+  /**
+   * Why a box's grant-bearing variables are missing from its commands in this process (see
+   * `execEnvFor`), or undefined when they aren't.
+   */
+  grantProblem(id: string): string | undefined {
+    return this.grantProblems.get(id)?.problem;
   }
 
   // ------------------------------------------------------------------ preparation
@@ -1879,7 +1973,15 @@ export class SandboxRouter implements RouterApi {
       if (rec.state === "creating") throw new SandboxRouterError("invalid", `${id} is still being created`);
       if (inBringUp(rec)) throw new SandboxRouterError("invalid", `${id} is still being set up (environment ${rec.environment!.name})`);
       if (!rec.providerSandboxId) throw new SandboxRouterError("not_found", `${id} never started (${rec.state})`);
-      return new Sandbox(this, id, rec.provider, rec.providerSandboxId, [], false, rec.environment);
+      const sbx = new Sandbox(this, id, rec.provider, rec.providerSandboxId, [], false, rec.environment);
+      // Its variables go with every command and some carry its grant: rebuilt now, so a missing
+      // credential is said here rather than found by the first command that needed it.
+      if (rec.execEnv?.grant && isLive(rec, this.now()) && this.adapters.get(rec.provider)?.info.envAtCreate === false) {
+        await this.execEnvFor(id, rec.provider);
+        const problem = this.grantProblem(id);
+        if (problem) sbx.warnings.push(`commands run without the variables that carry its broker grant (${Object.keys(rec.execEnv.grant).filter((k) => rec.execEnv!.grant![k]!.includes(GRANT_MARK)).join(", ")}): ${problem}`);
+      }
+      return sbx;
     }
     const sep = id.indexOf(":");
     if (sep > 0) {
@@ -2082,6 +2184,7 @@ export class SandboxRouter implements RouterApi {
   /** Records a kill: a running or paused sandbox becomes stopped ("killed"); any other stays as it is. */
   async recordKill(id: string): Promise<void> {
     this.execEnvs.delete(id);
+    this.grantProblems.delete(id);
     const rec = await this.ledger.update((data) => {
       const rec = data.sandboxes[id];
       if (rec?.state === "running" || rec?.state === "paused") data.sandboxes[id] = transition(rec, { type: "stopped", reason: "killed" }, this.now());
@@ -2162,6 +2265,7 @@ export class SandboxRouter implements RouterApi {
    */
   async markGone(id: string): Promise<void> {
     this.execEnvs.delete(id);
+    this.grantProblems.delete(id);
     await this.ledger.update((data) => {
       const rec = data.sandboxes[id];
       if (!rec || rec.state === "creating" || rec.state === "stopped" || rec.state === "failed") return;

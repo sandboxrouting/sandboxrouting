@@ -95,6 +95,8 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
         db,
         accountId,
         url: deps.brokerUrl,
+        // Readable grants' tokens are sealed with the same KEK as the account's saved keys.
+        box: deps.credentials.box,
         // The broker reads with the saved connection, never the request's header token.
         savedSecrets: () => deps.accountSecrets.for(db, accountId, config),
         ...("principal" in acting ? { principal: acting.principal, authorized: (q) => plugins.auth.stillAuthorized(acting.principal, q) } : {}),

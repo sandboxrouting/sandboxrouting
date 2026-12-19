@@ -22,6 +22,12 @@ export class Sandbox implements SandboxHandle {
     list: (path?: string) => Promise<FileInfo[]>;
   };
 
+  /**
+   * What `connect` found wrong with the box, that doesn't stop it working: for now, variables that
+   * carry its broker grant which couldn't be rebuilt in this process (docs/brokered-secrets.md, "Reconnecting").
+   */
+  readonly warnings: string[] = [];
+
   constructor(
     private readonly router: SandboxRouter,
     /** Router id (`sbr_…`): what you pass to `connect`, the CLI, REST and MCP. */

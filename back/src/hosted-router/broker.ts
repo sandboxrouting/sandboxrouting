@@ -10,8 +10,12 @@
 import { randomBytes } from "node:crypto";
 import type { Db, Queryable } from "../db.js";
 import type { Principal } from "../plugins.js";
+import { seal, type SecretBox } from "../secrets.js";
 import { BrokerError, checkGrant, SandboxRouterError, type BrokerClient, type GrantRequest, type Secrets } from "./from-router.js";
-import { extendGrant, hashGrantToken, insertGrant, revokeGrant, type StoredGrantSecret } from "./grants.js";
+import { extendGrant, grantToken, grantTokenAad, hashGrantToken, insertGrant, revokeGrant, type StoredGrantSecret } from "./grants.js";
+
+/** One line per credential read, refused or answered: never the token. */
+export type GrantCredentialAudit = { type: "credential"; account: string; grant: string } | { type: "refused"; account: string; grant: string; reason: string };
 
 export interface HostedBrokerOptions {
   db: Db;
@@ -24,6 +28,13 @@ export interface HostedBrokerOptions {
   authorized?: (q: Queryable) => Promise<boolean>;
   /** The account's saved 1Password connection: what the broker will read references with. */
   savedSecrets: () => Promise<Secrets>;
+  /**
+   * Seals a readable grant's token (migration 0011) and opens it again for `credential`: the same
+   * KEK as saved provider keys. Without it no grant is readable.
+   */
+  box?: SecretBox;
+  /** Credential reads. Default: a JSON line on stdout, as the broker service writes its own. */
+  audit?: (e: GrantCredentialAudit) => void;
 }
 
 const NOT_SAVED =
@@ -76,9 +87,12 @@ export class HostedBrokerClient implements BrokerClient {
     }
 
     const token = `sbr_gt_${randomBytes(24).toString("base64url")}`;
+    const tokenHash = hashGrantToken(token);
+    // Readable: sealed beside its hash, for a later request's router to read back (credential).
+    const sealedToken = req.readable && this.o.box ? await seal(this.o.box, token, grantTokenAad(this.o.accountId, req.id, tokenHash)) : undefined;
     await this.o.db.tx(async (q) => {
       if (this.o.authorized && !(await this.o.authorized(q))) throw new SandboxRouterError("auth", "this key was revoked");
-      const ok = await insertGrant(q, { accountId: this.o.accountId, id: req.id, tokenHash: hashGrantToken(token), expiresAt: req.expiresAt, secrets: stored, principal });
+      const ok = await insertGrant(q, { accountId: this.o.accountId, id: req.id, tokenHash, expiresAt: req.expiresAt, secrets: stored, principal, ...(sealedToken ? { sealedToken } : {}) });
       if (!ok) throw new SandboxRouterError("invalid", `broker: no grant for ${req.id}: it was revoked, or the account is disabled`);
     });
     return { token };
@@ -90,5 +104,25 @@ export class HostedBrokerClient implements BrokerClient {
 
   async revoke(id: string): Promise<void> {
     await revokeGrant(this.o.db, this.o.accountId, id);
+  }
+
+  /**
+   * A readable grant's token, by the sandbox's id, within this account only: what a router built
+   * for a later request fills its stored variable templates with (the gateway base URLs). The
+   * router asks only for a sandbox its caller may see (`connect` checks the owner first).
+   */
+  async credential(id: string): Promise<{ token: string }> {
+    const audit = this.o.audit ?? ((e: GrantCredentialAudit) => console.log(JSON.stringify({ severity: e.type === "refused" ? "WARNING" : "INFO", message: `broker ${e.type}`, ...e })));
+    if (!this.o.box) {
+      audit({ type: "refused", account: this.o.accountId, grant: id, reason: "no key to open sealed tokens" });
+      throw new SandboxRouterError("invalid", "broker: this router can't open a grant's sealed token");
+    }
+    const got = await grantToken(this.o.db, this.o.box, this.o.accountId, id);
+    if ("refused" in got) {
+      audit({ type: "refused", account: this.o.accountId, grant: id, reason: got.refused });
+      throw new SandboxRouterError("invalid", `broker: ${got.refused}`);
+    }
+    audit({ type: "credential", account: this.o.accountId, grant: id });
+    return got;
   }
 }

@@ -40,7 +40,8 @@ export class AccountCredentials {
   private readonly log: (msg: string, err?: unknown) => void;
 
   constructor(
-    private readonly box: SecretBox,
+    /** The KEK that opens saved keys; the hosted broker client seals readable grant tokens with it too. */
+    readonly box: SecretBox,
     opts: CredentialsOptions = {},
   ) {
     this.ttlMs = opts.ttlMs ?? 5 * 60_000;

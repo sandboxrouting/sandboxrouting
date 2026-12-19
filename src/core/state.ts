@@ -46,8 +46,13 @@ interface Base {
    * variables, which the router adds to every command it runs in the box. Unresolved: plain values
    * and `op://` references, never a value read from a reference, so another process re-reads them.
    * Kept while the box is live; an ended record drops it.
+   *
+   * `grant`: the variables that carry the box's broker grant (gateway base URLs, the proxy URL with
+   * its password, the proxy's CA paths) with the grant's credential written as `{grant}`, never the
+   * credential itself. Set by `created`. Another process reads the credential from the broker
+   * (`BrokerClient.credential`) and fills it in.
    */
-  execEnv?: { env: Record<string, string>; envFrom?: EnvSource[] };
+  execEnv?: { env: Record<string, string>; envFrom?: EnvSource[]; grant?: Record<string, string> };
 }
 
 export type SandboxRecord =
@@ -69,7 +74,8 @@ export type SandboxRecord =
 export type StopReason = "killed" | "expired" | "gone";
 
 export type SandboxEvent =
-  | { type: "created"; providerSandboxId: string; timeoutSec: number; cpu?: number; memoryMiB?: number }
+  /** `grantEnv`: `execEnv.grant`, for a box that takes its variables per command and holds a grant. */
+  | { type: "created"; providerSandboxId: string; timeoutSec: number; cpu?: number; memoryMiB?: number; grantEnv?: Record<string, string> }
   /** The provider made the box, but it isn't usable yet (its network is being locked): still `creating`, with the box's id. */
   | { type: "made"; providerSandboxId: string }
   /** `providerSandboxId`: the box the provider made anyway, when its record couldn't say so. */
@@ -165,6 +171,7 @@ export function transition(rec: SandboxRecord, ev: SandboxEvent, now: number): S
         providerSandboxId: ev.providerSandboxId,
         expiresAt: iso(now + ev.timeoutSec * 1000),
         segments: [{ start: iso(now) }],
+        ...(ev.grantEnv ? { execEnv: { ...(base.execEnv ?? { env: {} }), grant: ev.grantEnv } } : {}),
       };
     case "made":
       if (rec.state !== "creating") break;

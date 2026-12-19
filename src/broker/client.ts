@@ -1,5 +1,5 @@
 // How the router talks to a broker: grant a sandbox its secrets, move the grant's deadline with
-// the sandbox's, revoke it at kill. The broker may run in this process (LocalBrokerClient) or
+// the sandbox's, revoke it at kill, and read a readable grant's credential back on reconnect. The broker may run in this process (LocalBrokerClient) or
 // elsewhere behind its admin API (HttpBrokerClient), self-hosted or hosted.
 
 import { SandboxRouterError } from "../core/errors.js";
@@ -30,6 +30,12 @@ export interface GrantRequest {
   network?: WireNetwork;
   /** The box uses the forward proxy: with no `network`, anything but internal addresses. */
   proxy?: boolean;
+  /**
+   * The router may read the box's credential back later (`credential`): for a box whose variables
+   * go with every command (`envAtCreate: false`), so a process that reconnects can rebuild the ones
+   * that carry the grant. Without it the broker keeps only the token's hash.
+   */
+  readable?: boolean;
 }
 
 /** What a broker serves, from its admin API (`GET /v1/capabilities`). */
@@ -64,6 +70,12 @@ export interface BrokerClient {
   proxyInfo?(): Promise<ProxyInfo>;
   /** Replaces a grant's network policy (the setup network narrowed to the runtime one). */
   setNetwork?(id: string, network: WireNetwork): Promise<void>;
+  /**
+   * The box-side credential of a live grant made `readable` (the token in its gateway URLs and its
+   * proxy password), by grant id. Refused for a grant that was revoked, has expired or wasn't made
+   * readable; audited. What a reconnecting router fills its stored variable templates with.
+   */
+  credential?(id: string): Promise<{ token: string }>;
 }
 
 export interface HttpBrokerOptions {
@@ -153,5 +165,10 @@ export class HttpBrokerClient implements BrokerClient {
 
   async setNetwork(id: string, network: WireNetwork): Promise<void> {
     await this.call("PATCH", `/v1/grants/${encodeURIComponent(id)}`, { network });
+  }
+
+  async credential(id: string): Promise<{ token: string }> {
+    const out = (await this.call("GET", `/v1/grants/${encodeURIComponent(id)}/credential`)) as { token: string };
+    return { token: out.token };
   }
 }

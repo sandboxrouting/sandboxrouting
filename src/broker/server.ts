@@ -6,6 +6,8 @@
 //       POST   /v1/grants        { id, expiresAt, secrets: [...] } → 201 { id, token, expiresAt }
 //       PATCH  /v1/grants/:id    { expiresAt?, network? }          → 200
 //       DELETE /v1/grants/:id                                       → 204
+//       GET    /v1/grants/:id/credential  → 200 { id, token, expiresAt }: a live grant made
+//              `readable` (404 revoked or unknown, 410 expired, 409 not readable); audited
 //       GET    /v1/capabilities  → { gateway, proxy?: { url, socks5, ca } }
 //       GET    /healthz                                             → 200
 //
@@ -27,6 +29,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createServer as createNetServer, isIP, type AddressInfo, type Server as NetServer, type Socket } from "node:net";
 import { TLSSocket } from "node:tls";
 import { isSecretRef } from "../core/secrets/types.js";
+import { SandboxRouterError } from "../core/errors.js";
 import type { Secrets } from "../core/secrets/index.js";
 import type { CompiledNetwork } from "../core/environments/types.js";
 import { forwardGateway, parseGatewayPath, redactGatewayPath, sendJson } from "./gateway.js";
@@ -60,6 +63,7 @@ export type AuditEvent =
   | { type: "extend"; id: string; expiresAt: number }
   | { type: "network"; id: string; mode: CompiledNetwork["mode"] }
   | { type: "revoke"; id: string }
+  | { type: "credential"; id: string }
   | { type: "request"; id: string; name: string; host: string; method: string; path: string; status: number }
   | ProxyAuditEvent;
 
@@ -70,6 +74,8 @@ interface Grant {
   secrets: Map<string, GrantSecret>;
   /** For the forward proxy: what the box may reach. Absent: the grant can't use the proxy. */
   network?: CompiledNetwork;
+  /** The box's credential, kept (in memory, as everything here) only for a grant made `readable`. */
+  token?: string;
 }
 
 const MAX_ADMIN_BODY = 1 << 20;
@@ -222,7 +228,14 @@ export class Broker {
     if (network && !this.forward) throw new BrokerError(400, "this broker doesn't run the forward proxy (start it with a CA)");
     this.revoke(req.id, true);
     const token = `sbr_gt_${randomBytes(24).toString("base64url")}`;
-    const g: Grant = { id: req.id, tokenHash: hash(token), expiresAt: req.expiresAt, secrets: new Map(req.secrets.map((s) => [s.name, s])), ...(network ? { network } : {}) };
+    const g: Grant = {
+      id: req.id,
+      tokenHash: hash(token),
+      expiresAt: req.expiresAt,
+      secrets: new Map(req.secrets.map((s) => [s.name, s])),
+      ...(network ? { network } : {}),
+      ...(req.readable ? { token } : {}),
+    };
     this.grants.set(g.id, g);
     this.byToken.set(g.tokenHash, g.id);
     this.opts.audit?.({ type: "grant", id: g.id, names: [...g.secrets.keys()], expiresAt: g.expiresAt, ...(network ? { network: network.mode, proxy: true as const } : {}) });
@@ -240,6 +253,24 @@ export class Broker {
     this.opts.audit?.({ type: "network", id, mode: g.network.mode });
     this.forward?.recheck(id);
     return true;
+  }
+
+  /**
+   * A live grant's box-side credential, for a router that reconnects to a box whose variables go
+   * with every command. Only a grant made `readable`; refused once it is revoked or past its
+   * deadline. One audit line either way, never the token.
+   */
+  credential(id: string): { id: string; token: string; expiresAt: number } {
+    const g = this.grants.get(id);
+    const refuse = (status: number, reason: string): never => {
+      this.opts.audit?.({ type: "refused", reason, path: `/v1/grants/${id}/credential`, id });
+      throw new BrokerError(status, reason);
+    };
+    if (!g) return refuse(404, `no grant ${id}: revoked, or never made`);
+    if (g.expiresAt <= this.now()) return refuse(410, `grant ${id} has expired`);
+    if (!g.token) return refuse(409, `grant ${id} wasn't made readable`);
+    this.opts.audit?.({ type: "credential", id });
+    return { id, token: g.token, expiresAt: g.expiresAt };
   }
 
   extend(id: string, expiresAt: number): boolean {
@@ -310,6 +341,8 @@ export class Broker {
         const body = (await readJson(req)) as GrantRequest;
         return send(res, 201, await this.grant(body));
       }
+      const c = /^\/v1\/grants\/([^/?]+)\/credential$/.exec(path);
+      if (c && req.method === "GET") return send(res, 200, this.credential(decodeURIComponent(c[1]!)));
       const m = /^\/v1\/grants\/([^/?]+)$/.exec(path);
       if (m) {
         const id = decodeURIComponent(m[1]!);
@@ -374,6 +407,7 @@ export function checkGrant(req: GrantRequest): void {
   if (typeof req.id !== "string" || !ID.test(req.id)) throw new BrokerError(400, "id must be 1 to 200 letters, digits, '.', '_', ':' or '-'");
   if (typeof req.expiresAt !== "number" || !Number.isFinite(req.expiresAt)) throw new BrokerError(400, "expiresAt must be a time in ms");
   if (req.proxy !== undefined && typeof req.proxy !== "boolean") throw new BrokerError(400, "proxy must be true or false");
+  if (req.readable !== undefined && typeof req.readable !== "boolean") throw new BrokerError(400, "readable must be true or false");
   if (req.network !== undefined) {
     const problem = wireNetworkProblem(req.network);
     if (problem) throw new BrokerError(400, problem);
@@ -445,5 +479,13 @@ export class LocalBrokerClient implements BrokerClient {
   }
   async setNetwork(id: string, network: WireNetwork): Promise<void> {
     if (!this.broker.setNetwork(id, network)) throw new BrokerError(404, `no grant ${id}`);
+  }
+  async credential(id: string): Promise<{ token: string }> {
+    try {
+      return { token: this.broker.credential(id).token };
+    } catch (err) {
+      if (err instanceof BrokerError) throw new SandboxRouterError("invalid", `broker: ${err.message}`);
+      throw err;
+    }
   }
 }

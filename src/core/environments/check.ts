@@ -312,18 +312,18 @@ async function checkOne(router: SandboxRouter, ref: string | EnvironmentSpec, pr
       });
     }
 
-    // A destination only the setup network allowed.
+    // A destination only the setup network allowed: blocked after setup each way out of the box,
+    // directly and through its proxy (where the narrowed policy is enforced), like the canary.
     const setupPolicy = resolved.environment?.setup?.network;
     if (setupPolicy) {
       const sc = compileNetwork(setupPolicy);
       const only = sc.allow.find((e) => (e.kind === "host" || e.kind === "ipv4") && !coveredBy(n.allow, e));
-      if (sc.mode === "open" && restricts(policy)) {
-        const probe = { key: "s0", host: blocked.host, port: blocked.ports[0] ?? 443, tls: false, direct: true };
-        add({ check: "setup", target: `${probe.host}:${probe.port}`, expect: "blocked after setup", result: "skip" }, probe);
-      } else if (only) {
-        const host = only.kind === "host" ? only.host : ipHost(only);
-        const probe = { key: "s0", host, port: ("port" in only ? only.port : undefined) ?? 443, tls: false, direct: true };
-        add({ check: "setup", target: only.text, expect: "blocked after setup", result: "skip" }, probe);
+      const target = sc.mode === "open" && restricts(policy) ? { host: blocked.host, port: blocked.ports[0] ?? 443, text: undefined } : only ? { host: only.kind === "host" ? only.host : ipHost(only), port: ("port" in only ? only.port : undefined) ?? 443, text: only.text } : undefined;
+      if (target) {
+        for (const [i, direct] of ways.entries()) {
+          const text = `${target.text ?? `${target.host}:${target.port}`}${ways.length > 1 ? (direct ? " (direct)" : " (via the box's proxy)") : ""}`;
+          add({ check: "setup", target: text, expect: "blocked after setup", result: "skip" }, { key: `s${i}`, host: target.host, port: target.port, tls: false, direct });
+        }
       } else rows.push({ check: "setup", expect: "blocked after setup", result: "skip", detail: "the setup network allows nothing the runtime one doesn't" });
     }
 

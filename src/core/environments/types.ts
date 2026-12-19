@@ -5,6 +5,7 @@
 
 import type { Capability, EnvSource, Isolation, SandboxOS, SecretBindingSpec, SecretProtection } from "../types.js";
 import type { NetworkEntry } from "./entries.js";
+import type { NetworkPreset } from "./presets.js";
 
 /** Fields of an environment a request may not override (merge.ts). Security fields are always locked: a request can only tighten them. */
 export type LockableField = "image" | "template" | "cpu" | "memoryMiB" | "env" | "providers" | "strategy" | "region";
@@ -210,6 +211,8 @@ export interface AppliedEnvironment {
   setup?: SetupSpec;
   /** The environment's own brokered secrets (a repository's `auth` names one). */
   secrets?: Record<string, SecretBindingSpec>;
+  /** The environment's `maxTimeoutSec`: no box made from it lives longer per request, `setTimeout` or `resume`. */
+  maxTimeoutSec?: number;
 }
 
 /** What a box made from an environment records (SandboxRecord.environment), set at reservation. */
@@ -224,6 +227,8 @@ export interface EnvironmentRecord {
   network: BoxNetwork;
   /** Absent when the environment has nothing to bring up (no repos, files or setup). */
   bringUp?: BringUpRecord;
+  /** The environment's `maxTimeoutSec`, which `setTimeout` and `resume` are held to (`reserveDeadline`, `reserveResume`). */
+  maxTimeoutSec?: number;
 }
 
 /** A box's network as its record keeps it (one home: set at reservation, replaced only by the `networkSwitched` event). */
@@ -268,6 +273,8 @@ export interface EnvironmentPlanContext {
   routerProxy?: { available: true; endpoint?: ProxyEndpoint } | { available: false; reason: string };
   /** Config `providers.<id>.network.declared`, by provider id: an operator's statement about egress the provider can't set per box. */
   declared?: Record<string, DeclaredNetwork>;
+  /** The router's network presets (`SandboxRouter.networkPresets`), for comparing policies that name them. Default the built-in table. */
+  presets?: Record<string, NetworkPreset>;
 }
 
 /** Where boxes reach the router's forward proxy: what a lock to it allows. */

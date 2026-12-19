@@ -54,7 +54,7 @@
 
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
-import { checkCallerSpec, type SandboxRouter } from "../core/router.js";
+import { checkCallerSpec, checkCallerVersion, type SandboxRouter } from "../core/router.js";
 import { classify, NoProviderAvailableError, SandboxRouterError, type ErrorKind } from "../core/errors.js";
 import type { JobManagerApi, JobRunOptions, JobSpec, JobView } from "../core/jobs/types.js";
 import type { SandboxSpec } from "../core/types.js";
@@ -358,6 +358,7 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
         if (method === "POST") {
           const key = idempotencyKey(req);
           const spec = callerSpec(await json<SandboxSpec>(req));
+          await checkCallerVersion(router, spec.environment);
           let sbx;
           try {
             sbx = await router.create(spec, key === undefined ? {} : { idempotencyKey: key });
@@ -390,6 +391,7 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
           if (!b || typeof b !== "object" || Array.isArray(b) || (b.environment === undefined) === (b.network === undefined)) return send(res, 400, { error: "the body is {environment} (a name) or {network} (a policy), not both" });
           if (b.environment !== undefined && typeof b.environment !== "string") return send(res, 400, { error: "environment is a name, or name@version" });
           if (b.widen !== undefined && typeof b.widen !== "boolean") return send(res, 400, { error: "widen is true or false" });
+          await checkCallerVersion(router, b.environment);
           const target = b.environment !== undefined ? { environment: b.environment as string } : { network: b.network as NetworkPolicy };
           // Widening is a person's decision: here, only where the operator lets REST edit definitions.
           const mayWiden = router.config.environments.restWrites && b.widen !== false;
@@ -399,6 +401,7 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
         if (sub === "move" && method === "POST") {
           const b = await json<{ workdir?: string; spec?: SandboxSpec }>(req);
           if (b.workdir !== undefined && typeof b.workdir !== "string") return send(res, 400, { error: "workdir must be a path" });
+          if (b.spec !== undefined) await checkCallerVersion(router, callerSpec(b.spec).environment);
           const sbx = await router.move(id, { workdir: b.workdir, spec: b.spec === undefined ? undefined : callerSpec(b.spec) });
           return send(res, 201, { ...(await sbx.info()), route: sbx.route });
         }
@@ -446,7 +449,7 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
       if (!id) {
         if (method === "POST") {
           const spec = await json<JobSpec>(req);
-          if (spec && typeof spec === "object" && spec.sandbox !== undefined) callerSpec(spec.sandbox);
+          if (spec && typeof spec === "object" && spec.sandbox !== undefined) await checkCallerVersion(router, callerSpec(spec.sandbox)?.environment);
           // run() checks the request (checkJobSpec): an invalid one rejects before the claim, as a 400.
           const { first, done } = start((opts) => jobsApi.run(spec, opts));
           const started = await first;

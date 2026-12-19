@@ -297,13 +297,16 @@ export function prepareHash(spec: ResolvedSpec, provider: string, prepareVersion
 export const buildKey = (environment: string, hash: string, provider: string) => `${environment}@${hash}/${provider}`;
 
 /**
- * An artifact's name: `sbr-<env>-<hash12>`, at most `max` characters (the environment's name is
- * shortened, never the hash), so names never collide and an orphan is recognisable by its prefix.
+ * An artifact's name: `sbr-<env>-<hash12>-<ledger id>`, at most `max` characters (the environment's
+ * name is shortened, never the hash or the id), so names never collide, an orphan is recognisable
+ * by its prefix, and whose it is by its last part. The router names every build it queues with its
+ * ledger's id; without `owner` (plans, before a ledger has one), `sbr-<env>-<hash12>`.
  */
-export function artifactName(environment: string, hash: string, max = 63): string {
-  const room = Math.max(1, max - 5 - hash.length);
+export function artifactName(environment: string, hash: string, owner?: string, max = 63): string {
+  const tail = owner ? `-${owner}` : "";
+  const room = Math.max(1, max - 5 - hash.length - tail.length);
   const env = environment.slice(0, room).replace(/-+$/, "") || "env";
-  return `sbr-${env}-${hash}`;
+  return `sbr-${env}-${hash}${tail}`;
 }
 
 /** The prefix every artifact the router makes starts with (the orphan sweep lists by it). */
@@ -373,22 +376,66 @@ export function measuredSetupMs(data: LedgerData, environment: string, provider:
 /** The variable the build's marker travels in, passed per exec like every other variable on a build box. */
 export const CANARY_ENV = "SBR_PREPARE_CANARY";
 
+/** The shortest variable value the check looks for: shorter ones match too much by chance (`1`, `true`, `prod`). */
+export const MIN_SECRET_SEARCH_LENGTH = 8;
+
 /**
- * A shell script that looks for the marker on a box started from the artifact: in files under /etc,
- * $HOME, /root and the setup's scratch directory (its log), in every process's environment, and in
- * its own. The marker comes split in two variables and is joined in an unexported shell variable,
- * so the search itself never holds it in an environment. Prints `hit <where>` or `clean`.
+ * What the check box searches for, each a needle and what to call a hit (never the value): the
+ * build's marker, and every secret value the build box got (variables read from references or
+ * envFrom), as given and as base64 (its first whole groups, which every encoding of the value starts
+ * with), so a script that writes `$NPM_TOKEN` to a file by name is caught, not only a dump of the
+ * environment.
  */
-export function canarySearchScript(): string {
-  return [
-    `m="\${SBR_CANARY_A}\${SBR_CANARY_B}"`,
-    "unset SBR_CANARY_A SBR_CANARY_B",
-    `[ \${#m} -ge 16 ] || { echo "no marker"; exit 2; }`,
-    `f=$(grep -rlsF -- "$m" /etc "$HOME" /root /tmp/sbr-env 2>/dev/null | head -n 1)`,
-    `if [ -n "$f" ]; then echo "hit file $f"; exit 0; fi`,
-    `for e in /proc/[0-9]*/environ; do if tr '\\000' '\\n' < "$e" 2>/dev/null | grep -qF -- "$m"; then echo "hit environment of $(dirname "$e")"; exit 0; fi; done`,
-    "echo clean",
-  ].join("\n");
+export function searchNeedles(canary: string, secrets: Record<string, string>): { needle: string; what: string }[] {
+  const out = [{ needle: canary, what: "the build's marker" }];
+  const seen = new Set([canary]);
+  for (const [name, value] of Object.entries(secrets).sort(([a], [b]) => a.localeCompare(b))) {
+    if (value.length < MIN_SECRET_SEARCH_LENGTH) continue;
+    const bytes = Buffer.from(value, "utf8");
+    const b64 = bytes.subarray(0, bytes.length - (bytes.length % 3)).toString("base64");
+    for (const [needle, what] of [
+      [value, `the value of ${name}`],
+      [b64, `the value of ${name}, base64-encoded`],
+    ] as const) {
+      if (needle.length < MIN_SECRET_SEARCH_LENGTH || seen.has(needle)) continue;
+      seen.add(needle);
+      out.push({ needle, what });
+    }
+  }
+  return out;
+}
+
+/** The variables that carry the needles to the check box: each split in two, so no single variable holds one. */
+export function needleEnv(needles: { needle: string }[]): Record<string, string> {
+  const env: Record<string, string> = {};
+  needles.forEach(({ needle }, i) => {
+    const half = Math.floor(needle.length / 2);
+    env[`SBR_NEEDLE_${i}_A`] = needle.slice(0, half);
+    env[`SBR_NEEDLE_${i}_B`] = needle.slice(half);
+  });
+  return env;
+}
+
+/**
+ * A shell script that looks for each of `count` needles on a box started from the artifact: in
+ * files under /etc, $HOME, /root and the setup's scratch directory (its log), and in every
+ * process's environment. Each needle comes split in two variables (`needleEnv`) and is joined in an
+ * unexported shell variable, so the search itself never holds one in an environment. Prints
+ * `hit <index> <where>` for the first it finds, or `clean`.
+ */
+export function canarySearchScript(count = 1): string {
+  const lines: string[] = [];
+  for (let i = 0; i < count; i++) lines.push(`n${i}="\${SBR_NEEDLE_${i}_A}\${SBR_NEEDLE_${i}_B}"`, `unset SBR_NEEDLE_${i}_A SBR_NEEDLE_${i}_B`);
+  lines.push(`[ \${#n0} -ge 16 ] || { echo "no marker"; exit 2; }`);
+  for (let i = 0; i < count; i++) {
+    lines.push(
+      `f=$(grep -rlsF -- "$n${i}" /etc "$HOME" /root /tmp/sbr-env 2>/dev/null | head -n 1)`,
+      `if [ -n "$f" ]; then echo "hit ${i} file $f"; exit 0; fi`,
+      `for e in /proc/[0-9]*/environ; do if tr '\\000' '\\n' < "$e" 2>/dev/null | grep -qF -- "$n${i}"; then echo "hit ${i} environment of $(dirname "$e")"; exit 0; fi; done`,
+    );
+  }
+  lines.push("echo clean");
+  return lines.join("\n");
 }
 
 // ------------------------------------------------------------------ the declarative recipe

@@ -51,6 +51,12 @@ export type ProviderMark =
 
 export interface LedgerData {
   version: 1;
+  /**
+   * This ledger's own name, made the first time it queues a prepared build: the last part of every
+   * artifact name it makes, so routers with different ledgers on one provider account never delete
+   * each other's artifacts.
+   */
+  id?: string;
   sandboxes: Record<string, SandboxRecord>;
   marks: ProviderMark[];
   /**

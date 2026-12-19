@@ -22,13 +22,13 @@ import type { CompiledNetwork } from "../core/environments/types.js";
 import type { CertificateAuthority } from "./ca.js";
 import type { GrantSecret } from "./client.js";
 import { forwardWithSecrets, sendJson } from "./gateway.js";
-import { decide, systemLookup, type ProxyLookup } from "./policy.js";
+import { decide, stillAllowed, systemLookup, type ProxyLookup } from "./policy.js";
 
 /** What the proxy needs of a live grant. */
 export interface ProxyGrant {
   id: string;
-  /** What the box may reach. */
-  network: CompiledNetwork;
+  /** What the box may reach: the grant's policy now (a getter, so a replaced policy shows). */
+  readonly network: CompiledNetwork;
   /** Brokered secrets, by the hosts they are bound to. */
   secrets: GrantSecret[];
   /** A secret's value (resolved by the broker). */
@@ -83,6 +83,8 @@ export class ForwardProxy {
   /** Serves the requests inside an intercepted tunnel. */
   private readonly inner: Server;
   private readonly tunnels = new WeakMap<object, { grant: ProxyGrant; host: string; address: string; port: number }>();
+  /** Open connections per grant id (tunnels, intercepted or not, and plain-HTTP forwards in flight), to cut when its policy narrows. */
+  private readonly live = new Map<string, Set<{ grant: ProxyGrant; host: string; port: number; address: string; cut: () => void }>>();
 
   constructor(private readonly opts: ForwardProxyOptions) {
     this.lookup = opts.lookup ?? systemLookup;
@@ -104,6 +106,39 @@ export class ForwardProxy {
       this.contexts.set(h, c);
     }
     return c;
+  }
+
+  /**
+   * Holds an allowed connection under its grant until it closes. Checked again against the grant's
+   * policy as it is now: a policy replaced while `decide` was resolving the name applies here.
+   * Answers false (nothing kept) when that policy refuses it.
+   */
+  private track(grant: ProxyGrant, host: string, port: number, address: string, cut: () => void, closed: { once(ev: "close", fn: () => void): unknown }): boolean {
+    if (!stillAllowed(grant.network, host, port, address)) return false;
+    let set = this.live.get(grant.id);
+    if (!set) this.live.set(grant.id, (set = new Set()));
+    const entry = { grant, host, port, address, cut };
+    set.add(entry);
+    closed.once("close", () => {
+      set.delete(entry);
+      if (!set.size && this.live.get(grant.id) === set) this.live.delete(grant.id);
+    });
+    return true;
+  }
+
+  /**
+   * After a grant's policy was replaced (or the grant revoked: `all`): cuts its open connections
+   * that the policy now refuses. Answers how many were cut.
+   */
+  recheck(id: string, all = false): number {
+    let n = 0;
+    for (const c of [...(this.live.get(id) ?? [])]) {
+      if (!all && stillAllowed(c.grant.network, c.host, c.port, c.address)) continue;
+      this.refuse(all ? "grant revoked" : "no longer allowed by the grant's network policy", shown(c.host, c.port), id);
+      c.cut();
+      n++;
+    }
+    return n;
   }
 
   private refuse(reason: string, path: string, id?: string): void {
@@ -169,11 +204,18 @@ export class ForwardProxy {
       res.writeHead(403, { "x-sbr-egress": "denied", "content-type": "application/json" }).end(JSON.stringify({ error: `blocked by the sandbox's network policy: ${d.reason}` }));
       return;
     }
-    this.opts.audit?.({ type: "proxy", id: grant.id, via: "http", target, action: "forward" });
     // In the clear: no brokered secret is added here (it would cross the network unencrypted).
     const headers: Record<string, string | string[]> = {};
     for (const [k, v] of Object.entries(req.headers)) if (v !== undefined && !HOP.has(k)) headers[k] = v;
     const up = httpRequest({ host: d.address, port, method: req.method, path: `${u.pathname}${u.search}`, headers });
+    if (!this.track(grant, host, port, d.address, () => (up.destroy(), res.destroy()), res)) {
+      up.destroy();
+      this.refuse("no longer allowed by the grant's network policy", target, grant.id);
+      req.resume();
+      res.writeHead(403, { "x-sbr-egress": "denied", "content-type": "application/json" }).end(JSON.stringify({ error: "blocked by the sandbox's network policy" }));
+      return;
+    }
+    this.opts.audit?.({ type: "proxy", id: grant.id, via: "http", target, action: "forward" });
     res.on("close", () => up.destroy());
     up.on("response", (r) => {
       const out: Record<string, string | string[]> = {};
@@ -247,6 +289,10 @@ export class ForwardProxy {
   private async open(socket: Socket, grant: ProxyGrant, host: string, port: number, address: string, via: ProxyVia, head: Buffer, ok: () => void, fail: () => void): Promise<void> {
     const target = shown(host, port);
     const bound = port === 443 && !isIP(host) && grant.secrets.some((s) => s.hosts.includes(host));
+    if (!this.track(grant, host, port, address, () => socket.destroy(), socket)) {
+      this.refuse("no longer allowed by the grant's network policy", target, grant.id);
+      return fail();
+    }
     if (bound) {
       this.opts.audit?.({ type: "proxy", id: grant.id, via, target, action: "intercept" });
       ok();

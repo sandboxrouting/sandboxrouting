@@ -76,7 +76,8 @@ export const modalProvider = defineProvider({
       control: "allowlist",
       match: ["host", "ip", "cidr4"],
       setAt: "create",
-      liveUpdate: true,
+      // setNetwork can't read the policy back: the API only accepts it.
+      liveUpdate: "unconfirmed",
       enforced: "outside",
       refused: { wildcard: "modal's *. domain wildcards aren't documented to exclude the apex" },
       source: "https://modal.com/docs/guide/sandbox-networking (npm modal 0.11.1 SandboxCreateParams, SandboxUpdateNetworkPolicyParams)",

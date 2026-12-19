@@ -285,7 +285,8 @@ export const vercelProvider = defineProvider({
       denylist: ["ip", "cidr4"],
       denyWins: true,
       setAt: "create",
-      liveUpdate: true,
+      // setNetwork can't read the policy back: the API only accepts it.
+      liveUpdate: "unconfirmed",
       dnsWithAllowlist: "allowed",
       enforced: "outside",
       refused: { wildcard: "vercel's *. wildcards aren't documented to exclude the apex or to match every depth" },

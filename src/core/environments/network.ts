@@ -27,6 +27,17 @@ export function restricts(policy: NetworkPolicy | undefined): policy is NetworkP
   return policy !== undefined && (policy.mode !== "open" || Boolean(policy.deny?.length));
 }
 
+/**
+ * Whether a box with these policies (the runtime network, and the setup network while setup runs)
+ * reaches anything at all beyond what an egress lock to the broker leaves it: any policy that
+ * restricts but still allows something goes through an egress proxy (Docker's, or the router's),
+ * and the box reaches whatever it allows. `open` with no deny list and `none` hand the adapter no
+ * proxy, so a box sealed to the broker stays sealed.
+ */
+export function networkLeavesBox(...policies: (NetworkPolicy | undefined)[]): boolean {
+  return policies.some((p) => restricts(p) && compileNetwork(p).mode !== "none");
+}
+
 /** How the provider's own control (or Docker's egress proxy) would enforce it, when it can. */
 function nativePlan(n: CompiledNetwork, adapter: ProviderAdapter): { enforcement: NetworkEnforcement; via: string } | { problem: string } {
   const problem = egressProblem(n, adapter.info);
@@ -117,17 +128,27 @@ function combined(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, c
   // Through the router's proxy, the grant's policy is replaced after setup: any setup network works.
   if (runtime.path === "proxy") return { ...runtime, plan: { ...runtime.plan, via: `${runtime.plan.via ?? id}; the setup network until setup ends` } };
   // A setup network that differs: applied at create, replaced by the runtime one after setup.
-  const switchable = runtime.path === "native" && Boolean(adapter.info.egress?.liveUpdate && adapter.setNetwork) && runtime.plan.enforcement !== "none";
+  // Only through a live update the provider confirms: an unconfirmed one may leave the setup network in force.
+  // An open runtime network (nothing to enforce) with a narrower setup network: the setup network
+  // at create, then open after setup, the same way.
+  const live = adapter.info.egress?.liveUpdate === true && Boolean(adapter.setNetwork);
+  const switchable = live && ((runtime.path === "native" && runtime.plan.enforcement !== "none") || runtime.path === "none");
   if (switchable) {
     const forSetup = facetFor(setup, adapter, ctx, false);
     if ("problem" in forSetup) return { problem: `setup network "${setup.mode}": ${forSetup.problem.replace(/^network "[a-z]+": /, "")}` };
     if (forSetup.path !== "native" && forSetup.path !== "none") return { problem: `setup network "${setup.mode}": ${id} can't carry it itself, and the runtime network doesn't go through the router's proxy` };
+    if (runtime.path === "none") return { plan: { ...forSetup.plan, mode, via: `${forSetup.plan.via ?? id} until setup ends; open after` }, path: "native" };
     return { ...runtime, plan: { ...runtime.plan, via: `${runtime.plan.via ?? id}; the setup network until setup ends` } };
   }
-  // Can't switch: fine only when setup asks for no more than the box will have anyway.
-  const wider = policy ? narrows(policy, setup) : undefined;
-  if (wider === undefined) return runtime;
-  return { problem: `network "${mode}": the setup network is wider (${wider}), and ${id} can't narrow egress after setup` };
+  // Can't switch, so setup would run with the runtime network: refused either way, never quietly
+  // wider (setup reaching what the box may not) or quietly wider than setup asked (docs/environments.md, "Setup network").
+  const why = adapter.info.egress?.liveUpdate === "unconfirmed" ? `${id} can't confirm a changed egress policy after setup` : `${id} can't change egress after setup`;
+  const open: NetworkPolicy = { mode: "open" };
+  const wider = narrows(policy ?? open, setup, ctx.presets);
+  if (wider !== undefined) return { problem: `network "${mode}": the setup network is wider (${wider}), and ${why}` };
+  const narrower = narrows(setup, policy ?? open, ctx.presets);
+  if (narrower !== undefined) return { problem: `network "${mode}": the setup network is narrower (the runtime network reaches more: ${narrower}), and ${why}, so setup would run with the runtime network` };
+  return runtime;
 }
 
 function facetFor(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, ctx: EnvironmentPlanContext, proxyOnly: boolean): Facet {
@@ -227,7 +248,7 @@ export function networkSteps(policy: NetworkPolicy | undefined, adapter: Provide
   if (!eg || ctx.declared?.[adapter.info.id]) return {};
   let initial = runtime;
   let afterSetup: CompiledNetwork | undefined;
-  if (differs && eg.liveUpdate && adapter.setNetwork) {
+  if (differs && eg.liveUpdate === true && adapter.setNetwork) {
     initial = sc;
     afterSetup = runtime;
   }

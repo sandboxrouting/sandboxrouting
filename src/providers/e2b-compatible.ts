@@ -285,12 +285,15 @@ export function e2bCompatible(o: E2bCompatibleOptions): ProviderAdapter {
       // A full replacement: what the body omits is cleared.
       const body = n.mode === "none" ? { allow_internet_access: false, allowOut: [], denyOut: [ALL_TRAFFIC] } : { ...(f.network ?? {}), ...(f.allow_internet_access === undefined ? {} : { allow_internet_access: f.allow_internet_access }) };
       await api(ctx, `/sandboxes/${encodeURIComponent(sandboxId)}/network`, { method: "PUT", body });
-      // Confirmed by reading it back.
+      // Confirmed by reading it back: both lists (the deny list is what makes `limited` restrictive) and internet access.
       const got = await api<{ allowInternetAccess?: boolean; network?: { allowOut?: string[]; denyOut?: string[] } }>(ctx, `/sandboxes/${encodeURIComponent(sandboxId)}`);
-      const want = (body as { allowOut?: string[] }).allowOut ?? [];
-      const have = got.network?.allowOut ?? [];
-      const sameList = want.length === have.length && want.every((x) => have.includes(x));
-      if (n.mode === "none" ? got.allowInternetAccess === true : !sameList) throw new Error(`${id}: sandbox ${sandboxId} doesn't show the network policy just set`);
+      const sameList = (want: string[] = [], have: string[] = []) => new Set(want).size === new Set(have).size && want.every((x) => have.includes(x));
+      const sent = body as { allowOut?: string[]; denyOut?: string[]; allow_internet_access?: boolean };
+      const ok =
+        n.mode === "none"
+          ? got.allowInternetAccess === false
+          : sameList(sent.allowOut, got.network?.allowOut) && sameList(sent.denyOut, got.network?.denyOut) && (sent.allow_internet_access !== true || got.allowInternetAccess !== false);
+      if (!ok) throw new Error(`${id}: sandbox ${sandboxId} doesn't show the network policy just set`);
     };
   }
 

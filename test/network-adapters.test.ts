@@ -306,14 +306,17 @@ describe("live updates: replaced whole, then confirmed", () => {
   it("e2b: PUT /sandboxes/{id}/network, confirmed by reading the sandbox", async () => {
     const puts: unknown[] = [];
     let allowOut: string[] = [];
+    let denyOut: string[] | undefined = [];
+    let keepDeny = true;
     const { url } = await mock((r) => {
       if (r.method === "PUT" && r.path === "/sandboxes/e1/network") {
         const b = r.json();
         puts.push(b);
         allowOut = b.allowOut ?? [];
+        denyOut = keepDeny ? b.denyOut : undefined;
         return { json: {} };
       }
-      if (r.method === "GET" && r.path === "/sandboxes/e1") return { json: { sandboxID: "e1", allowInternetAccess: puts.length < 2, network: { allowOut } } };
+      if (r.method === "GET" && r.path === "/sandboxes/e1") return { json: { sandboxID: "e1", allowInternetAccess: puts.length < 2, network: { allowOut, ...(denyOut ? { denyOut } : {}) } } };
       return undefined;
     });
     const c = ctx({ E2B_API_KEY: "k", E2B_API_URL: url });
@@ -323,5 +326,14 @@ describe("live updates: replaced whole, then confirmed", () => {
       { allowOut: ["files.pythonhosted.org", "pypi.org"], denyOut: ["0.0.0.0/0", ...META], allow_internet_access: true },
       { allow_internet_access: false, allowOut: [], denyOut: ["0.0.0.0/0"] },
     ]);
+    // A sandbox that kept the allow list but not the deny list is still open: not confirmed.
+    keepDeny = false;
+    puts.length = 0;
+    await expect(e2bProvider.setNetwork!("e1", NAMES, c)).rejects.toThrow(/doesn't show the network policy/);
+  });
+
+  it("agent37: an instance that doesn't report its policy can't confirm a change", async () => {
+    const { url } = await mock((r) => (r.path === "/instances/a1" ? (r.method === "PATCH" ? { json: {} } : { json: { id: "a1" } }) : undefined));
+    await expect(agent37Provider.setNetwork!("a1", NONE, ctx({ AGENT37_API_URL: url, AGENT37_API_KEY: "k" }))).rejects.toThrow(/can't be confirmed/);
   });
 });

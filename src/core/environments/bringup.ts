@@ -85,12 +85,15 @@ export interface BringUpInput {
   network?: BringUpNetwork;
 }
 
-/** How long a bring-up may take after the box is created: room for repos and files, the setup and the readiness check. */
+/** What each repository adds to a bring-up's time limit: a clone may take up to 600 s (one exec), an archive a fetch and a push. */
+export const REPO_BRING_UP_SEC = 600;
+
+/** How long a bring-up may take after the box is created: room for files, each repository, the setup and the readiness check. */
 export function bringUpTimeoutSec(applied: AppliedEnvironment): number {
   const s = applied.setup;
   const setup = s?.script !== undefined ? (s.timeoutSec ?? DEFAULT_SETUP_TIMEOUT_SEC) : 0;
   const ready = s?.ready ? (s.ready.timeoutSec ?? DEFAULT_READY_TIMEOUT_SEC) : 0;
-  return 300 + setup + ready;
+  return 300 + (applied.repos?.length ?? 0) * REPO_BRING_UP_SEC + setup + ready;
 }
 
 /** Whether an environment has anything to bring up. */

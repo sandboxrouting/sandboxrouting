@@ -189,13 +189,21 @@ describe("the facet, per kind of mismatch (exact or skip)", () => {
     expect(problem(limited("a.example"), fake("p", allowlist({ setAt: "after-create" }), { setNetwork: async () => undefined }))).toMatch(/^provider via p's egress policy, set right after create/);
   });
 
-  it("a setup network: switched after setup where the provider updates live, else only if it's no wider", () => {
+  it("a setup network: switched after setup where the provider updates live, else refused, wider or narrower", () => {
     const live = fake("p", allowlist({ liveUpdate: true }), { setNetwork: async () => undefined });
     const fixed = fake("q", allowlist());
     const setup = limited("a.example", "pypi.org");
     expect(problem(limited("a.example"), live, CTX, setup)).toMatch(/the setup network until setup ends/);
-    expect(problem(limited("a.example"), fixed, CTX, setup)).toMatch(/the setup network is wider .*pypi\.org.*, and q can't narrow egress after setup/);
-    expect(problem(limited("a.example", "pypi.org"), fixed, CTX, limited("pypi.org"))).toMatch(/^provider via/);
+    expect(problem(limited("a.example"), fixed, CTX, setup)).toMatch(/the setup network is wider .*pypi\.org.*, and q can't change egress after setup/);
+    // Narrower: setup would run with the runtime network, so it's refused too, never quietly wider than asked.
+    expect(problem(limited("a.example", "pypi.org"), fixed, CTX, limited("pypi.org"))).toMatch(/the setup network is narrower .*a\.example.*, and q can't change egress after setup, so setup would run with the runtime network/);
+    expect(problem(limited("a.example", "pypi.org"), live, CTX, limited("pypi.org"))).toMatch(/the setup network until setup ends/);
+    // Open at runtime, limited for setup: applied where the provider switches live, refused elsewhere.
+    expect(problem({ mode: "open" }, live, CTX, limited("pypi.org"))).toMatch(/until setup ends; open after/);
+    const open = networkSteps(undefined, live, CTX, limited("pypi.org"));
+    expect(open.create?.allow.map((e) => e.text)).toEqual(["pypi.org"]);
+    expect(open.afterSetup?.mode).toBe("open");
+    expect(problem({ mode: "open" }, fixed, CTX, limited("pypi.org"))).toMatch(/the setup network is narrower .*, and q can't change egress after setup/);
     const steps = networkSteps(limited("a.example"), live, CTX, setup);
     expect(steps.create?.allow.map((e) => e.text)).toEqual(["a.example", "pypi.org"]);
     expect(steps.afterSetup?.allow.map((e) => e.text)).toEqual(["a.example"]);
@@ -308,6 +316,6 @@ describe("bring-up applies the network at the right moments", () => {
   it("a wider setup network on a provider that can't change it live: skipped, with the reason", async () => {
     const a = shell("a", allowlist());
     const r = routerFor([a], [{ name: "py", network: limited("pypi.org"), setup: { script: "true", network: limited("pypi.org", "files.pythonhosted.org") } }]);
-    await expect(r.create({ environment: "py" })).rejects.toThrow(/the setup network is wider .*files\.pythonhosted\.org.*, and a can't narrow egress after setup/);
+    await expect(r.create({ environment: "py" })).rejects.toThrow(/the setup network is wider .*files\.pythonhosted\.org.*, and a can't change egress after setup/);
   });
 });

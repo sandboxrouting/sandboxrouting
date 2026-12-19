@@ -32,7 +32,7 @@ import type { AppliedEnvironment, BoxNetwork, CompiledNetwork, NetworkPolicy, En
 import { contentVersion, FileEnvironmentStore, isWritable, loadEnvironment, type EnvironmentStore, type WritableEnvironmentStore } from "./environments/store.js";
 import { mergeEnvironment } from "./environments/merge.js";
 import { environmentPlan } from "./environments/plan.js";
-import { networkFacet, networkSteps, restricts, ROUTER_PROXY_UNAVAILABLE, type NetworkSteps } from "./environments/network.js";
+import { networkFacet, networkLeavesBox, networkSteps, restricts, ROUTER_PROXY_UNAVAILABLE, type NetworkSteps } from "./environments/network.js";
 import { compileNetwork } from "./environments/compile.js";
 import { OPEN_NETWORK, widerNetwork } from "./environments/switch.js";
 import { canUseImage, IMAGE_TARGET, imageBuilderTarget, imageBuildProblem } from "./environments/image.js";
@@ -50,6 +50,8 @@ import {
   cacheable,
   CANARY_ENV,
   canarySearchScript,
+  needleEnv,
+  searchNeedles,
   canPrepare,
   claimable,
   plannedBuild,
@@ -180,6 +182,24 @@ export function checkCallerSpec(spec: unknown): void {
 }
 
 /**
+ * Checks an environment reference that came from outside the process (REST, MCP): with config
+ * `environments.allowOldVersions` off (the default), `name@version` must name the current version.
+ * An older one may be wider (a person narrowed the environment since), and only a person may widen.
+ * Jobs and moves pin their version themselves, past this check.
+ */
+export async function checkCallerVersion(router: SandboxRouter, ref: unknown): Promise<void> {
+  if (typeof ref !== "string" || router.config.environments.allowOldVersions) return;
+  const parsed = parseEnvironmentRef(ref);
+  if (parsed?.version === undefined) return;
+  const current = await router.environments.get(parsed.name);
+  if (current?.version === parsed.version) return;
+  throw new SandboxRouterError(
+    "invalid",
+    `environment ${ref} isn't ${parsed.name}'s current version${current ? ` (${current.version})` : ""}; over REST and MCP only the current one can be used (config environments.allowOldVersions)`,
+  );
+}
+
+/**
  * The sandbox an idempotency key already stands for, if any: the newest record the same owner
  * made with it inside the window. Keys are per owner, so two callers' keys never collide.
  */
@@ -293,14 +313,39 @@ export interface PrepareReport {
 /** What a box the router makes for itself is for (`createBox`). */
 interface BoxPurpose {
   /** A build box: started fresh (never from a prepared build), every variable passed per exec with the canary, the setup network. */
-  build?: { canary: string };
+  build?: {
+    canary: string;
+    /** Filled by createBox: the secret values the build box gets (variables read from references or envFrom), by name, for the check. */
+    secrets?: Record<string, string>;
+  };
   /** A check box: started from this artifact (setup skipped, as any create from it). */
   verify?: { ref: string };
 }
 
 const DAY = 86_400_000;
+
+/** Refuses a lifetime over the box's environment's `maxTimeoutSec` (a check inside the write that moves the deadline). */
+function overMax(rec: SandboxRecord, timeoutSec: number): void {
+  const max = rec.environment?.maxTimeoutSec;
+  if (max !== undefined && timeoutSec > max) {
+    throw new SandboxRouterError("invalid", `${rec.id} was made from environment ${rec.environment!.name}, whose maxTimeoutSec is ${max}; ${timeoutSec} s is over it`);
+  }
+}
 const until = (t: number | undefined) => (t === undefined ? {} : { until: t });
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** Hex characters of a ledger's id in the names of the artifacts it makes. */
+const LEDGER_ID_LENGTH = 8;
+
+/**
+ * A build about to be queued, named with this ledger's id (made here, in the write, the first time
+ * one is): routers with different ledgers on one provider account never make, or delete, each
+ * other's artifacts (docs/environments.md, "Preparation").
+ */
+function ownedBuild(data: LedgerData, planned: PlannedBuild): PlannedBuild {
+  data.id ??= randomBytes(LEDGER_ID_LENGTH / 2).toString("hex");
+  return { ...planned, artifact: artifactName(planned.environment, planned.hash, data.id) };
+}
 
 /**
  * What bring-up still does on a box started from a prepared artifact: repositories that weren't
@@ -534,7 +579,7 @@ export class SandboxRouter implements RouterApi {
       if (rest.network) rest.network = expandPresets(rest.network, this.networkPresets);
       return { spec: rest };
     }
-    return mergeEnvironment(await this.lookupEnvironment(ref), spec, { presets: this.networkPresets });
+    return mergeEnvironment(await this.lookupEnvironment(ref), spec, { presets: this.networkPresets, defaultTimeoutSec: this.config.defaults.timeoutSec });
   }
 
   /** `resolve`, after merging the request's environment: what create and plan route. */
@@ -661,7 +706,7 @@ export class SandboxRouter implements RouterApi {
   environmentCaps(): EnvironmentPlanContext {
     const declared: Record<string, "none" | "egress-to-proxy"> = {};
     for (const [id, p] of Object.entries(this.config.providers)) if (p.network?.declared) declared[id] = p.network.declared;
-    return { secretCaps: this.secretCaps(), routerProxy: this.routerProxy(), ...(Object.keys(declared).length ? { declared } : {}) };
+    return { secretCaps: this.secretCaps(), routerProxy: this.routerProxy(), presets: this.networkPresets, ...(Object.keys(declared).length ? { declared } : {}) };
   }
 
   /** The network policies the router hands this adapter, and when (create, after create, after setup). */
@@ -678,6 +723,7 @@ export class SandboxRouter implements RouterApi {
     const sp = planSecrets(adapter, bindings, {
       ...this.secretCaps(),
       seal: SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed,
+      networkReach: networkLeavesBox(spec.network, spec.environment?.setup?.network),
       ...(override ? { override } : {}),
     });
     if ("reason" in sp) throw new SandboxRouterError("invalid", `${adapter.info.id}: ${sp.reason}`);
@@ -866,6 +912,11 @@ export class SandboxRouter implements RouterApi {
     // sees the values: the record keeps neither env.
     if (first.ordered.length && (hasSecretRefs(resolved.env) || resolved.envFrom?.length)) {
       resolved.env = await this.secrets.callerEnv(resolved.env, resolved.envFrom);
+      // What a build's artifact is searched for: every value that wasn't in the request as it is.
+      if (purpose.build) {
+        purpose.build.secrets = {};
+        for (const [k, v] of Object.entries(resolved.env)) if (unresolved.env[k] !== v) purpose.build.secrets[k] = v;
+      }
     }
     delete resolved.envFrom;
     // Brokered secrets: references are checked against the allow list now, even where the broker
@@ -882,6 +933,8 @@ export class SandboxRouter implements RouterApi {
       return p;
     };
 
+    // Providers tried again from setup after their prepared build turned out to be gone.
+    const refreshed = new Set<string>();
     for (const entry of first.ordered) {
       const adapter = this.adapter(entry.provider);
       const id = newSandboxId();
@@ -894,7 +947,13 @@ export class SandboxRouter implements RouterApi {
       // Or the image tier's image (a provider without a prepared build of its own).
       let imageRef: string | undefined;
       let envRecord: EnvironmentRecord | undefined;
+      let usedKey: string | undefined;
       const caps = this.environmentCaps();
+      // The lifetime the caller asked for, and what the box is made with: that plus the bring-up's
+      // time limit, so a long setup never runs the box out of time; the asked-for one is set again
+      // once the box is brought up (restoreLifetime).
+      const requestedSec = forProvider.timeoutSec;
+      let lifetimeSec = requestedSec;
 
       // Reserve under the lock: re-check this provider on fresh data so two callers can't both
       // take the last free slot or the last of a budget. A request planned as free never
@@ -922,11 +981,14 @@ export class SandboxRouter implements RouterApi {
           const image = build || purpose.build || purpose.verify ? undefined : this.imageBuildFor(data, resolved, adapter, now);
           const used = build ?? image;
           if (used) data.environmentBuilds[used.key] = transitionBuild(used, { type: "used" }, now)!;
+          usedKey = build?.key;
           startRef = purpose.verify?.ref ?? build?.ref;
           imageRef = image?.ref;
           const applied = startRef || imageRef ? preparedApplied(resolved.environment) : resolved.environment;
           const startCtx = startRef ? { prepared: startRef } : imageRef ? { image: imageRef } : {};
           envRecord = this.environmentRecord(applied, environmentPlan(resolved, adapter, { ...caps, ...startCtx }), resolved.network, used?.key);
+          const extra = needsBringUp(applied) ? bringUpTimeoutSec(applied) : 0;
+          lifetimeSec = Math.min(requestedSec + extra, Math.max(requestedSec, adapter.info.maxTimeoutSec ?? Number.POSITIVE_INFINITY));
         }
         data.sandboxes[id] = {
           id,
@@ -937,7 +999,7 @@ export class SandboxRouter implements RouterApi {
           createdAt: new Date(this.now()).toISOString(),
           metadata: forProvider.metadata,
           billing: entry.billing,
-          timeoutSec: forProvider.timeoutSec,
+          timeoutSec: lifetimeSec,
           ...(envRecord ? { environment: envRecord } : {}),
           ...(recordExecEnv ? { execEnv: recordExecEnv } : {}),
         };
@@ -949,6 +1011,7 @@ export class SandboxRouter implements RouterApi {
         continue;
       }
 
+      forProvider.timeoutSec = lifetimeSec;
       if (startRef) forProvider.prepared = { ref: startRef };
       if (imageRef) forProvider.image = imageRef;
       const baked = startRef ?? imageRef;
@@ -990,6 +1053,30 @@ export class SandboxRouter implements RouterApi {
       } catch (raw) {
         if (granted) await this.broker!.revoke(id).catch(() => undefined);
         const err = classify(raw, entry.provider);
+        // A prepared build the provider no longer has (or no longer takes): not the provider's
+        // failure. The build is retired in the same write as the failed record, so no create tries
+        // it again, and this provider is tried once more, from setup (docs/environments.md, "Preparation").
+        if (startRef && usedKey && !purpose.verify && (err.kind === "not_found" || err.kind === "invalid") && !refreshed.has(entry.provider)) {
+          const reason = `a create from it failed: ${err.message.slice(0, 300)}`;
+          await this.ledger.update((data) => {
+            const now = this.now();
+            const rec = data.sandboxes[id];
+            if (rec?.state === "creating") data.sandboxes[id] = transition(rec, { type: "createFailed", error: `the prepared build is gone: ${err.message}` }, now);
+            const b = data.environmentBuilds[usedKey!];
+            if (b?.ref === startRef) {
+              // Not found: nothing left at the provider to delete, so the record goes too (and a
+              // lazy create may queue the build again). Refused: retired, and its artifact deleted by the sweep.
+              let next = transitionBuild(b, { type: "retire", reason }, now);
+              if (next && err.kind === "not_found") next = transitionBuild(next, { type: "deleted" }, now);
+              if (next) data.environmentBuilds[usedKey!] = next;
+              else delete data.environmentBuilds[usedKey!];
+            }
+          });
+          refreshed.add(entry.provider);
+          attempts.push({ provider: entry.provider, outcome: "failed", kind: err.kind, detail: `its prepared build ${startRef} is gone; trying again from setup` });
+          first.ordered.splice(first.ordered.indexOf(entry) + 1, 0, entry);
+          continue;
+        }
         // One write for the failed record and its sample or mark: a refused probe of a half-open
         // free tier and the mark that renews it land together, so no plan sees the tier half-open
         // with nothing in flight and sends another create into the same refusal.
@@ -1009,37 +1096,63 @@ export class SandboxRouter implements RouterApi {
         continue;
       }
 
+      const applied = resolved.environment && baked ? preparedApplied(resolved.environment) : resolved.environment;
+      // A lock set after create, or a setup network narrowed after setup: through setNetwork, and
+      // behind the router's proxy its CA put in the box and the grant's policy replaced.
+      const lock = this.networkLock(adapter, id, made.providerSandboxId, net, proxyInfo?.ca);
       // The box exists, and until this write lands nothing else knows its id. Its failure is the
       // ledger's, not the provider's, so it gets its own handling instead of the catch above.
       let problem: string | undefined;
-      try {
-        problem = await this.ledger.update((data) => {
-          const rec = data.sandboxes[id];
-          // The sweep records a create as lost after 10 minutes; this one took longer.
-          if (rec?.state !== "creating") return `its record was already ${rec?.state ?? "gone"}`;
-          const now = this.now();
-          data.sandboxes[id] = transition(
-            rec,
-            { type: "created", providerSandboxId: made.providerSandboxId, timeoutSec: forProvider.timeoutSec, cpu: made.cpu, memoryMiB: made.memoryMiB },
-            now,
-          );
-          recordHealth(data, entry.provider, { at: new Date(now).toISOString(), op: "create", ok: true, ms: Math.max(0, now - started) }, keep);
-          // A free create that works is what a half-open free tier was waiting for: it's back.
-          if (rec.billing === "free") freeCreateWorked(data, entry.provider, now);
-          return undefined;
-        });
-      } catch (err) {
-        problem = `recording it failed: ${err instanceof Error ? err.message : String(err)}`;
+      if (lock && !needsBringUp(applied)) {
+        // Nothing else to bring up: the lock alone, while the record still says `creating` (nobody
+        // can connect to the box or reuse it by key), with the box's id on it for the sweep to reap
+        // after a crash. Only a locked box becomes `running`.
+        try {
+          problem = await this.ledger.update((data) => {
+            const rec = data.sandboxes[id];
+            if (rec?.state !== "creating") return `its record was already ${rec?.state ?? "gone"}`;
+            data.sandboxes[id] = transition(rec, { type: "made", providerSandboxId: made.providerSandboxId }, this.now());
+            return undefined;
+          });
+        } catch (err) {
+          problem = `recording it failed: ${err instanceof Error ? err.message : String(err)}`;
+        }
+        if (problem === undefined) {
+          if (adapter.info.envAtCreate === false) this.execEnvs.set(id, { ...forProvider.env });
+          const failed = await this.lockOnly(adapter, withExecEnv(new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts), buildExecEnv), lock, granted);
+          if (failed) {
+            this.execEnvs.delete(id);
+            attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: failed.slice(0, 300), until: this.now() });
+            continue;
+          }
+        }
+      }
+      if (problem === undefined) {
+        try {
+          problem = await this.ledger.update((data) => {
+            const rec = data.sandboxes[id];
+            // The sweep records a create as lost after 10 minutes; this one took longer.
+            if (rec?.state !== "creating") return `its record was already ${rec?.state ?? "gone"}`;
+            const now = this.now();
+            data.sandboxes[id] = transition(
+              rec,
+              { type: "created", providerSandboxId: made.providerSandboxId, timeoutSec: forProvider.timeoutSec, cpu: made.cpu, memoryMiB: made.memoryMiB },
+              now,
+            );
+            recordHealth(data, entry.provider, { at: new Date(now).toISOString(), op: "create", ok: true, ms: Math.max(0, now - started) }, keep);
+            // A free create that works is what a half-open free tier was waiting for: it's back.
+            if (rec.billing === "free") freeCreateWorked(data, entry.provider, now);
+            return undefined;
+          });
+        } catch (err) {
+          problem = `recording it failed: ${err instanceof Error ? err.message : String(err)}`;
+        }
       }
       if (problem === undefined) {
         // Everything the adapter was given as variables (resolved, brokered placeholders, the
         // broker's base URLs), for every command this process runs in the box.
         if (adapter.info.envAtCreate === false) this.execEnvs.set(id, { ...forProvider.env });
         let environment = envRecord;
-        const applied = resolved.environment && baked ? preparedApplied(resolved.environment) : resolved.environment;
-        // A lock set after create, or a setup network narrowed after setup: through setNetwork, and
-        // behind the router's proxy its CA put in the box and the grant's policy replaced.
-        const lock = this.networkLock(adapter, id, made.providerSandboxId, net, proxyInfo?.ca);
         if (needsBringUp(applied)) {
           // Never hand over a half-set-up box: it is brought up here, or killed.
           const handle = new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts);
@@ -1056,14 +1169,7 @@ export class SandboxRouter implements RouterApi {
             continue;
           }
           environment = up.environment;
-        } else if (lock) {
-          // Nothing else to bring up: the lock alone, before the box is handed over.
-          const failed = await this.lockOnly(adapter, withExecEnv(new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts), buildExecEnv), lock, granted);
-          if (failed) {
-            this.execEnvs.delete(id);
-            attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: failed.slice(0, 300), until: this.now() });
-            continue;
-          }
+          if (lifetimeSec > requestedSec) await this.restoreLifetime(adapter, id, made.providerSandboxId, requestedSec);
         }
         attempts.push({ provider: entry.provider, outcome: "created", detail: entry.lane, lane: entry.lane, billing: entry.billing });
         // Lazy preparation: set up on create this time, so queue a build here for next time.
@@ -1143,8 +1249,9 @@ export class SandboxRouter implements RouterApi {
 
   /**
    * Queues a build of `spec`'s environment on `adapter` if there is none (a lazy create). Only for
-   * environments the store knows (an SDK caller's inline definition isn't prepared), and only a
-   * ledger write: queued builds run in `runBuilds`, never inside a create.
+   * environments the store knows (an SDK caller's inline definition isn't prepared), only when the
+   * request leaves what the artifact holds as the environment says, and only a ledger write:
+   * queued builds run in `runBuilds`, never inside a create.
    */
   private async queueLazy(spec: ResolvedSpec, adapter: ProviderAdapter): Promise<void> {
     // A provider with no prepared builds of its own may still start from the image tier's image.
@@ -1154,9 +1261,14 @@ export class SandboxRouter implements RouterApi {
     try {
       if ((await this.ledger.read()).environmentBuilds[planned.key]) return;
       if (!(await this.environmentStore.get(`${planned.environment}@${planned.version}`))) return;
+      // Builds are of the environment's version alone (runBuild makes them from it): a request
+      // whose own fields change what the artifact would hold (image, template, os, network) queues none.
+      const own = await this.resolveRequest({ environment: `${planned.environment}@${planned.version}` });
+      const base = viaImage ? this.plannedFor(own, this.imageTarget!) : plannedBuild(own, adapter);
+      if (base?.key !== planned.key) return;
       await this.ledger.update((data) => {
         if (data.environmentBuilds[planned.key]) return;
-        data.environmentBuilds[planned.key] = transitionBuild(undefined, { type: "queue", build: planned }, this.now())!;
+        data.environmentBuilds[planned.key] = transitionBuild(undefined, { type: "queue", build: ownedBuild(data, planned) }, this.now())!;
       });
     } catch (err) {
       process.emitWarning(`sandboxrouting: queueing a prepared build of ${planned.environment} on ${planned.provider} failed: ${errText(err)}`);
@@ -1242,7 +1354,7 @@ export class SandboxRouter implements RouterApi {
       const why = await this.ledger.update((d) => {
         const cur = d.environmentBuilds[planned.key];
         if (cur?.uncacheable) return `not cacheable: ${cur.uncacheable}`;
-        const next = transitionBuild(cur, { type: "queue", build: planned, reset: true }, this.now());
+        const next = transitionBuild(cur, { type: "queue", build: ownedBuild(d, planned), reset: true }, this.now());
         if (next) d.environmentBuilds[planned.key] = next;
         return undefined;
       });
@@ -1271,7 +1383,7 @@ export class SandboxRouter implements RouterApi {
           const v = await this.lookupEnvironment(`${b.environment}@${b.version}`);
           const setup = v.spec.setup;
           // Two bring-ups (the build box, then the check box) and the snapshot.
-          leaseSec = 2 * bringUpTimeoutSec({ name: v.name, version: v.version, hash: v.hash, ref: "", ...(setup ? { setup } : {}) }) + 900;
+          leaseSec = 2 * bringUpTimeoutSec({ name: v.name, version: v.version, hash: v.hash, ref: "", ...(setup ? { setup } : {}), ...(v.spec.repos ? { repos: v.spec.repos } : {}) }) + 900;
         } catch {
           // runBuild says why
         }
@@ -1367,8 +1479,8 @@ export class SandboxRouter implements RouterApi {
         return await finish({ type: "built", owner, buildMs: Math.max(0, this.now() - started), ...res });
       }
 
-      const canary = `sbrc_${randomBytes(18).toString("hex")}`;
-      box = await this.createBox(spec, {}, { build: { canary } });
+      const build: NonNullable<BoxPurpose["build"]> = { canary: `sbrc_${randomBytes(18).toString("hex")}` };
+      box = await this.createBox(spec, {}, { build });
       const setupMs = box.environment?.bringUp?.setupMs;
       const res = await adapter.snapshotForReuse(box.providerSandboxId, rec.artifact, ctx);
       ref = res.ref;
@@ -1385,14 +1497,18 @@ export class SandboxRouter implements RouterApi {
 
       // The artifact's first boot: no variables at all, then the marker searched for.
       check = await this.createBox(spec, {}, { verify: { ref } });
-      const half = Math.floor(canary.length / 2);
-      const found = await check.commands.run(canarySearchScript(), { env: { SBR_CANARY_A: canary.slice(0, half), SBR_CANARY_B: canary.slice(half) }, timeoutSec: Math.max(1, Math.min(120, adapter.info.maxExecSec ?? 120)) });
+      // The marker and every secret value the build box had, each split across two variables.
+      const needles = searchNeedles(build.canary, build.secrets ?? {});
+      const found = await check.commands.run(canarySearchScript(needles.length), { env: needleEnv(needles), timeoutSec: Math.max(1, Math.min(120, adapter.info.maxExecSec ?? 120)) });
       await kill(check);
       check = undefined;
       const out = found.stdout.trim();
-      if (out.startsWith("hit")) {
+      const hit = /^hit (\d+) (.*)$/s.exec(out);
+      if (hit) {
         await removeArtifact();
-        return await finish({ type: "failed", owner, error: `setup writes a secret to disk: the build's marker was found (${out.slice(4, 300)})`, uncacheable: "setup writes a secret to disk; use brokered secrets for what setup needs" });
+        // Where, and whose value: never the value itself.
+        const what = needles[Number(hit[1])]?.what ?? "a secret";
+        return await finish({ type: "failed", owner, error: `setup writes a secret to disk: ${what} was found (${hit[2]!.slice(0, 300)})`, uncacheable: "setup writes a secret to disk; use brokered secrets for what setup needs" });
       }
       if (found.exitCode !== 0 || out !== "clean") throw new Error(`checking the artifact for baked secrets failed (exit ${found.exitCode}): ${(found.stderr || out).slice(0, 300)}`);
       return await finish({ type: "built", owner, buildMs: Math.max(0, this.now() - started), ...res, ...(setupMs === undefined ? {} : { setupMs }) });
@@ -1480,14 +1596,17 @@ export class SandboxRouter implements RouterApi {
       if (!adapter?.deletePrepared) continue;
       try {
         await adapter.deletePrepared(b.ref, await this.contextFor(adapter));
-      } catch {
-        continue;
+      } catch (err) {
+        // Already gone at the provider: as deleted as it gets.
+        if (classify(err, b.provider).kind !== "not_found") continue;
       }
       await this.buildEvent(b.key, { type: "deleted" });
     }
 
-    // Orphans: artifacts named like ours (sbr-<one of our environments>-<hash12>) that no record knows.
+    // Orphans: artifacts named like ours (sbr-<one of our environments>-<hash12>-<this ledger's id>)
+    // that no record knows. Another ledger's, and names from before ledgers had ids, are never touched.
     const ours = new Set([...names, ...(await this.environmentStore.list().catch(() => [])).map((e) => e.name)]);
+    const ledgerId = data.id;
     for (const adapter of this.buildTargets()) {
       if (!adapter.listPrepared || !adapter.deletePrepared || !isConfigured(adapter, this.ctxFor(adapter))) continue;
       let listed: { ref: string; name: string }[];
@@ -1509,10 +1628,29 @@ export class SandboxRouter implements RouterApi {
       }
       for (const a of listed) {
         if (known.has(a.ref) || inProgress.has(a.name)) continue;
-        const m = /^sbr-(.+)-([0-9a-f]{12})$/.exec(a.name);
-        if (!m || ![...ours].some((env) => artifactName(env, m[2]!) === a.name)) continue;
+        const m = /^sbr-(.+)-([0-9a-f]{12})-([0-9a-f]{8})$/.exec(a.name);
+        if (!m || ledgerId === undefined || m[3] !== ledgerId || ![...ours].some((env) => artifactName(env, m[2]!, ledgerId) === a.name)) continue;
         await adapter.deletePrepared(a.ref, ctx).catch(() => undefined);
       }
+    }
+  }
+
+  /**
+   * After bring-up: the box gets the lifetime its create asked for, from now (it was made with the
+   * bring-up's time limit on top). Where the provider can't change a live box's timeout, or
+   * refuses, it keeps the longer one, and its record says so.
+   */
+  private async restoreLifetime(adapter: ProviderAdapter, id: string, providerSandboxId: string, timeoutSec: number): Promise<void> {
+    if (!adapter.setTimeout) return;
+    try {
+      await adapter.setTimeout(providerSandboxId, timeoutSec, await this.contextFor(adapter));
+      await this.ledger.update((data) => {
+        const rec = data.sandboxes[id];
+        if (rec?.state === "running" && effectiveState(rec, this.now()) === "running") data.sandboxes[id] = transition(rec, { type: "timeoutSet", timeoutSec }, this.now());
+      });
+      await this.extendGrant((await this.ledger.read()).sandboxes[id]);
+    } catch (err) {
+      process.emitWarning(`sandboxrouting: setting ${id}'s lifetime back to ${timeoutSec} s after bring-up failed (it keeps the longer one): ${errText(err)}`);
     }
   }
 
@@ -1597,6 +1735,7 @@ export class SandboxRouter implements RouterApi {
       ...(build ? { build } : {}),
       network: { mode: plan.network.mode, enforcement: plan.network.enforcement, ...(restricts(policy) ? { policy } : {}) },
       ...(needsBringUp(applied) ? { bringUp: { state: "pending" as const, timeoutSec: bringUpTimeoutSec(applied) } } : {}),
+      ...(applied.maxTimeoutSec !== undefined ? { maxTimeoutSec: applied.maxTimeoutSec } : {}),
     };
   }
 
@@ -1652,6 +1791,13 @@ export class SandboxRouter implements RouterApi {
       err = new BringUpError("infrastructure", `brought up, but ${done}`);
     } catch (raw) {
       err = raw instanceof BringUpError ? raw : new BringUpError("infrastructure", raw instanceof Error ? raw.message : String(raw), undefined, {}, { cause: raw });
+    }
+    if (err.fault === "infrastructure") {
+      // The box's lifetime ran out while it was being brought up: not the provider's doing (the box
+      // was made with the bring-up's time limit on top of its own), so no failover and no health sample.
+      const rec = (await this.ledger.read().catch(() => undefined))?.sandboxes[id];
+      const ranOut = rec !== undefined && (effectiveState(rec, this.now()) === "expired" || (rec.state === "stopped" && rec.reason === "expired"));
+      if (ranOut) err = new BringUpError("environment", `the box's lifetime ran out during bring-up (${err.message}); give it a longer timeoutSec`, err.logTail, err.detail, { cause: err });
     }
     const keep = this.config.routing.healthSamples;
     await this.ledger
@@ -1832,6 +1978,7 @@ export class SandboxRouter implements RouterApi {
     const adapter = this.adapter(rec.provider);
     const eg = adapter.info.egress;
     if (!eg?.liveUpdate || !adapter.setNetwork) throw new SandboxRouterError("unsupported", `${rec.provider} can't change a running box's network`, rec.provider);
+    if (eg.liveUpdate === "unconfirmed") throw new SandboxRouterError("unsupported", `${rec.provider} can't confirm a running box's new network (its API doesn't read the policy back), so the router won't say the box has it`, rec.provider);
     const facet = networkFacet(restricts(policy) ? policy : undefined, adapter, this.environmentCaps());
     if ("problem" in facet) throw new SandboxRouterError("invalid", `${rec.provider} can't take that network: ${facet.problem}`, rec.provider);
     if (facet.enforcement === "advisory" || (facet.enforcement === "router" && eg.control !== "force-proxy") || this.config.providers[rec.provider]?.network?.declared) {
@@ -1955,6 +2102,7 @@ export class SandboxRouter implements RouterApi {
       if (!rec || rec.state !== "running" || effectiveState(rec, now) !== "running") {
         throw new SandboxRouterError("invalid", `${id} isn't running, so its deadline can't move`);
       }
+      overMax(rec, timeoutSec);
       const problem = holdProblem({ adapters: this.providers(), config: this.config, data, now }, rec, timeoutSec);
       if (problem) throw new SandboxRouterError("quota", `can't keep ${id} for ${timeoutSec} s: ${problem}`, rec.provider);
       data.sandboxes[id] = transition(rec, { type: "timeoutSet", timeoutSec }, now);
@@ -1980,10 +2128,14 @@ export class SandboxRouter implements RouterApi {
    * what it may then spend fits (holdProblem). Throws a quota error, changing nothing, when it
    * doesn't. `pauseAgain` undoes it when the provider then fails to resume.
    */
-  async reserveResume(id: string, timeoutSec: number): Promise<void> {
+  async reserveResume(id: string, timeoutSec?: number): Promise<void> {
     await this.ledger.update((data) => {
       const rec = data.sandboxes[id];
       if (rec?.state !== "paused") throw new SandboxRouterError("invalid", `${id} isn't paused`);
+      // Unsaid: the router's default, held to the environment's maxTimeoutSec.
+      const max = rec.environment?.maxTimeoutSec;
+      timeoutSec ??= max === undefined ? this.config.defaults.timeoutSec : Math.min(this.config.defaults.timeoutSec, max);
+      overMax(rec, timeoutSec);
       const now = this.now();
       const problem = holdProblem({ adapters: this.providers(), config: this.config, data, now }, rec, timeoutSec);
       if (problem) throw new SandboxRouterError("quota", `can't resume ${id} for ${timeoutSec} s: ${problem}`, rec.provider);
@@ -2123,6 +2275,8 @@ export class SandboxRouter implements RouterApi {
           stopped++;
         } else if (rec.state === "creating" && now - Date.parse(rec.createdAt) > 10 * 60_000) {
           d.sandboxes[id] = transition(rec, { type: "lost", error: "create never finished (process exited?)" }, now);
+          // Made, but its network lock never finished: nobody has the box, so it goes.
+          if (rec.providerSandboxId !== undefined) toKill.push({ provider: rec.provider, psid: rec.providerSandboxId });
           failed++;
         } else if (bringUpOverdue(rec, now)) {
           // Nobody will hand this box over: the process bringing it up is gone.

@@ -6,7 +6,7 @@
 import { packageVersion } from "../version.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { SandboxRouter } from "../core/router.js";
+import { checkCallerVersion, type SandboxRouter } from "../core/router.js";
 import { asAgentCall } from "../core/secrets/index.js";
 import { strategyNameFor } from "../core/config.js";
 import { classify, SandboxRouterError } from "../core/errors.js";
@@ -199,6 +199,12 @@ function checkMayUse(router: SandboxRouter, ref: string | undefined): void {
   }
 }
 
+/** checkMayUse, and for what makes or changes a box, that the reference names the current version (`checkCallerVersion`). */
+async function checkMayMake(router: SandboxRouter, ref: string | undefined): Promise<void> {
+  checkMayUse(router, ref);
+  await checkCallerVersion(router, ref);
+}
+
 /** How a person widens an environment, for an error an agent reads. */
 function wideningHint(router: SandboxRouter, name: string): string {
   return router.config.environments.mcp.mayPropose
@@ -279,7 +285,7 @@ export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | 
     },
     (spec) =>
       guarded(async () => {
-        checkMayUse(router, spec.environment);
+        await checkMayMake(router, spec.environment);
         let sbx;
         try {
           sbx = await router.create(spec);
@@ -437,7 +443,7 @@ export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | 
     ({ id, environment, network }) =>
       guarded(async () => {
         if ((environment === undefined) === (network === undefined)) throw new SandboxRouterError("invalid", "give environment or network, not both");
-        if (environment !== undefined) checkMayUse(router, environment);
+        if (environment !== undefined) await checkMayMake(router, environment);
         return router.switchNetwork(id, environment !== undefined ? { environment } : { network: network! }, { mayWiden: false });
       }),
   );
@@ -596,13 +602,13 @@ export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | 
     );
   }
 
-  if (o.jobs !== false) registerJobTools(server, router.jobs, (ref) => checkMayUse(router, ref));
+  if (o.jobs !== false) registerJobTools(server, router.jobs, (ref) => checkMayMake(router, ref));
 
   return server;
 }
 
 /** run_job, list_jobs, job_status, resume_job and cancel_job. */
-function registerJobTools(server: McpServer, jobs: JobManagerApi, check?: (environment: string | undefined) => void): void {
+function registerJobTools(server: McpServer, jobs: JobManagerApi, check?: (environment: string | undefined) => Promise<void>): void {
   server.registerTool(
     "run_job",
     {
@@ -622,7 +628,7 @@ function registerJobTools(server: McpServer, jobs: JobManagerApi, check?: (envir
     ({ waitSec: wait, ...spec }) =>
       asAgentCall(async () => {
         try {
-          check?.(spec.sandbox?.environment);
+          await check?.(spec.sandbox?.environment);
         } catch (raw) {
           return failure(raw);
         }

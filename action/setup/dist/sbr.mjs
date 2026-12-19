@@ -11248,13 +11248,10 @@ async function steps(input) {
     const timeoutSec = setup.timeoutSec ?? DEFAULT_SETUP_TIMEOUT_SEC;
     let sudo = "";
     if (setup.asRoot !== false) {
-      const who = await sbx2.commands.run(
-        `if [ "$(id -u 2>/dev/null)" = 0 ]; then echo root; elif sudo -n -E true >/dev/null 2>&1; then echo sudo-env; elif sudo -n true >/dev/null 2>&1; then echo sudo; else echo user; fi`,
-        { timeoutSec: shortSec }
-      );
+      const who = await sbx2.commands.run(`if [ "$(id -u 2>/dev/null)" = 0 ]; then echo root; elif sudo -n true >/dev/null 2>&1; then echo sudo; else echo user; fi`, { timeoutSec: shortSec });
       const w = who.stdout.trim();
-      out2.asRoot = w === "root" ? "root" : w === "sudo-env" || w === "sudo" ? "sudo" : "user";
-      sudo = w === "sudo-env" ? "sudo -n -E " : w === "sudo" ? "sudo -n " : "";
+      out2.asRoot = w === "root" ? "root" : w === "sudo" ? "sudo" : "user";
+      if (w === "sudo") sudo = `sudo -n sh -c 'eval "$1"; shift; exec "$@"' sbr-setup "$(export -p)" `;
     }
     await sbx2.files.write(`${dir}/setup.sh`, new TextEncoder().encode(setup.script));
     const run8 = [

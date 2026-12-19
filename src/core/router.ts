@@ -32,7 +32,7 @@ import type { AppliedEnvironment, BoxNetwork, CompiledNetwork, NetworkPolicy, En
 import { contentVersion, FileEnvironmentStore, isWritable, loadEnvironment, type EnvironmentStore, type WritableEnvironmentStore } from "./environments/store.js";
 import { mergeEnvironment } from "./environments/merge.js";
 import { environmentPlan } from "./environments/plan.js";
-import { networkFacet, networkLeavesBox, networkSteps, restricts, ROUTER_PROXY_UNAVAILABLE, type NetworkSteps } from "./environments/network.js";
+import { networkFacet, networkSteps, secretConfinement, restricts, ROUTER_PROXY_UNAVAILABLE, type NetworkSteps } from "./environments/network.js";
 import { compileNetwork } from "./environments/compile.js";
 import { OPEN_NETWORK, widerNetwork } from "./environments/switch.js";
 import { canUseImage, IMAGE_TARGET, imageBuilderTarget, imageBuildProblem } from "./environments/image.js";
@@ -720,10 +720,11 @@ export class SandboxRouter implements RouterApi {
     if (!bindings?.length) return undefined;
     const min = spec.minSecretProtection ?? this.config.secrets.broker.minProtection;
     const override = this.config.providers[adapter.info.id]?.secretProtection;
+    const seal = SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed;
     const sp = planSecrets(adapter, bindings, {
       ...this.secretCaps(),
-      seal: SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed,
-      networkReach: networkLeavesBox(spec.network, spec.environment?.setup?.network),
+      seal,
+      confinement: secretConfinement(spec.network, adapter, this.environmentCaps(), spec.environment?.setup?.network, bindings.flatMap((b) => b.hosts), seal),
       ...(override ? { override } : {}),
     });
     if ("reason" in sp) throw new SandboxRouterError("invalid", `${adapter.info.id}: ${sp.reason}`);

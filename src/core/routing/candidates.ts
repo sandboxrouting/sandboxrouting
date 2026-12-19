@@ -25,8 +25,7 @@ import { availability, quotaProbeInFlight, quotaState } from "../marks.js";
 import { providerHealth } from "../health.js";
 import { planSecrets } from "../secrets/bindings.js";
 import { environmentPlan, needsEnvironmentPlan } from "../environments/plan.js";
-import { networkLeavesBox } from "../environments/network.js";
-import { locksEgress } from "../environments/egress.js";
+import { secretConfinement } from "../environments/network.js";
 import { measuredSetupMs, preparedBuild } from "../environments/builds.js";
 import type { Billing, Candidate, PolicyInput, Skip } from "./types.js";
 
@@ -149,11 +148,12 @@ function assess(input: PolicyInput, adapter: ProviderAdapter, budget: Budget | u
     const caps = input.secretCaps ?? { broker: false, nativeAllowed: true };
     const min = spec.minSecretProtection ?? config.secrets.broker.minProtection;
     const seal = SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed;
-    const networkReach = networkLeavesBox(spec.network, spec.environment?.setup?.network);
-    const sp = planSecrets(adapter, spec.secretBindings, { ...caps, seal, networkReach, ...(cfg?.secretProtection ? { override: cfg.secretProtection } : {}) });
+    const envCaps = input.environmentCaps ?? { secretCaps: caps };
+    const confinement = secretConfinement(spec.network, adapter, envCaps, spec.environment?.setup?.network, spec.secretBindings.flatMap((b) => b.hosts), seal);
+    const sp = planSecrets(adapter, spec.secretBindings, { ...caps, seal, confinement, ...(cfg?.secretProtection ? { override: cfg.secretProtection } : {}) });
     if ("reason" in sp) return { reason: sp.reason };
     if (SECRET_PROTECTION_STRENGTH[sp.level] < SECRET_PROTECTION_STRENGTH[min]) {
-      const why = sp.level !== "brokered" ? "" : networkReach && locksEgress(info) ? " (its network policy lets the box reach more than the broker)" : " (it can't lock egress to the broker)";
+      const why = sp.level === "brokered" && confinement.why ? ` (${confinement.why})` : "";
       return { reason: `secret protection ${sp.level} is weaker than ${min}${why}` };
     }
   }

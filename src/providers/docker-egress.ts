@@ -111,6 +111,10 @@ async function decide(rawHost, port) {
   if (p.mode === "none") return { ok: false };
   const fam = net.isIP(host);
   if (!fam && p.deny.some((e) => nameMatch(e, host, port))) return { ok: false };
+  // A name no entry could allow is refused before it is looked up: a lookup is a way out (a query
+  // for <data>.attacker.example reaches that domain's servers), and only an address entry could
+  // allow what a name nothing covers resolves to.
+  if (!fam && p.mode !== "open" && !p.allow.some((e) => nameMatch(e, host, port)) && !p.allow.some((e) => e.block !== undefined)) return { ok: false };
   let addrs;
   if (fam) addrs = [{ address: host, family: fam }];
   else if (HOSTS[host]) addrs = [{ address: HOSTS[host], family: net.isIP(HOSTS[host]) }];

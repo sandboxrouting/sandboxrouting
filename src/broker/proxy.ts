@@ -327,6 +327,15 @@ export class ForwardProxy {
   private async intercepted(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const t = this.tunnels.get(req.socket);
     if (!t) return sendJson(res, 400, { error: "not an intercepted tunnel" });
+    const path = req.url ?? "/";
+    // Origin form only (a path): an absolute URI would be sent to the bound host as it is, with the
+    // secret's header, and a server or CDN in front of it may route by that URI's authority (RFC 9112
+    // says to) to a host the secret isn't bound to.
+    if (!path.startsWith("/") && !(path === "*" && req.method === "OPTIONS")) {
+      this.refuse("an intercepted request must give a path, not an absolute URI", `${shown(t.host, t.port)} ${path.split("?")[0]!.slice(0, 200)}`, t.grant.id);
+      req.resume();
+      return sendJson(res, 400, { error: "send the request with a path (origin form): an absolute URI isn't forwarded here" });
+    }
     const bound = t.grant.secrets.filter((s) => s.hosts.includes(t.host));
     const injections = await Promise.all(bound.map(async (secret) => ({ secret, value: await t.grant.value(secret.name) })));
     // The address the policy checked, not a second lookup.
@@ -335,7 +344,6 @@ export class ForwardProxy {
       if ((options as { all?: boolean }).all) (cb as unknown as (e: null, a: { address: string; family: number }[]) => void)(null, [{ address: t.address, family }]);
       else cb(null, t.address, family);
     };
-    const path = req.url ?? "/";
     const status = await forwardWithSecrets(req, res, t.host, injections, path, { lookup: pinned, port: t.port, ...(this.opts.upstream ? { upstream: this.opts.upstream } : {}) });
     for (const s of bound) this.opts.audit?.({ type: "request", id: t.grant.id, name: s.name, host: t.host, method: req.method ?? "GET", path: path.split("?")[0]!, status });
   }

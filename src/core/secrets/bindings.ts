@@ -176,19 +176,20 @@ export interface SecretCapabilities {
    */
   seal?: boolean;
   /**
-   * The box's network policy (or its setup network) lets it reach more than the broker: an egress
-   * proxy or the router's proxy carries it. Then nothing confines the box to the broker, so a
-   * gateway binding is `brokered`, never `sealed` (`networkLeavesBox` in environments/network.ts).
+   * Whether the box would be held to the broker, worked out from its network path
+   * (`secretConfinement` in environments/network.ts): through the router's proxy a locked box is
+   * sealed whether or not it was asked for, and a policy that lets the box reach a host none of its
+   * secrets is bound to makes it `brokered`. Absent: an adapter that locks egress, asked for sealed.
    */
-  networkReach?: boolean;
+  confinement?: { sealed: boolean; why?: string };
   /** Config override for this provider's level (`providers.<id>.secretProtection`). */
   override?: SecretProtection;
 }
 
 /**
  * How this provider would carry each binding, or why it can't. Native when the provider injects
- * itself; else the router's gateway, `sealed` where the adapter can lock egress to the broker and
- * `brokered` elsewhere. A binding whose service has no base-URL variable needs native injection.
+ * itself; else the router's gateway, `sealed` where the box is held to the broker (`caps.confinement`)
+ * and `brokered` elsewhere. A binding whose service has no base-URL variable needs native injection.
  */
 export function planSecrets(adapter: ProviderAdapter, bindings: Binding[], caps: SecretCapabilities): SecretPlan | { reason: string } {
   const info = adapter.info;
@@ -200,7 +201,8 @@ export function planSecrets(adapter: ProviderAdapter, bindings: Binding[], caps:
       levels[b.name] = "native";
     } else if (caps.broker && b.baseUrlEnv && !b.hosts[0]!.startsWith("*.")) {
       delivery[b.name] = "gateway";
-      levels[b.name] = locksEgress(info) && caps.seal && !caps.networkReach ? "sealed" : "brokered";
+      const sealed = caps.confinement ? caps.confinement.sealed : locksEgress(info) && caps.seal === true;
+      levels[b.name] = sealed ? "sealed" : "brokered";
     } else if (!caps.broker && b.baseUrlEnv) {
       return { reason: `can't broker ${b.name}: it doesn't inject secrets itself, and ${caps.noBroker ?? "no broker is configured (secrets.broker.url)"}` };
     } else {

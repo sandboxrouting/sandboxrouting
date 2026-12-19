@@ -13,7 +13,7 @@
 
 import type { ProviderAdapter } from "../types.js";
 import { compileNetwork, sameNetwork } from "./compile.js";
-import { egressProblem } from "./egress.js";
+import { egressProblem, locksEgress } from "./egress.js";
 import { narrows } from "./merge.js";
 import { NETWORK_ENFORCEMENT_STRENGTH, type CompiledNetwork, type EnvironmentPlanContext, type NetworkEnforcement, type NetworkPlan, type NetworkPolicy, type ProxyEndpoint } from "./types.js";
 
@@ -28,14 +28,84 @@ export function restricts(policy: NetworkPolicy | undefined): policy is NetworkP
 }
 
 /**
- * Whether a box with these policies (the runtime network, and the setup network while setup runs)
- * reaches anything at all beyond what an egress lock to the broker leaves it: any policy that
- * restricts but still allows something goes through an egress proxy (Docker's, or the router's),
- * and the box reaches whatever it allows. `open` with no deny list and `none` hand the adapter no
- * proxy, so a box sealed to the broker stays sealed.
+ * What a box with these policies (the runtime network, undefined meaning open, and the setup
+ * network while setup runs, when it has one)
+ * reaches beyond the broker and the hosts its brokered secrets are bound to, as a phrase naming the
+ * first such destination, or undefined when it reaches nothing else. Once any policy restricts, an
+ * egress proxy (Docker's, or the router's) carries the box's traffic for its whole life, so every
+ * policy counts then, an `open` runtime one included (the proxy is switched to it after setup).
+ * Only an exact host name a secret is bound to counts as bound: a wildcard, an address or a range
+ * may be anyone's. `open` with no deny list and `none` hand the adapter no proxy.
  */
-export function networkLeavesBox(...policies: (NetworkPolicy | undefined)[]): boolean {
-  return policies.some((p) => restricts(p) && compileNetwork(p).mode !== "none");
+export function reachBeyondBound(boundHosts: readonly string[], ...policies: (NetworkPolicy | undefined)[]): string | undefined {
+  if (!policies.some((p) => restricts(p))) return undefined;
+  const bound = new Set(boundHosts.map((h) => h.toLowerCase()));
+  for (const p of policies) {
+    const n = compileNetwork(p);
+    if (n.mode === "open") return n.deny.some((d) => !d.implicit) ? "anything not on its deny list" : "anything";
+    for (const e of n.allow) if (e.kind !== "host" || !bound.has(e.host)) return e.text;
+  }
+  return undefined;
+}
+
+/**
+ * Whether a box on this provider would be held to the broker, for its brokered secrets' level
+ * (docs/brokered-secrets.md, "Protection levels"): `sealed` only when nothing the box holds (its
+ * grant, which is both the gateway's URL token and the proxy's password) can leave it except to the
+ * broker or to a host one of those secrets is bound to. Two ways:
+ *
+ *   the router's proxy  the box's egress locked to the proxy by the provider (a lock the router
+ *                       sets, not a declaration or proxy variables alone), with DNS off in the lock
+ *                       (a resolver is a way out), and a grant whose policy, at setup and after,
+ *                       allows only bound hosts (or nothing). Free: the box is locked anyway.
+ *   the broker relay    an adapter that confines a box to `egressAllow` (Docker), asked for sealed,
+ *                       whose own egress proxy (when a policy needs one) forwards only to bound hosts.
+ *
+ * And trivially: the provider's own `none` (not a declaration), which leaves the box nothing at all.
+ *
+ * `why` says what keeps it from sealed. A box started from a prepared build has no setup network,
+ * which can change the path, so both are checked and the weaker wins.
+ */
+export function secretConfinement(
+  policy: NetworkPolicy | undefined,
+  adapter: ProviderAdapter,
+  ctx: EnvironmentPlanContext,
+  setup: NetworkPolicy | undefined,
+  boundHosts: readonly string[],
+  seal: boolean,
+): { sealed: boolean; why?: string } {
+  const withSetup = confinementFor(policy, adapter, ctx, setup, boundHosts, seal);
+  if (!withSetup.sealed || setup === undefined) return withSetup;
+  return confinementFor(policy, adapter, ctx, undefined, boundHosts, seal);
+}
+
+function confinementFor(
+  policy: NetworkPolicy | undefined,
+  adapter: ProviderAdapter,
+  ctx: EnvironmentPlanContext,
+  setup: NetworkPolicy | undefined,
+  boundHosts: readonly string[],
+  seal: boolean,
+): { sealed: boolean; why?: string } {
+  const id = adapter.info.id;
+  const facet = resolveFacet(policy, adapter, ctx, setup);
+  if ("problem" in facet) return { sealed: false, why: facet.problem };
+  const reach = reachBeyondBound(boundHosts, policy, ...(setup === undefined ? [] : [setup]));
+  const beyond = (via: string) => `its network policy lets the box reach more than the broker and its secrets' hosts: ${reach}${via}`;
+  if (facet.path === "proxy") {
+    if (!facet.lock) return { sealed: false, why: `its lock to the router's proxy is declared (providers.${id}.network.declared), not one the router sets and confirms` };
+    if (facet.lock.dns) return { sealed: false, why: "its lock to the router's proxy leaves DNS open, a way out (dns: false in the network policy closes it; the proxy resolves names)" };
+    if (reach) return { sealed: false, why: beyond(", through the router's proxy") };
+    return { sealed: true };
+  }
+  if (facet.path === "advisory") return { sealed: false, why: "nothing locks its egress (minEnforcement advisory: proxy variables only)" };
+  // The provider's own `none`, at setup and after: the box reaches nothing, so nothing it holds leaves.
+  const nothing = [policy, ...(setup === undefined ? [] : [setup])].every((p) => restricts(p) && compileNetwork(p).mode === "none");
+  if (facet.path === "native" && nothing && facet.plan.enforcement === "provider" && ctx.declared?.[id] === undefined) return { sealed: true };
+  if (!locksEgress(adapter.info)) return { sealed: false, why: "it can't lock egress to the broker" };
+  if (!seal) return { sealed: false, why: "sealed wasn't asked for, so its egress isn't locked to the broker" };
+  if (reach) return { sealed: false, why: beyond("") };
+  return { sealed: true };
 }
 
 /** How the provider's own control (or Docker's egress proxy) would enforce it, when it can. */

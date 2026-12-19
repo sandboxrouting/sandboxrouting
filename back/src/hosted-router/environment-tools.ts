@@ -29,8 +29,7 @@ const failure = (message: string, extra?: unknown) => ({ ...text(extra === undef
 export function registerEnvironmentTools(server: McpServer, deps: EnvironmentToolsDeps): void {
   const { db, plugins, principal: p } = deps;
   if (!deps.mayPropose) return;
-  try {
-    server.registerTool(
+  server.registerTool(
       "propose_environment_change",
       {
         description:
@@ -72,7 +71,4 @@ export function registerEnvironmentTools(server: McpServer, deps: EnvironmentToo
         }
       },
     );
-  } catch {
-    // The router's own MCP server registered a tool of this name: its version serves.
-  }
 }

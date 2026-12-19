@@ -145,8 +145,8 @@ describe("a router key creates from an environment on the hosted router", () => 
       await client.close();
       return;
     }
-    const made = toolJson<{ id: string; environment?: string }>(await client.callTool({ name: "create_sandbox", arguments: { environment: "py-ci" } }));
-    expect(made.environment).toBe("py-ci@1");
+    const made = toolJson<{ id: string; environment?: { name: string; version: string } }>(await client.callTool({ name: "create_sandbox", arguments: { environment: "py-ci" } }));
+    expect(made.environment).toMatchObject({ name: "py-ci", version: "1" });
     expect(s.fake.creates[0]).toMatchObject({ cpu: 2, image: "python:3.12-slim" });
     if (tools.some((t) => t.name === "list_environments")) {
       const listed = JSON.stringify(await client.callTool({ name: "list_environments", arguments: {} }));

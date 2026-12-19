@@ -162,7 +162,7 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
   async function mcp(req: IncomingMessage, res: ServerResponse, p: Principal) {
     const body = await readJson(req, MCP_BODY_LIMIT);
     const router = await accountRouter(deps, { principal: p, onepasswordToken: headerToken(req) });
-    const server = createMcpServer(router, { jobs: false, version });
+    const server = createMcpServer(router, { jobs: false, version, proposeTool: false });
     registerVaultTools(server, { db, plugins, secrets: opts.secrets, principal: p, version, ...(opts.onePasswordSdk ? { onePasswordSdk: opts.onePasswordSdk } : {}) });
     registerEnvironmentTools(server, { db, plugins, principal: p, mayPropose: router.config.environments.mcp.mayPropose });
     // Stateless: no session id, a new server and transport per request, answers as plain JSON.

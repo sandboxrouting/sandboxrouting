@@ -232,6 +232,12 @@ export interface McpServerOptions {
    * Default true.
    */
   jobs?: boolean;
+  /**
+   * false leaves out propose_environment_change, for a host that serves its own (the hosted router
+   * saves drafts in Postgres, not in an environments/ directory). Default true, when config
+   * environments.mcp.mayPropose is on.
+   */
+  proposeTool?: boolean;
 }
 
 export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | string = {}): McpServer {
@@ -356,7 +362,7 @@ export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | 
       }),
   );
 
-  if (router.config.environments.mcp.mayPropose) {
+  if (router.config.environments.mcp.mayPropose && o.proposeTool !== false) {
     server.registerTool(
       "propose_environment_change",
       {

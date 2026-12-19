@@ -181,7 +181,7 @@ Without a key, every create makes a new sandbox, and a create retried after a lo
 | `avoid`, `prefer` | array of strings | | Rank these providers last, or first, within their lane. |
 | `os` | `linux` or `macos` | | Default `linux`. |
 | `environment` | string | | A named environment, `name` or `name@version` ([environments.md](environments.md)): its fields are the defaults and the body's fields merge over them. `""` opts out of the server's default environment. A name only: an object is `400`. |
-| `network` | object | | What the sandbox may reach (`{"mode": "open" \| "limited" \| "none", "allow": […]}`). With an environment it may only narrow the environment's. Only `open` is enforced so far: `limited` and `none` leave no provider. |
+| `network` | object | | What the sandbox may reach (`{"mode": "open" \| "limited" \| "none", "allow": […]}`). With an environment it may only narrow the environment's. Enforced by a provider that limits egress itself, or by the router's forward proxy with a self-hosted broker (never on the hosted router, whose broker runs none); a provider that can do neither is skipped with why (docs/environments.md, "Network"). |
 
 An unknown field is ignored today; don't rely on that.
 

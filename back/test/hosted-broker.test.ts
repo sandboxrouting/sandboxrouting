@@ -12,6 +12,7 @@ import { LocalSecretBox } from "../src/secrets.js";
 import { createHostedServer } from "../src/hosted-router/server.js";
 import { createBrokerServer, type BrokerAuditEvent } from "../src/hosted-broker/server.js";
 import { extendGrant, hashGrantToken, insertGrant, liveGrant } from "../src/hosted-router/grants.js";
+import { HOSTED_NO_PROXY, HostedBrokerClient } from "../src/hosted-router/broker.js";
 import { defineProvider, type ProviderAdapter } from "../../src/index.js";
 
 const servers: Server[] = [];
@@ -250,6 +251,32 @@ describe("grants in the database", () => {
       s.f.db.tx((q) => insertGrant(q, { accountId: s.f.accountId, id: "sbr_x", tokenHash: hashGrantToken("t"), expiresAt: Date.now() + 60_000, principal, secrets: [{ ...secret, ref: OPENAI_REF, value: OPENAI } as never] })),
     ).rejects.toThrow(/check/i);
     await expect(s.f.db.tx((q) => insertGrant(q, { accountId: s.f.accountId, id: "sbr_x", tokenHash: hashGrantToken("t"), expiresAt: Date.now() + 60_000, principal, secrets: [secret as never] }))).rejects.toThrow(/check/i);
+  });
+
+  it("a network policy rides beside the references (migration 0008): no secrets only with one, and never a value", async () => {
+    const s = await setup();
+    const principal = { accountId: s.f.accountId, via: "key" as const, credentialId: s.keyId, scope: "router" as const };
+    const network = { mode: "limited" as const, allow: ["pypi.org"], deny: ["169.254.169.254"], dns: true };
+    const grant = (id: string, o: { secrets?: never[]; network?: typeof network | Record<string, unknown> }) =>
+      s.f.db.tx((q) => insertGrant(q, { accountId: s.f.accountId, id, tokenHash: hashGrantToken(id), expiresAt: Date.now() + 60_000, principal, secrets: o.secrets ?? [], ...(o.network ? { network: o.network as typeof network } : {}) }));
+    expect(await grant("sbr_net", { network })).toBe(true);
+    expect((await liveGrant(s.f.db, hashGrantToken("sbr_net")))!.network).toEqual(network);
+    await expect(grant("sbr_empty", {})).rejects.toThrow(/check/i);
+    await expect(grant("sbr_badmode", { network: { mode: "wide" } })).rejects.toThrow(/check/i);
+    await expect(grant("sbr_val", { network, secrets: [{ name: "X", ref: OPENAI_REF, value: OPENAI, hosts: ["a.example"], header: "Authorization", format: "{value}", placeholder: "sbr_ph_0123456789" } as never] })).rejects.toThrow(/check/i);
+    // A gateway grant reads back with no network.
+    const made = await createBrokered(s);
+    const row = await s.f.db.query<{ network: unknown }>("SELECT network FROM broker_grants WHERE id = $1", [made.id]);
+    expect(row.rows[0]!.network).toBeNull();
+  });
+
+  it("the hosted broker is no forward proxy: it says why, and refuses a grant that asks for one", async () => {
+    const s = await setup();
+    const principal = { accountId: s.f.accountId, via: "key" as const, credentialId: s.keyId, scope: "router" as const };
+    const client = new HostedBrokerClient({ db: s.f.db, accountId: s.f.accountId, url: "https://broker.example", principal, savedSecrets: async () => ({ configured: true }) as never });
+    expect(client.proxy).toEqual({ unavailable: HOSTED_NO_PROXY });
+    expect(HOSTED_NO_PROXY).toMatch(/Cloud Run.*neither CONNECT nor raw TCP/);
+    await expect(client.grant({ id: "sbr_p", expiresAt: Date.now() + 60_000, secrets: [], network: { mode: "none", allow: [], deny: [], dns: false }, proxy: true })).rejects.toThrow(HOSTED_NO_PROXY);
   });
 
   it("a revoked grant is never made active again", async () => {

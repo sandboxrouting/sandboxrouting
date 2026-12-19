@@ -374,9 +374,9 @@ export interface ProviderEgress {
   /** What `allow` entries it can express exactly. An IPv4 or IPv6 address also fits a `cidr4`/`cidr6` (as /32, /128). */
   match: EgressMatch[];
   /**
-   * The ports host names are matched on when the provider takes no port per entry (SNI and Host
-   * only: `[443]` or `[80, 443]`). Unset: every port. A destination without a port is honoured
-   * either way; one with a port needs `match: "port"` or `hostPorts` equal to just that port.
+   * The ports host names are matched on (SNI and Host only: `[443]` or `[80, 443]`). Unset: every
+   * port. A destination without a port is honoured either way; one with a port needs `match:
+   * "port"` or `hostPorts` equal to just that port, and with both, a port among `hostPorts`.
    */
   hostPorts?: number[];
   /** Most entries one policy may hold. */

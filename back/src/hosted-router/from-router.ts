@@ -18,4 +18,5 @@ export { Secrets, OpSdkResolver, type OpSdkOptions } from "../../../src/core/sec
 export type { RouterConfig } from "../../../src/core/config.js";
 export { checkGrant, BrokerError } from "../../../src/broker/server.js";
 export type { BrokerClient, GrantRequest, GrantSecret } from "../../../src/broker/client.js";
+export type { WireNetwork } from "../../../src/broker/policy.js";
 export { forwardGateway, parseGatewayPath, redactGatewayPath, sendJson } from "../../../src/broker/gateway.js";

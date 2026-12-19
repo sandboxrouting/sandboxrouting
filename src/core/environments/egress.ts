@@ -47,7 +47,10 @@ function isPrivate(e: CompiledEntry): boolean {
 
 /** Why a host name entry's port can't be expressed, if it can't. */
 function portProblem(id: string, eg: ProviderEgress, e: CompiledEntry & { port?: number }): string | undefined {
-  if (e.port === undefined || has(eg, "port")) return undefined;
+  if (e.port === undefined) return undefined;
+  // A port per entry, but names still matched by SNI and Host on a few ports only.
+  if (has(eg, "port") && eg.hostPorts && !eg.hostPorts.includes(e.port)) return `${id} matches host names on port${eg.hostPorts.length > 1 ? "s" : ""} ${eg.hostPorts.join(" and ")} only, so ${e.text} can't be expressed`;
+  if (has(eg, "port")) return undefined;
   if (eg.hostPorts?.length === 1 && eg.hostPorts[0] === e.port) return undefined;
   if (eg.hostPorts) return `${id} matches host names on port${eg.hostPorts.length > 1 ? "s" : ""} ${eg.hostPorts.join(" and ")} together and takes no port per destination, so ${e.text} can't be expressed`;
   return `${id} takes no port per destination, so ${e.text} can't be expressed`;

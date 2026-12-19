@@ -115,6 +115,42 @@ in the broker's memory: restarting it ends every grant.
 In the SDK, `new Broker({ adminToken })` with `LocalBrokerClient` runs one in the same process,
 and `HttpBrokerClient` talks to one elsewhere.
 
+### The forward proxy
+
+`sbr broker` also runs a forward proxy on the same port (the first byte of a connection says which:
+a TLS handshake, SOCKS5, or plain HTTP). It serves a box whose environment's network policy the
+router enforces (docs/environments.md, "Network": "The router's forward proxy"):
+
+- **HTTPS proxy**: `HTTPS_PROXY=https://sbr:<grant>@broker.example.com:8443`. TLS to the proxy, then
+  `CONNECT host:port`, or an absolute-URI request for plain HTTP; the grant is the password in
+  `Proxy-Authorization: Basic` (or `Bearer <grant>`). `http://` to the proxy works too.
+- **SOCKS5**: username and password (RFC 1929), the grant as the password; CONNECT only.
+- **Policy**: each grant may carry a network policy (`network` in `POST /v1/grants`, replaced with
+  `PATCH /v1/grants/:id {"network": …}`; `proxy: true` asks for one with no secrets). The proxy
+  resolves names itself, pins the address it checked, refuses private, loopback, link-local and
+  metadata addresses unless the policy names them, and answers 407 without a live grant and 403
+  (`x-sbr-egress: denied`) for a destination the policy doesn't allow.
+- **Secrets inside TLS**: a `CONNECT` on 443 to a host one of the grant's secrets is bound to is
+  intercepted with a certificate the broker's CA mints for that name, and the secret's header is
+  added and its value scrubbed from the answer, as on the gateway. Any other tunnel passes
+  untouched. HTTP/1.1 only inside an intercepted tunnel.
+- **The CA**: an ECDSA P-256 CA made on first start and kept in `--ca-dir` (default
+  `$SBR_HOME/broker-ca`: `ca.crt`, and `ca.key` mode 0600). Only `ca.crt` goes in boxes; the router
+  fetches it from `GET /v1/capabilities` (admin token), which also says where the proxy is.
+- **Flags**: `--proxy-url <url>` (where boxes reach the proxy; default `https://<host>:<port>`),
+  `--ca-dir <dir>`, `--no-forward-proxy` (the gateway only). Each tunnel, refusal and intercepted
+  request is an audit line (grant id, target, action; never a header, a value or a token).
+
+The router uses it when its config says where boxes reach it:
+
+```json
+{ "secrets": { "broker": { "url": "https://broker.example.com", "proxyUrl": "https://broker.example.com:8443", "proxyAddresses": ["203.0.113.10"] } } }
+```
+
+`proxyAddresses` are the proxy's static addresses, for providers whose egress allowlist takes
+addresses only. A cloud box reaches the proxy over the internet, so it needs a public address that
+passes raw TCP (a VM or an L4 load balancer; not an HTTP-only front end such as Cloud Run).
+
 ## On the hosted router
 
 The hosted router (mcp.sandboxrouting.com) has a broker of its own at broker.sandboxrouting.com,
@@ -123,7 +159,9 @@ hosted catalog go through the gateway, for services whose SDKs read a base-URL v
 `gemini` or `github`). Callers send references only, and the broker reads them with
 the 1Password connection saved on the account (the Provider keys page). A token sent in the
 `X-1Password-Token` header is used for that one request and never kept, so it can't carry a
-brokered secret: the create fails and says so.
+brokered secret: the create fails and says so. The hosted broker has no forward proxy: Cloud Run's
+front end passes neither `CONNECT` nor raw TCP, so network limits on the hosted router come only
+from providers that enforce them (the router's proxy path is skipped with that reason).
 
 When the sandbox is made, the router checks each reference against the saved connection, so one it
 can't read fails the create instead of the sandbox's later requests. The grant holds the
@@ -165,7 +203,9 @@ sealed box.
       "minProtection": "brokered",            // brokered | sealed | native
       "nativeInjection": true,                // let providers that inject do it
       "resolve": "broker",                    // or "router": the router reads op:// and sends values
-      "presets": {}
+      "presets": {},
+      "proxyUrl": "https://broker.example.com:8443",  // the broker's forward proxy, as sandboxes reach it
+      "proxyAddresses": ["203.0.113.10"]      // its static addresses, for address-only providers
     }
   },
   "providers": { "someprovider": { "secretProtection": "sealed" } }  // you lock its egress yourself
@@ -178,7 +218,8 @@ References in `secrets` go through the same `secrets.onepassword.allow` list as 
 ## Surfaces
 
 - **SDK:** `secrets` and `minSecretProtection` on `create`. `value` instead of `ref` works here only.
-- **CLI:** `--secret NAME[:preset]=op://…` (repeatable), `--min-protection <level>`, `sbr broker`.
+- **CLI:** `--secret NAME[:preset]=op://…` (repeatable), `--min-protection <level>`, `sbr broker`
+  (`--proxy-url`, `--ca-dir`, `--no-forward-proxy`).
 - **REST and MCP:** `secrets` (references only: a `value` is refused) and `minSecretProtection` on
   create.
 
@@ -194,5 +235,7 @@ References in `secrets` go through the same `secrets.onepassword.allow` list as 
   gets through. Compressed responses are avoided by asking for none.
 - **Native injection is per provider.** Today: E2B and Vercel, from their published API shapes;
   see [brokered-secrets-providers.md](brokered-secrets-providers.md) for the rest and
-  [brokered-secrets-plan.md](brokered-secrets-plan.md) for what comes next (a forwarding proxy
-  with a CA, egress locks on more providers).
+  [brokered-secrets-plan.md](brokered-secrets-plan.md) for what comes next.
+- **A brokered secret behind the forward proxy is still `brokered`.** The box's egress is locked to
+  the proxy, but the proxy's credential works from anywhere that reaches the proxy until the box
+  ends, under the box's policy; protection levels don't count the proxy path as `sealed` yet.

@@ -4,8 +4,8 @@
 //
 //   provider  the provider's own egress control, exactly the requested set (egress.ts) — or, for
 //             Docker, the egress proxy the adapter runs for the box (`router`, enforced outside it)
-//   router    the box's egress locked to the router's forward proxy, which enforces the list per
-//             grant. Not built yet: phase 3 flips `EnvironmentPlanContext.routerProxy`
+//   router    the box's egress locked to the router's forward proxy (the broker's, src/broker/proxy.ts),
+//             which enforces the list per grant: any provider that can lock egress to one host
 //   advisory  proxy variables only; only when the policy says `minEnforcement: "advisory"`
 //
 // `none` needs the provider's deny-all (or an operator's declaration). `open` needs nothing, except
@@ -15,10 +15,10 @@ import type { ProviderAdapter } from "../types.js";
 import { compileNetwork, sameNetwork } from "./compile.js";
 import { egressProblem } from "./egress.js";
 import { narrows } from "./merge.js";
-import { NETWORK_ENFORCEMENT_STRENGTH, type CompiledNetwork, type EnvironmentPlanContext, type NetworkEnforcement, type NetworkPlan, type NetworkPolicy } from "./types.js";
+import { NETWORK_ENFORCEMENT_STRENGTH, type CompiledNetwork, type EnvironmentPlanContext, type NetworkEnforcement, type NetworkPlan, type NetworkPolicy, type ProxyEndpoint } from "./types.js";
 
-/** Why the router path isn't available yet: the forward proxy is phase 3 (shared with brokered secrets' phase 4). */
-export const ROUTER_PROXY_UNAVAILABLE = "the router's proxy isn't built yet (phase 3)";
+/** Why the router path isn't available: no broker with a forward proxy is configured. */
+export const ROUTER_PROXY_UNAVAILABLE = "the router's proxy needs a broker with a forward proxy (secrets.broker.url and secrets.broker.proxyUrl)";
 /** The weakest enforcement a `limited` policy accepts when it doesn't say. */
 export const DEFAULT_MIN_ENFORCEMENT: NetworkEnforcement = "router";
 
@@ -38,24 +38,91 @@ function nativePlan(n: CompiledNetwork, adapter: ProviderAdapter): { enforcement
 }
 
 /**
+ * The policy that locks a box's egress to the router's proxy on this provider, in the provider's
+ * own terms (exact or skip, like any other policy): the proxy's `host:port`, else its address on
+ * every port, else (a name on 443 or 80) the name on 80 and 443, else its static addresses
+ * (`secrets.broker.proxyAddresses`). DNS stays off where the environment turns it off: the proxy
+ * resolves names, so a box behind it needs none, unless it must look up the proxy's own name.
+ */
+export function proxyLock(endpoint: ProxyEndpoint, n: CompiledNetwork, adapter: ProviderAdapter): { lock: CompiledNetwork } | { problem: string } {
+  const host = endpoint.host.replace(/^\[|\]$/g, "");
+  const v6 = host.includes(":");
+  const literal = v6 || /^\d+\.\d+\.\d+\.\d+$/.test(host);
+  const withPort = (a: string) => (a.includes(":") ? `[${a}]:${endpoint.port}` : `${a}:${endpoint.port}`);
+  const whole = (a: string) => (a.includes(":") ? `${a}/128` : `${a}/32`);
+  const candidates: { allow: string[]; name: boolean }[] = [];
+  if (literal) candidates.push({ allow: [withPort(host)], name: false }, { allow: [whole(host)], name: false });
+  else {
+    candidates.push({ allow: [withPort(host)], name: true });
+    if (endpoint.port === 443 || endpoint.port === 80) candidates.push({ allow: [host], name: true });
+  }
+  const addrs = endpoint.addresses ?? [];
+  if (addrs.length) candidates.push({ allow: addrs.map(withPort), name: false }, { allow: addrs.map(whole), name: false });
+  const dnsChoices = n.dns ? [true, false] : [false];
+  let last: string | undefined;
+  for (const c of candidates) {
+    for (const dns of dnsChoices) {
+      if (c.name && !dns) continue;
+      const lock = compileNetwork({ mode: "limited", allow: c.allow, dns });
+      const problem = egressProblem(lock, adapter.info);
+      if (!problem) {
+        if (adapter.info.egress?.setAt === "after-create" && !adapter.setNetwork) return { problem: `${adapter.info.id} sets egress after create, and its adapter can't` };
+        return { lock };
+      }
+      last = problem;
+    }
+  }
+  const at = `${v6 ? `[${host}]` : host}:${endpoint.port}`;
+  // Only names to try, and DNS off: the box couldn't look the proxy up.
+  if (last === undefined) return { problem: `${adapter.info.id} can't reach the router's proxy at ${at} with DNS off (secrets.broker.proxyAddresses gives its addresses)` };
+  return { problem: `${adapter.info.id} can't lock its egress to the router's proxy at ${at} (${last})` };
+}
+
+/** The legacy test of whether a provider could lock to one host, when the proxy's address isn't known (an SDK caller's context). */
+function couldLock(adapter: ProviderAdapter): boolean {
+  const eg = adapter.info.egress;
+  return eg !== undefined && eg.control === "allowlist" && eg.enforced === "outside" && (eg.setAt === "create" || eg.setAt === "after-create") && eg.match.some((m) => m === "host" || m === "ip" || m === "cidr4");
+}
+
+/** How a facet was reached: the provider's own control, the router's proxy (locked to it), or proxy variables only. */
+type Path = "native" | "proxy" | "advisory" | "none";
+type Facet = { plan: NetworkPlan; path: Path; lock?: CompiledNetwork } | { problem: string };
+
+/**
  * How `adapter` would honour `policy` (the merged one, presets expanded; undefined means open), or
  * why it can't, as the sentence `sbr route` shows after "environment <name>: ". `setup` is the
  * environment's setup network (6.6), when it has one.
  */
 export function networkFacet(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, ctx: EnvironmentPlanContext, setup?: NetworkPolicy): NetworkPlan | { problem: string } {
+  const f = resolveFacet(policy, adapter, ctx, setup);
+  return "problem" in f ? f : f.plan;
+}
+
+function resolveFacet(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, ctx: EnvironmentPlanContext, setup?: NetworkPolicy): Facet {
+  const first = combined(policy, adapter, ctx, setup, false);
+  if (!("problem" in first) || setup === undefined) return first;
+  // The provider can't carry both networks itself: the router's proxy can (the grant is replaced after setup).
+  const viaProxy = combined(policy, adapter, ctx, setup, true);
+  return "problem" in viaProxy ? first : viaProxy;
+}
+
+function combined(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, ctx: EnvironmentPlanContext, setup: NetworkPolicy | undefined, proxyOnly: boolean): Facet {
   const id = adapter.info.id;
   const mode = policy?.mode ?? "open";
-  const runtime = facetFor(policy, adapter, ctx);
+  const runtime = facetFor(policy, adapter, ctx, proxyOnly);
   if ("problem" in runtime) return runtime;
   if (setup === undefined) return runtime;
   const sc = compileNetwork(setup);
   if (sameNetwork(sc, compileNetwork(policy))) return runtime;
+  // Through the router's proxy, the grant's policy is replaced after setup: any setup network works.
+  if (runtime.path === "proxy") return { ...runtime, plan: { ...runtime.plan, via: `${runtime.plan.via ?? id}; the setup network until setup ends` } };
   // A setup network that differs: applied at create, replaced by the runtime one after setup.
-  const switchable = runtime.enforcement !== "advisory" && Boolean(adapter.info.egress?.liveUpdate && adapter.setNetwork) && runtime.enforcement !== "none";
+  const switchable = runtime.path === "native" && Boolean(adapter.info.egress?.liveUpdate && adapter.setNetwork) && runtime.plan.enforcement !== "none";
   if (switchable) {
-    const forSetup = facetFor(setup, adapter, ctx);
+    const forSetup = facetFor(setup, adapter, ctx, false);
     if ("problem" in forSetup) return { problem: `setup network "${setup.mode}": ${forSetup.problem.replace(/^network "[a-z]+": /, "")}` };
-    return { ...runtime, via: `${runtime.via ?? id}; the setup network until setup ends` };
+    if (forSetup.path !== "native" && forSetup.path !== "none") return { problem: `setup network "${setup.mode}": ${id} can't carry it itself, and the runtime network doesn't go through the router's proxy` };
+    return { ...runtime, plan: { ...runtime.plan, via: `${runtime.plan.via ?? id}; the setup network until setup ends` } };
   }
   // Can't switch: fine only when setup asks for no more than the box will have anyway.
   const wider = policy ? narrows(policy, setup) : undefined;
@@ -63,75 +130,106 @@ export function networkFacet(policy: NetworkPolicy | undefined, adapter: Provide
   return { problem: `network "${mode}": the setup network is wider (${wider}), and ${id} can't narrow egress after setup` };
 }
 
-function facetFor(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, ctx: EnvironmentPlanContext): NetworkPlan | { problem: string } {
+function facetFor(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, ctx: EnvironmentPlanContext, proxyOnly: boolean): Facet {
   const id = adapter.info.id;
   const mode = policy?.mode ?? "open";
-  if (!restricts(policy)) return { mode, enforcement: "none" };
+  if (!restricts(policy)) return { plan: { mode, enforcement: "none" }, path: "none" };
   const n = compileNetwork(policy);
   const min = policy.minEnforcement ?? DEFAULT_MIN_ENFORCEMENT;
   const declared = ctx.declared?.[id];
   const label = `network "${mode}"`;
 
   if (declared === "none") {
-    if (n.mode === "none") return { mode, enforcement: "provider", via: `declared (providers.${id}.network.declared)` };
+    if (n.mode === "none") return { plan: { mode, enforcement: "provider", via: `declared (providers.${id}.network.declared)` }, path: "native" };
     return { problem: `${label}: ${id} is declared with no egress at all (providers.${id}.network.declared), which would break it` };
   }
 
-  const native = nativePlan(n, adapter);
+  const native = proxyOnly ? { problem: `${id} can't carry both the setup and the runtime network itself` } : nativePlan(n, adapter);
   if (!("problem" in native)) {
     if (n.mode === "limited" && NETWORK_ENFORCEMENT_STRENGTH[native.enforcement] < NETWORK_ENFORCEMENT_STRENGTH[min]) {
       return { problem: `${label}: ${id} enforces it through ${native.via} (${native.enforcement}), weaker than minEnforcement "${min}"` };
     }
-    return { mode, ...native };
+    return { plan: { mode, ...native }, path: "native" };
   }
 
   // The router's proxy: a box locked to it (one host) has the list enforced there.
   const proxy = ctx.routerProxy ?? { available: false as const, reason: ROUTER_PROXY_UNAVAILABLE };
-  const eg = adapter.info.egress;
-  const canLock =
-    declared === "egress-to-proxy" ||
-    (eg !== undefined && eg.control === "allowlist" && eg.enforced === "outside" && (eg.setAt === "create" || eg.setAt === "after-create") && eg.match.some((m) => m === "host" || m === "ip" || m === "cidr4"));
+  let lock: CompiledNetwork | undefined;
+  let lockProblem: string | undefined;
+  let canLock = declared === "egress-to-proxy";
+  if (!canLock && proxy.available) {
+    if (proxy.endpoint) {
+      const l = proxyLock(proxy.endpoint, n, adapter);
+      if ("lock" in l) {
+        lock = l.lock;
+        canLock = true;
+      } else if (adapter.info.egress && adapter.info.egress.control !== "none") lockProblem = l.problem;
+    } else canLock = couldLock(adapter);
+  } else if (!canLock) canLock = couldLock(adapter);
   if (proxy.available && canLock && NETWORK_ENFORCEMENT_STRENGTH.router >= NETWORK_ENFORCEMENT_STRENGTH[min]) {
-    return { mode, enforcement: "router", via: declared === "egress-to-proxy" ? "the router's proxy (declared)" : "the router's proxy" };
+    return { plan: { mode, enforcement: "router", via: declared === "egress-to-proxy" ? "the router's proxy (declared)" : "the router's proxy" }, path: "proxy", ...(lock ? { lock } : {}) };
   }
-  if (proxy.available && min === "advisory" && n.mode === "limited") return { mode, enforcement: "advisory", via: "proxy variables only" };
+  if (proxy.available && min === "advisory" && n.mode === "limited") return { plan: { mode, enforcement: "advisory", via: "proxy variables only" }, path: "advisory" };
 
   let why: string | undefined;
   if (min === "provider") why = `minEnforcement "provider" rules out the router's proxy`;
-  else if (!canLock) why = eg && eg.control !== "none" ? `and it can't lock its egress to the router's proxy` : undefined;
+  else if (lockProblem) why = `and ${lockProblem.replace(new RegExp(`^${id} `), "it ")}`;
+  else if (!canLock) why = adapter.info.egress && adapter.info.egress.control !== "none" ? `and it can't lock its egress to the router's proxy` : undefined;
   else if (!proxy.available) why = declared === "egress-to-proxy" ? `providers.${id}.network.declared is "egress-to-proxy", but ${proxy.reason}` : proxy.reason;
   return { problem: `${label}: ${native.problem}${why === undefined ? "" : why.startsWith("and ") ? `, ${why}` : `; ${why}`}` };
 }
 
 /** What the router hands the adapter, and when (6.6): at create, right after create, and after setup. */
 export interface NetworkSteps {
-  /** `ResolvedSpec.compiledNetwork`, for `setAt: "create"`. */
+  /** `ResolvedSpec.compiledNetwork`, for `setAt: "create"`. Through the router's proxy: the lock to it. */
   create?: CompiledNetwork;
   /** Applied with `setNetwork` and confirmed before anything runs in the box, for `setAt: "after-create"`. */
   afterCreate?: CompiledNetwork;
   /** Applied with `setNetwork` and confirmed once setup and the ready check passed: the runtime policy, when the setup network differed. */
   afterSetup?: CompiledNetwork;
+  /**
+   * Through the router's proxy: the policy the box's grant carries from create (the setup network
+   * when it differs), and the one it is replaced with after setup. `advisory`: the box gets the
+   * proxy variables but no lock.
+   */
+  proxy?: { initial: CompiledNetwork; afterSetup?: CompiledNetwork; advisory?: true; reachAt?: string };
 }
 
 /**
- * The steps for a provider the facet accepted natively (provider-enforced or Docker's proxy).
- * Nothing for `open`, for the router-proxy path (phase 3) or for a provider that can't express it:
- * an adapter that can't express a policy never receives it.
+ * The steps for a provider the facet accepted: natively (provider-enforced or Docker's proxy), or
+ * through the router's proxy (a lock to it, and the grant's policy). Nothing for `open` or for a
+ * provider that can't express it: an adapter that can't express a policy never receives it.
  */
 export function networkSteps(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, ctx: EnvironmentPlanContext, setup?: NetworkPolicy): NetworkSteps {
-  const facet = networkFacet(policy, adapter, ctx, setup);
-  const eg = adapter.info.egress;
-  if ("problem" in facet || !eg || facet.enforcement === "none" || facet.enforcement === "advisory" || (facet.enforcement === "router" && eg.control !== "force-proxy")) return {};
-  if (ctx.declared?.[adapter.info.id]) return {};
+  const facet = resolveFacet(policy, adapter, ctx, setup);
+  if ("problem" in facet || facet.path === "none") return {};
   const runtime = compileNetwork(policy);
+  const sc = setup === undefined ? undefined : compileNetwork(setup);
+  const differs = sc !== undefined && !sameNetwork(sc, runtime);
+  if (facet.path === "proxy" || facet.path === "advisory") {
+    const proxy: NonNullable<NetworkSteps["proxy"]> = differs ? { initial: sc, afterSetup: runtime } : { initial: runtime };
+    if (facet.path === "advisory") return { proxy: { ...proxy, advisory: true } };
+    const out: NetworkSteps = { proxy };
+    // Declared: the operator locked it already. Else the lock goes where the provider sets egress.
+    if (!facet.lock && ctx.declared?.[adapter.info.id] !== "egress-to-proxy") throw new Error(`the router's proxy has no address to lock ${adapter.info.id} to (EnvironmentPlanContext.routerProxy.endpoint)`);
+    if (facet.lock) {
+      if (adapter.info.egress?.setAt === "after-create") out.afterCreate = facet.lock;
+      else out.create = facet.lock;
+      // Locked to its addresses with DNS off: the box can't look the proxy's name up, so its proxy
+      // URL names an address instead.
+      const ep = ctx.routerProxy?.available ? ctx.routerProxy.endpoint : undefined;
+      const named = facet.lock.allow.some((e) => e.kind === "host" || e.kind === "wildcard");
+      if (ep && !facet.lock.dns && !named && ep.addresses?.length && !/^[\d.]+$|:/.test(ep.host)) proxy.reachAt = ep.addresses[0];
+    }
+    return out;
+  }
+  const eg = adapter.info.egress;
+  if (!eg || ctx.declared?.[adapter.info.id]) return {};
   let initial = runtime;
   let afterSetup: CompiledNetwork | undefined;
-  if (setup !== undefined) {
-    const sc = compileNetwork(setup);
-    if (!sameNetwork(sc, runtime) && eg.liveUpdate && adapter.setNetwork) {
-      initial = sc;
-      afterSetup = runtime;
-    }
+  if (differs && eg.liveUpdate && adapter.setNetwork) {
+    initial = sc;
+    afterSetup = runtime;
   }
   const out: NetworkSteps = {};
   if (eg.setAt === "after-create") out.afterCreate = initial;

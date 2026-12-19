@@ -173,7 +173,7 @@ describe("the facet, per kind of mismatch (exact or skip)", () => {
     const tmpl = fake("p", allowlist({ setAt: "template" }));
     expect(problem({ mode: "none" }, tmpl, { declared: { p: "none" } })).toBe("provider via declared (providers.p.network.declared)");
     expect(problem(limited("a.example"), tmpl, { declared: { p: "none" } })).toMatch(/declared with no egress at all/);
-    expect(problem(limited("a.example"), tmpl, { declared: { p: "egress-to-proxy" } })).toMatch(/network\.declared is "egress-to-proxy", but the router's proxy isn't built yet/);
+    expect(problem(limited("a.example"), tmpl, { declared: { p: "egress-to-proxy" } })).toContain(`network.declared is "egress-to-proxy", but ${ROUTER_PROXY_UNAVAILABLE}`);
     expect(problem(limited("a.example"), tmpl, { declared: { p: "egress-to-proxy" }, routerProxy: { available: true } })).toBe("router via the router's proxy (declared)");
   });
 

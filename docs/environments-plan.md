@@ -1137,7 +1137,7 @@ N providers" with a number we measured.
 | 0. Research | not started |
 | 1. Model and setup on create | done: core, and every surface (CLI, REST routes, MCP tools, remote client, GitHub Action) |
 | 2. Network, provider-enforced | built (wave 1); live `check` on cloud providers not yet run |
-| 3. Network through the router's proxy | not started (shares brokered secrets phase 4) |
+| 3. Network through the router's proxy | built: the broker's forward proxy and CA, the router's lock-and-grant path, seven more B adapters (mocked wire), real Docker e2e; hosted stays gateway-only (Cloud Run); live cloud runs not yet done |
 | 4. Preparation | built: docker for real, the other adapters against mocked wire or SDK; live cloud builds not yet run |
 | 5. Hosted and dashboard | built (see below); build rows and the ledger mapping came with phase 6 |
 | 6. The rest | built (see below): promote over REST, hosted builds, MCP build tools and `check_environment`, live network switching, the OCI image tier, repository import; scheduled checks on the hosted catalog not started |
@@ -1196,8 +1196,8 @@ Phase 2, as built:
 - `ProviderInfo.egress` (`ProviderEgress`, with `source` and `checked`), `ProviderAdapter.setNetwork`,
   `ResolvedSpec.compiledNetwork` (set in `resolveFor` only when the facet accepted the provider
   natively and `setAt` is `create`; deleted otherwise). Config `providers.<id>.network.declared`.
-- The router-proxy path is behind one flag: `SandboxRouter.routerProxy()` answers
-  `{available: false, reason: ROUTER_PROXY_UNAVAILABLE}`; phase 3 makes it `{available: true}`, and
+- The router-proxy path is behind one flag: `SandboxRouter.routerProxy()` answered
+  `{available: false, reason: ROUTER_PROXY_UNAVAILABLE}` until phase 3 (below), and
   `EnvironmentPlanContext.routerProxy` carries it to the facet.
 - Bring-up: `afterCreate` (applied and confirmed before files, repositories and setup; failure is
   the provider's) and `afterSetup` (the runtime policy, after setup and the ready check); a box with
@@ -1210,6 +1210,58 @@ Phase 2, as built:
 - CLI `sbr environment check <ref> [--provider]... [--json]`; SDK `router.environments.check`.
 - Not yet: live `check` runs on cloud providers, the external canary (DNS leaks), REST and MCP
   surfaces for `check`.
+
+Phase 3, as built (with brokered secrets phase 4):
+
+- `src/broker/proxy.ts`: the forward proxy on the broker's port (first byte: TLS, SOCKS5 or plain
+  HTTP): `CONNECT` and absolute-URI HTTP, TLS to the proxy or plain, the grant as the proxy password
+  (Basic or Bearer); SOCKS5 with RFC 1929 (grant as password). `src/broker/policy.ts`: the grant's
+  `WireNetwork` (entries as text; recompiled on the broker, metadata denies re-added) and `decide()`
+  (deny first, then names, then a lookup on the proxy; the first passing address is pinned, so a
+  rebinding answer can't move the connection; internal, link-local and metadata addresses refused
+  unless an allow entry names that address or range; a deny with no port denies every port).
+  MITM only on 443 for a name one of the grant's secrets is bound to, reusing the gateway's
+  injection and scrub (`forwardWithSecrets`); other tunnels pass through. Audit lines per tunnel,
+  refusal and intercepted request.
+- `src/broker/ca.ts`: a P-256 CA (hand-written DER, checked with `openssl verify -x509_strict`), one
+  per broker, persisted under `--ca-dir` (default `$SBR_HOME/broker-ca`, key 0600); leaf
+  certificates per name or address, cached. Only the certificate leaves the broker.
+- Broker API: grants take `network` and `proxy: true` (a grant with no secrets only with one);
+  `PATCH /v1/grants/:id` takes `expiresAt` and/or `network`; `GET /v1/capabilities` gives the proxy's
+  URL, SOCKS5 and the CA. `sbr broker --proxy-url --ca-dir --no-forward-proxy`.
+- Router: `routerProxy()` is available when the broker runs a proxy (`secrets.broker.proxyUrl`, or a
+  broker in this process with a CA), with the endpoint and `secrets.broker.proxyAddresses`; else the
+  reason (no broker, the broker's own problem, no proxy, or the broker's: the hosted one says Cloud
+  Run). `proxyLock()` builds the lock in the provider's terms, exact or skip (`host:port`, `/32`,
+  the name on 80/443, the static addresses; DNS off where the policy turns it off, the proxy URL
+  then naming an address). `networkSteps().proxy` carries the grant's initial (setup) and runtime
+  policies; the lock goes at create or right after; bring-up's `bootstrap` installs the CA
+  (`installProxyCa`: system store as root or with sudo, else and always `/tmp/sbr-ca.crt` and
+  `/tmp/sbr-ca-bundle.pem`) before files or setup; `afterSetup` replaces the grant's network with the
+  runtime one. Proxy and CA variables (`proxyVariables`) go at create, or per command for
+  `envAtCreate: false`. The grant is revoked on kill like a secret's. Advisory (`minEnforcement:
+  "advisory"`) gets the variables and a grant, no lock; `none` is a lock with a grant that allows
+  nothing; `declared: "egress-to-proxy"` gets grant, CA and variables without a lock.
+- Adapters with egress-lock payloads, beside koyeb, agent37 and tensorlake from phase 2: beam
+  (`blockNetwork`/`allowList`, live), lizard, keln, gmi, createos (`host:port`), thunder (CIDRs and
+  TLS names; private ranges refused), oblien (after create, live). Their field names come from SDK
+  types and API pages, marked low confidence in the adapters; tests pin the exact payloads against
+  local servers or the mocked SDK.
+- `sbr environment check`: probes send the proxy credential and speak TLS to an `https://` proxy
+  (TLS inside TLS for a name on 443); behind the router's proxy, a `bypass` row (an allowed
+  destination dialed directly must be blocked) and a `credential` row (noted).
+- Hosted: Cloud Run passes neither CONNECT nor raw TCP, so the hosted broker stays gateway-only;
+  `HostedBrokerClient.proxy` says why and a grant asking for a network is refused. Migration
+  `0009_broker_grants_network` adds `broker_grants.network` (an object or NULL; secrets may be empty
+  only beside a network; references only, as before) for a broker that can serve it.
+- Tests: `test/broker-proxy.test.ts` (policy matrix, CA, CONNECT with and without MITM, SOCKS5,
+  grants), `test/environments-router-proxy.test.ts`, `test/network-adapters-proxy.test.ts`, and
+  `test/docker-router-proxy.test.ts` on real Docker (a test-only provider that can lock egress to one
+  address, mapped to Docker's sealed relay).
+- Not yet: live runs on the B providers, h2 in intercepted tunnels, the proxy counted as `sealed` for
+  brokered secrets, `JAVA_TOOL_OPTIONS` and other per-runtime trust stores, and the proxy variables
+  in the stored `SandboxRecord.execEnv` (they are replayed from memory, so another process that
+  reconnects to an `envAtCreate: false` box runs commands without them).
 
 Phase 4, as built:
 

@@ -5,7 +5,9 @@
 
 import { defineProvider, http, httpJson } from "./util.js";
 import { inline, pollMs, sleep } from "./rest-helpers.js";
+import { addressText } from "../core/environments/compile.js";
 import type { ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 const base = (ctx: ProviderContext) => String(ctx.env["CREATEOS_SANDBOX_BASE_URL"] ?? "https://api.sb.createos.sh/v1").replace(/\/+$/, "");
 const auth = (ctx: ProviderContext) => ({ "x-api-key": String(ctx.env["CREATEOS_SANDBOX_API_KEY"]) });
@@ -27,6 +29,23 @@ export function createosShape(cpu: number, memoryMiB: number): { shape: string; 
     { shape: "s-4vcpu-8gb", cpu: 4, memoryMiB: 8192 },
   ];
   return shapes.find((s) => s.cpu >= cpu && s.memoryMiB >= memoryMiB) ?? shapes[shapes.length - 1]!;
+}
+
+/**
+ * The create body's `egress`: `host:port` and `ip:port` rules. A bare rule allows every port there,
+ * and a bare destination here means 80 and 443, so each becomes both. Only `limited` (an empty or
+ * missing list allows everything: `none` can't be said). LOW CONFIDENCE: from
+ * @nodeops-createos/sandbox's types and CreateOS's REST egress page, not checked live.
+ */
+export function createosEgress(n: CompiledNetwork): string[] {
+  const out: string[] = [];
+  for (const e of n.allow) {
+    const name = e.kind === "host" ? e.host : e.kind === "ipv4" ? addressText(e) : undefined;
+    if (name === undefined) continue;
+    const port = "port" in e ? e.port : undefined;
+    for (const p of port === undefined ? [80, 443] : [port]) out.push(`${name}:${p}`);
+  }
+  return out;
 }
 
 interface Sbx {
@@ -52,6 +71,19 @@ export const createosProvider = defineProvider({
     },
     pricing: { vcpuSecondUsd: 0.0000100455, gibSecondUsd: 0.01159 / 3600, defaultCpu: 1, defaultMemoryMiB: 1024, source: "https://createos.sh/pricing/sandbox" },
     surfaces: { rest: "https://api.sb.createos.sh/v1", sdk: ["@nodeops-createos/sandbox (npm)"], cli: "createos sb" },
+    // egress: ["host:port", "ip:port", …] at create; names by SNI and Host on 80 and 443 (outside the
+    // VM: a host-side chain and a transparent proxy, per CreateOS); no deny-all. Wildcards' depth and
+    // apex aren't documented, so they aren't claimed. DNS under the list: unknown.
+    egress: {
+      control: "allowlist",
+      match: ["host", "ip", "port"],
+      hostPorts: [80, 443],
+      setAt: "create",
+      enforced: "outside",
+      inexact: { none: "createos has no deny-all: an empty egress list allows everything" },
+      source: "https://nodeops.network/createos/docs/Sandbox/REST-API/Egress",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -62,6 +94,7 @@ export const createosProvider = defineProvider({
         shape: size.shape,
         rootfs: spec.nativeTemplate ?? spec.image ?? String(ctx.options["rootfs"] ?? "ubuntu:26.04"),
         envs: spec.env,
+        ...(spec.compiledNetwork?.mode === "limited" ? { egress: createosEgress(spec.compiledNetwork) } : {}),
       },
     });
     for (let i = 0; i < 300; i++) {

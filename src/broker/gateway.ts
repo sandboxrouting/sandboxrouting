@@ -45,8 +45,24 @@ export interface ForwardOptions {
  * once the response is done (0 when the upstream couldn't be reached).
  */
 export async function forwardGateway(req: IncomingMessage, res: ServerResponse, s: GrantSecret, value: string, rest: string, opts: ForwardOptions = {}): Promise<number> {
-  const host = s.hosts[0]!;
-  const target = new URL(opts.upstream?.(host) ?? `https://${host}`);
+  return forwardWithSecrets(req, res, s.hosts[0]!, [{ secret: s, value }], rest, opts);
+}
+
+/**
+ * Forwards a request to `https://<host><rest>` (or where `opts.upstream` says) with each secret's
+ * header set to its value, and streams the answer back with every value replaced by its
+ * placeholder. The gateway's one secret, or the forward proxy's secrets bound to a host it
+ * intercepts. Resolves with the upstream's status once the response is done (0 when unreachable).
+ */
+export async function forwardWithSecrets(
+  req: IncomingMessage,
+  res: ServerResponse,
+  host: string,
+  secrets: { secret: GrantSecret; value: string }[],
+  rest: string,
+  opts: ForwardOptions & { port?: number } = {},
+): Promise<number> {
+  const target = new URL(opts.upstream?.(host) ?? `https://${host}${opts.port && opts.port !== 443 ? `:${opts.port}` : ""}`);
 
   const headers: Record<string, string | string[]> = {};
   for (const [k, v] of Object.entries(req.headers)) {
@@ -56,8 +72,11 @@ export async function forwardGateway(req: IncomingMessage, res: ServerResponse, 
   headers["host"] = host;
   // Swapping a value back in a compressed body can't work: ask for none.
   headers["accept-encoding"] = "identity";
-  headers[s.header.toLowerCase()] = headerValue(s, value);
-  const swaps: Swap[] = [{ from: value, to: s.placeholder }];
+  const swaps: Swap[] = [];
+  for (const { secret, value } of secrets) {
+    headers[secret.header.toLowerCase()] = headerValue(secret, value);
+    swaps.push({ from: value, to: secret.placeholder });
+  }
 
   const open = target.protocol === "http:" ? httpRequest : httpsRequest;
   const upstream = open({

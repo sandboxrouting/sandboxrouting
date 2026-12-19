@@ -50,8 +50,8 @@ const providerConfigSchema = z
     secretProtection: z.enum(["injected", "brokered", "sealed", "native"]).optional(),
     /**
      * Egress the router can't set per box but an operator did (a template, an account or VPC
-     * policy): `none` (no egress at all) or `egress-to-proxy` (locked to the router's proxy, used
-     * once phase 3 builds it). `sbr environment check` verifies it. See docs/environments.md, "Network".
+     * policy): `none` (no egress at all) or `egress-to-proxy` (locked to the router's proxy,
+     * `secrets.broker.proxyUrl`). `sbr environment check` verifies it. See docs/environments.md, "Network".
      */
     network: z
       .object({ declared: z.enum(["none", "egress-to-proxy"]) })
@@ -92,6 +92,19 @@ const brokerSchema = z
     resolve: z.enum(["broker", "router"]).default("broker"),
     /** More presets, or overrides of the built-in ones, by name. */
     presets: z.record(secretPresetSchema).default({}),
+    /**
+     * The broker's forward proxy as sandboxes reach it: `https://broker.example.com:8443` (TLS to
+     * the proxy, the default `sbr broker` serves on its own port) or `http://…`. Set, a sandbox
+     * whose provider can lock its egress to one host may have an environment's network policy
+     * enforced by the proxy (docs/environments.md, "Network": `router`).
+     */
+    proxyUrl: z
+      .string()
+      .url()
+      .refine((u) => /^https?:\/\//.test(u), "proxyUrl is http:// or https://")
+      .optional(),
+    /** The proxy's static addresses, for providers whose allowlists take only IPs or CIDRs (Koyeb, Beam). */
+    proxyAddresses: z.array(z.string().ip()).optional(),
   })
   .strict()
   .default({});

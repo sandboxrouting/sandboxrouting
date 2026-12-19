@@ -7,6 +7,7 @@ import { usePoll } from "@/lib/use-poll";
 import { EmptyState, Freshness, Loaded, PageHeader, TableSkeleton } from "@/components/view";
 import { SandboxState } from "@/components/status";
 import { Segmented } from "@/components/ui/segmented";
+import { EnvironmentFilter, EnvironmentRef } from "@/components/environment-filter";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { memory, num, relative, usd } from "@/lib/format";
 
@@ -14,7 +15,8 @@ const BILLING: Record<string, string> = { free: "Free", paid: "Paid", "self-host
 
 export default function Sandboxes() {
   const [view, setView] = useState<"live" | "recent">("live");
-  const data = usePoll<SandboxesView>(`sandboxes?view=${view}&limit=200`, 10_000);
+  const [environment, setEnvironment] = useState("");
+  const data = usePoll<SandboxesView>(`sandboxes?view=${view}&limit=200${environment ? `&environment=${encodeURIComponent(environment)}` : ""}`, 10_000);
   return (
     <>
       <PageHeader
@@ -26,6 +28,7 @@ export default function Sandboxes() {
         }
       >
         <Freshness view={data} onRetry={data.refresh} />
+        <EnvironmentFilter value={environment} onChange={setEnvironment} />
         <Segmented
           label="Which sandboxes"
           value={view}
@@ -36,13 +39,13 @@ export default function Sandboxes() {
           ]}
         />
       </PageHeader>
-      <Loaded view={data} skeleton={<TableSkeleton rows={8} cols={8} />}>
+      <Loaded view={data} skeleton={<TableSkeleton rows={8} cols={9} />}>
         {(d) => {
           const now = Date.parse(d.now);
           if (!d.sandboxes.length)
             return (
-              <EmptyState title={view === "live" ? "No live sandboxes" : "No sandboxes yet"} icon={Boxes}>
-                {view === "live" ? "Nothing is creating, running or paused right now. Recent shows the ones that finished." : "Sandboxes appear here as soon as a reporting router creates them."}
+              <EmptyState title={environment ? `No ${view === "live" ? "live " : ""}sandboxes from ${environment}` : view === "live" ? "No live sandboxes" : "No sandboxes yet"} icon={Boxes}>
+                {environment ? "Choose Any environment to see the rest." : view === "live" ? "Nothing is creating, running or paused right now. Recent shows the ones that finished." : "Sandboxes appear here as soon as a reporting router creates them."}
               </EmptyState>
             );
           return (
@@ -51,6 +54,7 @@ export default function Sandboxes() {
                 <TableRow>
                   <TableHead>Sandbox</TableHead>
                   <TableHead>State</TableHead>
+                  <TableHead>Environment</TableHead>
                   <TableHead>Size</TableHead>
                   <TableHead>Billing</TableHead>
                   <TableHead>Started</TableHead>
@@ -67,7 +71,9 @@ export default function Sandboxes() {
                       <div className="font-mono text-[12.5px]">{s.id}</div>
                       <div className="text-[12px] text-muted-foreground">
                         {s.provider}
-                        {Object.entries(s.metadata).map(([k, v]) => (
+                        {Object.entries(s.metadata)
+                          .filter(([k]) => k !== "sandboxrouting.environment")
+                          .map(([k, v]) => (
                           <span key={k} className="ml-2 text-faint">
                             {k}={v}
                           </span>
@@ -77,6 +83,9 @@ export default function Sandboxes() {
                     <TableCell>
                       <SandboxState state={s.state} />
                       {s.state === "stopped" && s.reason && s.reason !== "killed" && <div className="text-[12px] text-muted-foreground">{s.reason === "gone" ? "gone at provider" : "at its deadline"}</div>}
+                    </TableCell>
+                    <TableCell>
+                      <EnvironmentRef value={s.environment} />
                     </TableCell>
                     <TableCell className="text-muted-foreground">
                       <span className="text-foreground">{num(s.cpu)}</span> vCPU · <span className="text-foreground">{memory(s.memoryMiB)}</span>

@@ -11,7 +11,8 @@ import type { AccountCredentials } from "./credentials.js";
 import type { AccountSecrets } from "./onepassword.js";
 import { PostgresLedger } from "./ledger.js";
 import { HostedBrokerClient } from "./broker.js";
-import { hostedAdapters, observeInto, OWNER_KEY, providerSnapshots, SandboxRouter, toRouterConfig, type ProviderAdapter } from "./from-router.js";
+import { PostgresEnvironmentStore } from "../environments.js";
+import { ENVIRONMENT_KEY, hostedAdapters, observeInto, OWNER_KEY, providerSnapshots, SandboxRouter, toRouterConfig, type ProviderAdapter } from "./from-router.js";
 
 export interface AccountRouterDeps {
   db: Db;
@@ -33,10 +34,12 @@ export interface AccountRouterDeps {
 
 /**
  * Sandbox metadata the hosted router reports to the dashboard's tables: who made each sandbox,
- * and the GitHub Actions run it belongs to. Nothing else a caller puts in metadata leaves the ledger.
+ * the environment it was made from (`name@version`), and the GitHub Actions run it belongs to.
+ * Nothing else a caller puts in metadata leaves the ledger.
  */
 export const HOSTED_METADATA_KEYS = [
   OWNER_KEY,
+  ENVIRONMENT_KEY,
   "github.repository",
   "github.workflow_ref",
   "github.run_id",
@@ -106,6 +109,8 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
     now,
     compactAfterDays: HOSTED_COMPACT_AFTER_DAYS,
     secrets,
+    // Read from Postgres on every lookup, for this caller: its scope, sign-in and key allow list.
+    environments: new PostgresEnvironmentStore(db, "principal" in acting ? { principal: acting.principal } : { accountId }),
     ...owner,
     ...(broker ? { broker } : {}),
   });

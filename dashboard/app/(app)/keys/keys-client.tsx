@@ -12,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Segmented } from "@/components/ui/segmented";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { relative } from "@/lib/format";
+import { parseGlobs } from "@/lib/environment-form";
 import { cn } from "@/lib/utils";
 
 /** One row's revoke: ask, send, then whatever back said. Cleared on every outcome by the next action. */
@@ -65,7 +66,7 @@ export function KeysClient({ publicUrl, routerUrl, welcome = false }: { publicUr
       <CreateKey publicUrl={publicUrl} routerUrl={routerUrl} onCreated={keys.refresh} />
 
       <Section title="Keys" className="mt-12">
-        <Loaded view={keys} skeleton={<TableSkeleton rows={3} cols={5} />}>
+        <Loaded view={keys} skeleton={<TableSkeleton rows={3} cols={6} />}>
           {(d) => {
             const now = Date.parse(d.now);
             if (!d.keys.length) return <EmptyState title="No keys">Make one above.</EmptyState>;
@@ -76,6 +77,7 @@ export function KeysClient({ publicUrl, routerUrl, welcome = false }: { publicUr
                     <TableHead>Name</TableHead>
                     <TableHead>Key</TableHead>
                     <TableHead>Scope</TableHead>
+                    <TableHead>Environments</TableHead>
                     <TableHead>Made</TableHead>
                     <TableHead>Last used</TableHead>
                     <TableHead className="text-right">
@@ -94,6 +96,17 @@ export function KeysClient({ publicUrl, routerUrl, welcome = false }: { publicUr
                         </TableCell>
                         <TableCell className="font-mono text-[12.5px]">{k.prefix}…</TableCell>
                         <TableCell>{SCOPE_LABEL[k.scope]}</TableCell>
+                        <TableCell className="font-mono text-[12.5px]">
+                          {k.scope !== "router" ? (
+                            <span className="font-sans text-faint">—</span>
+                          ) : k.environments.length === 0 ? (
+                            <span className="font-sans text-muted-foreground">none</span>
+                          ) : k.environments.join(", ") === "*" ? (
+                            <span className="font-sans text-muted-foreground">all</span>
+                          ) : (
+                            k.environments.join(", ")
+                          )}
+                        </TableCell>
                         <TableCell title={k.createdAt}>{relative(k.createdAt, now)}</TableCell>
                         <TableCell>{k.lastUsedAt ? relative(k.lastUsedAt, now) : "never"}</TableCell>
                         <TableCell className="text-right">
@@ -141,12 +154,16 @@ function CreateKey({ publicUrl, routerUrl, onCreated }: { publicUrl: string; rou
   const [name, setName] = useState("");
   const [scope, setScope] = useState<KeyScope>(routerUrl ? "router" : "ingest");
   const [state, setState] = useState<CreateState>({ state: "idle" });
+  /** Router keys: the environments it may create from, as globs ("*": all, "": none). */
+  const [environments, setEnvironments] = useState("*");
+  const globs = parseGlobs(environments);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (state.state === "busy") return;
+    if (scope === "router" && !globs.ok) return setState({ state: "failed", message: globs.message });
     setState({ state: "busy" });
-    const out = await api<CreatedKey>("keys", { method: "POST", body: { name: name.trim(), scope } });
+    const out = await api<CreatedKey>("keys", { method: "POST", body: { name: name.trim(), scope, ...(scope === "router" && globs.ok ? { environments: globs.globs } : {}) } });
     if (out.ok) {
       setState({ state: "created", created: out.data });
       setName("");
@@ -180,11 +197,31 @@ function CreateKey({ publicUrl, routerUrl, onCreated }: { publicUrl: string; rou
             className="flex h-9"
           />
         </div>
-        <Button type="submit" disabled={state.state === "busy" || !name.trim()}>
+        {scope === "router" && (
+          <div className="space-y-2 sm:w-56">
+            <Label htmlFor="key-environments">Environments it may use</Label>
+            <Input
+              id="key-environments"
+              placeholder="* (all), or py-*, node-ci"
+              value={environments}
+              onChange={(e) => setEnvironments(e.target.value)}
+              disabled={state.state === "busy"}
+              aria-invalid={globs.ok ? undefined : true}
+              aria-describedby="key-environments-hint"
+              className="bg-background font-mono"
+            />
+          </div>
+        )}
+        <Button type="submit" disabled={state.state === "busy" || !name.trim() || (scope === "router" && !globs.ok)}>
           {state.state === "busy" && <Loader2 className="animate-spin" />}
           {state.state === "busy" ? "Making…" : "Make key"}
         </Button>
       </form>
+      {scope === "router" && (
+        <p id="key-environments-hint" className={cn("mt-2 text-[12.5px]", globs.ok ? "text-muted-foreground" : "text-critical")}>
+          {globs.ok ? "Comma-separated names or globs (* and ?). It can read and create from these environments, never change them. Empty: none." : globs.message}
+        </p>
+      )}
       {state.state === "failed" && (
         <p role="alert" className="mt-3 text-[13px] text-critical">
           {state.message}

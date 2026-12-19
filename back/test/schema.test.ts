@@ -138,6 +138,18 @@ describe("state lists match the router's", () => {
     expect(await allowed(db, table, column)).toEqual([...states].sort());
   });
 
+  // Environments' lists are the plan's (docs/environments-plan.md 9.2); builds' are the build lifecycle's.
+  it.each([
+    ["environments", "scope", ["account", "member"]],
+    ["environments", "state", ["active", "deleted"]],
+    ["environment_versions", "status", ["draft", "published"]],
+    ["environment_builds", "state", ["queued", "building", "ready", "failed", "retired"]],
+    ["environment_events", "action", ["create", "update", "draft", "promote", "delete"]],
+  ] as const)("%s.%s", async (table, column, states) => {
+    const db = await freshDb();
+    expect(await allowed(db, table, column)).toEqual([...states].sort());
+  });
+
   it("install_providers' free tier kinds", async () => {
     const db = await freshDb();
     const { rows } = await db.query<{ def: string }>(
@@ -209,6 +221,28 @@ describe("impossible rows are unrepresentable", () => {
          VALUES ($1, 'job_x', 'ins_test_0001', $2, 1, 0, 1, 0, $3, $3, $4, $5, $6::jsonb, $7, '[]', $3, 1)`,
         [account, state, t, ended, lease, box, reason],
       ),
+    ).rejects.toThrow(/check constraint/i);
+  });
+
+  it("refuses a member environment without its owner, an account one with one, a ready build without a ref, and a building one without a lease", async () => {
+    const { db, account } = await setup();
+    const env = (scope: string, owner: string | null) =>
+      db.query("INSERT INTO environments (account_id, name, scope, owner_user, state, current_version, updated_by) VALUES ($1, 'e', $2, $3, 'active', 1, 't')", [account, scope, owner]);
+    await expect(env("member", null)).rejects.toThrow(/check constraint/i);
+    const { rows } = await db.query<{ id: string }>("INSERT INTO users (github_id, login) VALUES (77, 'u') RETURNING id");
+    await expect(env("account", rows[0]!.id)).rejects.toThrow(/check constraint/i);
+    await env("account", null);
+    const build = (state: string, ref: string | null, lease: string | null) =>
+      db.query(
+        "INSERT INTO environment_builds (account_id, name, hash, provider, state, ref, lease_owner, lease_until) VALUES ($1, 'e', 'abcdefabcdef', 'e2b', $2, $3, $4, $5)",
+        [account, state, ref, lease && "router-1", lease],
+      );
+    await expect(build("ready", null, null)).rejects.toThrow(/check constraint/i);
+    await expect(build("queued", "tpl-1", null)).rejects.toThrow(/check constraint/i);
+    await expect(build("building", null, null)).rejects.toThrow(/check constraint/i);
+    await build("building", null, t);
+    await expect(
+      db.query("INSERT INTO environment_events (account_id, name, actor, action, version, diff) VALUES ($1, 'e', 't', 'delete', 1, '{}')", [account]),
     ).rejects.toThrow(/check constraint/i);
   });
 

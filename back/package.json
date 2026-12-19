@@ -10,7 +10,8 @@
   },
   "exports": {
     ".": "./src/index.ts",
-    "./api": "./src/api.ts"
+    "./api": "./src/api.ts",
+    "./environment-diff": "./src/environment-diff.ts"
   },
   "scripts": {
     "dev": "tsx watch src/main.ts",

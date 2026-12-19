@@ -2,9 +2,11 @@
 // sign-in), builds that account's router (account.ts), answers, and keeps nothing:
 //
 //   POST /mcp                      MCP over streamable HTTP, stateless: the router's sandbox tools
-//                                  (not jobs; list_secret_refs with a 1Password connection) plus
+//                                  (not jobs; list_secret_refs with a 1Password connection; its
+//                                  environment tools over the account's saved environments) plus
 //                                  list_connections, connect_provider, remove_provider,
-//                                  connect_1password, remove_1password, get_config and set_config
+//                                  connect_1password, remove_1password, get_config and set_config,
+//                                  and propose_environment_change when the account allows it
 //   /v1/…                          the router's REST API (src/server/http.ts), without /v1/jobs
 //   POST /internal/sweep           sweep token: reconciles every account with sandboxes that may
 //                                  still be running (deadlines the provider doesn't enforce, boxes
@@ -33,8 +35,9 @@ import { AccountSecrets } from "./onepassword.js";
 import { ONEPASSWORD_HEADER } from "../hosted.js";
 import { accountRouter, type AccountRouterDeps } from "./account.js";
 import { registerVaultTools } from "./tools.js";
+import { registerEnvironmentTools } from "./environment-tools.js";
 import { reconcileGrants } from "./grants.js";
-import { createMcpServer, handleRequest, type OpSdkOptions, type ProviderAdapter } from "./from-router.js";
+import { createMcpServer, handleRequest, type EnvironmentPlanReport, type EnvironmentSpec, type OpSdkOptions, type ProviderAdapter, type SandboxSpec } from "./from-router.js";
 
 export interface HostedOptions {
   db: Db;
@@ -101,14 +104,13 @@ export interface SweepResult {
   grants: { revoked: number; forgotten: number };
 }
 
-export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
-  const { db } = opts;
-  const plugins: ResolvedPlugins = resolvePlugins(opts.plugins);
+/** What every account router this service builds shares. */
+export function accountRouterDeps(opts: HostedOptions): AccountRouterDeps {
   const log = opts.log ?? ((msg, err) => console.error(msg, err));
   const version = opts.version ?? "dev";
-  const deps: AccountRouterDeps = {
-    db,
-    plugins,
+  return {
+    db: opts.db,
+    plugins: resolvePlugins(opts.plugins),
     credentials: new AccountCredentials(opts.secrets, { log, ...(opts.now ? { now: opts.now } : {}) }),
     accountSecrets: new AccountSecrets(opts.secrets, { version, log, ...(opts.onePasswordSdk ? { load: opts.onePasswordSdk } : {}), ...(opts.now ? { now: opts.now } : {}) }),
     maxLive: opts.maxLive ?? 10,
@@ -118,6 +120,25 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
     ...(opts.adapters ? { adapters: opts.adapters } : {}),
     ...(opts.now ? { now: opts.now } : {}),
   };
+}
+
+/**
+ * How each provider would take an environment, on the caller's own account router (its saved keys
+ * and config, the environments it may see): `router.environments.plan`, for back's
+ * POST /v1/environments/:name/plan and the dashboard's compatibility table. Plans only: nothing is
+ * created and the ledger isn't written.
+ */
+export function environmentPlanner(opts: HostedOptions): (p: Principal, environment: string | EnvironmentSpec, request: SandboxSpec) => Promise<EnvironmentPlanReport> {
+  const deps = accountRouterDeps(opts);
+  return async (p, environment, request) => (await accountRouter(deps, { principal: p })).environments.plan(environment, request);
+}
+
+export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+  const { db } = opts;
+  const deps = accountRouterDeps(opts);
+  const plugins: ResolvedPlugins = deps.plugins;
+  const log = deps.log;
+  const version = deps.version;
 
   /** The caller, or an answer saying why not. */
   async function authenticate(req: IncomingMessage, res: ServerResponse): Promise<Principal | undefined> {
@@ -143,6 +164,7 @@ export function createHostedHandler(opts: HostedOptions): (req: IncomingMessage,
     const router = await accountRouter(deps, { principal: p, onepasswordToken: headerToken(req) });
     const server = createMcpServer(router, { jobs: false, version });
     registerVaultTools(server, { db, plugins, secrets: opts.secrets, principal: p, version, ...(opts.onePasswordSdk ? { onePasswordSdk: opts.onePasswordSdk } : {}) });
+    registerEnvironmentTools(server, { db, plugins, principal: p, mayPropose: router.config.environments.mcp.mayPropose });
     // Stateless: no session id, a new server and transport per request, answers as plain JSON.
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {

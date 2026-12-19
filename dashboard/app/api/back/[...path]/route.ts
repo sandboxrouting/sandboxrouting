@@ -7,11 +7,12 @@ import { SESSION_COOKIE, callBack } from "@/lib/server";
 
 export const dynamic = "force-dynamic";
 
+const ENV = "environments\\/[a-z0-9][a-z0-9-]{0,63}";
 const ROUTES: Record<Method, RegExp> = {
-  GET: /^(me|usage|providers|sandboxes|jobs|refusals|keys|credentials|config)$/,
-  POST: /^(keys|keys\/[0-9a-f-]{36}\/revoke)$/i,
-  PUT: /^(config|credentials\/[a-z0-9][a-z0-9-]{0,63})$/,
-  DELETE: /^credentials\/[a-z0-9][a-z0-9-]{0,63}$/,
+  GET: new RegExp(`^(me|usage|providers|sandboxes|jobs|refusals|keys|credentials|config|environments|${ENV}|${ENV}\\/(versions|events))$`),
+  POST: new RegExp(`^(keys|keys\\/[0-9a-f-]{36}\\/revoke|${ENV}\\/(promote|plan))$`, "i"),
+  PUT: new RegExp(`^(config|credentials\\/[a-z0-9][a-z0-9-]{0,63}|${ENV})$`),
+  DELETE: new RegExp(`^(credentials\\/[a-z0-9][a-z0-9-]{0,63}|${ENV})$`),
 };
 type Method = "GET" | "POST" | "PUT" | "DELETE";
 
@@ -23,7 +24,7 @@ async function forward(req: NextRequest, ctx: { params: Promise<{ path: string[]
   if (method !== "GET" && req.headers.get("x-requested-with") !== "sbr-dashboard") return json(403, "forbidden", "missing request header");
   const token = (await cookies()).get(SESSION_COOKIE)?.value;
   if (!token) return json(401, "unauthorized", "sign in again");
-  // Queries go with reads and removes (DELETE ?expectedVersion=n); bodies with POST and PUT.
+  // Queries go with reads and removes (DELETE ?expectedVersion=n, ?baseVersion=n); bodies with POST and PUT.
   const query = method === "GET" || method === "DELETE" ? req.nextUrl.search : "";
   const body = method === "POST" || method === "PUT" ? await req.text() : undefined;
   const res = await callBack(`/v1/${path}${query}`, token, { ...(method === "GET" ? {} : { method }), ...(body === undefined ? {} : { body }) });

@@ -6,6 +6,9 @@ const config: NextConfig = {
   output: "standalone",
   outputFileTracingRoot: fileURLToPath(new URL("..", import.meta.url)),
   poweredByHeader: false,
+  // The environment editor runs back's pure environment diff in the browser, from its TypeScript
+  // source (lib/environment-form.ts).
+  transpilePackages: ["@sandboxrouting/back"],
   async headers() {
     // A private dashboard: never indexed, never framed.
     return [

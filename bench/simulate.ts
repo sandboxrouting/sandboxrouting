@@ -600,7 +600,8 @@ function simProvider(model: ProviderModel, sim: SimContext): ProviderAdapter {
       const ok = (stdout = "") => ({ stdout, stderr: "", exitCode: 0 });
       if (command.startsWith("printf '%s' \"$HOME\"")) return ok("/root");
       if (command.includes("echo sudo-env")) return ok("root\n");
-      if (command.includes("SBR_CANARY_A")) return ok("clean\n");
+      // The baked-secrets check on a prepared artifact's first boot (canarySearchScript): nothing found.
+      if (command.includes("SBR_NEEDLE_0_A")) return ok("clean\n");
       const setup = setups.get(providerSandboxId);
       if (setup && command.includes("setsid sh")) {
         setup.startedAt = sim.now();

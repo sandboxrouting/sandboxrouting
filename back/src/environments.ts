@@ -20,7 +20,7 @@ import { iso } from "./db.js";
 import type { Principal } from "./plugins.js";
 import { sessionUser } from "./sessions.js";
 import { dbNow } from "./derive.js";
-import { specChanges, widening } from "./environment-diff.js";
+import { specChanges } from "./environment-diff.js";
 import {
   COUNTER,
   HASH,
@@ -29,6 +29,7 @@ import {
   formatIssues,
   parseEnvironmentRef,
   parseStoredEnvironment,
+  widenings,
   type EnvironmentSpec,
   type EnvironmentStore,
   type EnvironmentSummary,
@@ -209,6 +210,21 @@ export async function getEnvironment(q: Queryable, v: Viewer, name: string, vers
   return ver && view(await nowIso(q), row, ver);
 }
 
+/**
+ * The newest draft of an active environment, if the caller may see drafts (an editor): what the
+ * router's `draft(name)` answers on the hosted router (hosted-router/environment-rest.ts).
+ */
+export async function latestDraft(q: Queryable, v: Viewer, name: string): Promise<EnvironmentView | undefined> {
+  if (!v.editor) return undefined;
+  const row = await envRow(q, v.accountId, name);
+  if (!row || !visible(v, row) || row.state !== "active") return undefined;
+  const { rows } = await q.query<VersionRow>(
+    `SELECT ${VERSION_COLUMNS} FROM environment_versions WHERE account_id = $1 AND name = $2 AND status = 'draft' ORDER BY version DESC LIMIT 1`,
+    [v.accountId, name],
+  );
+  return rows[0] && view(await nowIso(q), row, rows[0]);
+}
+
 export async function listVersions(q: Queryable, v: Viewer, name: string): Promise<EnvironmentVersionsView | undefined> {
   const row = await envRow(q, v.accountId, name);
   if (!row || !visible(v, row) || row.state !== "active") return undefined;
@@ -286,7 +302,7 @@ async function currentView(q: Queryable, v: Viewer, name: string): Promise<Envir
 }
 
 async function writeEvent(q: Queryable, accountId: string, name: string, actor: string, action: EnvironmentEventView["action"], version: number | null, before: unknown, after: unknown) {
-  const diff = action === "delete" ? { changes: [], widens: [] } : { changes: specChanges(before ?? {}, after), widens: widening(before, after) };
+  const diff = action === "delete" ? { changes: [], widens: [] } : { changes: specChanges(before ?? {}, after), widens: widenings(before, after) };
   await q.query("INSERT INTO environment_events (account_id, name, actor, action, version, diff) VALUES ($1, $2, $3, $4, $5, $6)", [
     accountId,
     name,
@@ -323,7 +339,14 @@ export async function saveEnvironment(q: Queryable, p: Principal, v: Viewer, inp
     scope = row.scope;
     owner = row.owner_user;
   } else {
-    scope = input.scope ?? "account";
+    // A deleted name keeps its versions, and who may see them follows the name's scope: a box or
+    // job made from an old version still resolves it. So a name made again keeps its scope (and
+    // owner, which visible() checked above); taking it over in another scope would hide the old
+    // versions from everyone who used them, or show one person's own versions to the account.
+    scope = input.scope ?? row?.scope ?? "account";
+    if (row && scope !== row.scope) {
+      return { outcome: "invalid", message: `${name} was ${row.scope}-scoped, and its versions stay so for the boxes and jobs made from them: make it ${row.scope}-scoped again, or pick another name` };
+    }
     if (scope === "member" && !v.userId) return { outcome: "invalid", message: "a member-scoped environment belongs to a signed-in person; an API key can only make account-scoped ones" };
     owner = scope === "member" ? v.userId! : null;
   }

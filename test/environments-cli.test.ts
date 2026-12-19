@@ -48,7 +48,8 @@ describe("sbr environment, local", () => {
     const v1 = made.stdout.trim();
     expect(v1).toMatch(/^py@[0-9a-f]{12}$/);
     expect(made.stderr).toContain(`created environment py in ${join(envDir, "py.json")}`);
-    expect(made.stderr).toContain('allows: network "limited" to preset pypi, api.openai.com');
+    expect(made.stderr).toContain("allows: network may reach api.openai.com");
+    expect(made.stderr).toContain("allows: network may reach the hosts of preset pypi");
     expect((await readdir(envDir)).sort()).toEqual(["py.json", "py.setup.sh"]);
     const file = JSON.parse(await readFile(join(envDir, "py.json"), "utf8"));
     expect(file).toMatchObject({ image: "python:3.12", setup: { script: { file: "py.setup.sh" } }, files: { "notes.txt": { content: "hello\n" } }, network: { mode: "limited", allow: ["api.openai.com"], presets: ["pypi"] } });
@@ -82,7 +83,7 @@ describe("sbr environment, local", () => {
     const v2 = edited.stdout.trim();
     expect(v2).not.toBe(v1);
     expect(edited.stderr).toContain(`saved py (was ${v1.split("@")[1]})`);
-    expect(edited.stderr).toContain("now allows: network allows api.anthropic.com");
+    expect(edited.stderr).toContain("now allows: network may reach api.anthropic.com");
     // A broken edit saves nothing and keeps the edit for the person.
     const broken = await cli({ ...process.env, EDITOR: `sed -i 's/"image"/"imaje"/'`, HOME: dir, SBR_HOME: join(dir, "home"), SBR_CONFIG: join(dir, "config.json"), SBR_DOCKER: "0" })("environment", "edit", "py");
     expect(broken.code).toBe(1);
@@ -92,7 +93,7 @@ describe("sbr environment, local", () => {
     const diff = await sbr("environment", "diff", v1, v2);
     expect(diff.code).toBe(0);
     expect(diff.stdout).toContain(`~ network.allow: ["api.openai.com"] → ["api.anthropic.com"]`);
-    expect(diff.stdout).toContain(`${v2} allows what ${v1} didn't:\n  network allows api.anthropic.com`);
+    expect(diff.stdout).toContain(`${v2} allows what ${v1} didn't:\n  network may reach api.anthropic.com`);
 
     // A name in the config file is changed there.
     expect((await sbr("environment", "delete", "from-config")).stderr).toMatch(/defined in the config file/);
@@ -114,7 +115,7 @@ describe("sbr environment, local", () => {
     expect((await sbr("environment", "show", "web")).stderr).toContain("a draft of web waits for review: sbr environment promote web");
     const promoted = await sbr("environment", "promote", "web");
     expect(promoted.code, promoted.stderr).toBe(0);
-    expect(promoted.stderr).toContain("now allows: secret NPM_TOKEN (op://CI/npm/token, to registry.npmjs.org)");
+    expect(promoted.stderr).toContain("now allows: secret NPM_TOKEN (op://CI/npm/token), sent to registry.npmjs.org");
     expect((await readdir(envDir)).sort()).toEqual(["web.json"]);
     expect(JSON.parse((await sbr("environment", "show", "web", "--json")).stdout).spec.secrets.NPM_TOKEN.ref).toBe("op://CI/npm/token");
     expect((await sbr("environment", "promote", "web")).stderr).toMatch(/no draft to promote/);

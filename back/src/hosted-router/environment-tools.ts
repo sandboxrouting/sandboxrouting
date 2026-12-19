@@ -12,7 +12,7 @@ import { z } from "zod";
 import type { Db } from "../db.js";
 import { underAccountLock } from "../keys.js";
 import type { Principal, ResolvedPlugins } from "../plugins.js";
-import { checkSpec, saveEnvironment, viewerFor } from "../environments.js";
+import { checkSpec, globMatch, saveEnvironment, viewerFor } from "../environments.js";
 import { ENVIRONMENT_NAME } from "../router.js";
 
 export interface EnvironmentToolsDeps {
@@ -21,6 +21,12 @@ export interface EnvironmentToolsDeps {
   principal: Principal;
   /** The account's config: environments.mcp.mayPropose. */
   mayPropose: boolean;
+  /**
+   * The account's config: environments.mcp.mayUse, the names an MCP client may name at all (as
+   * the router's own MCP tools check them). A name outside it is refused before anything is read
+   * or saved, so a proposal can't reveal or change an environment the client may not use.
+   */
+  mayUse: string[];
 }
 
 const text = (value: unknown) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }] });
@@ -43,6 +49,11 @@ export function registerEnvironmentTools(server: McpServer, deps: EnvironmentToo
       },
       async ({ name, spec, baseVersion, note }) => {
         if (!ENVIRONMENT_NAME.test(name)) return failure(`"${name}" is not an environment name`);
+        if (!deps.mayUse.some((g) => globMatch(g, name))) {
+          return failure(
+            `environment ${name} isn't one an MCP client may use here (environments.mcp.mayUse: ${deps.mayUse.join(", ") || "none"}); a person can allow it in the account's routing config`,
+          );
+        }
         const checked = checkSpec(name, spec);
         if (!checked.ok) return failure(checked.message);
         const d = await plugins.entitlements.check(p, "environments.manage", { db });

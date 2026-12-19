@@ -885,8 +885,9 @@ or in config:
 `SBR_REPORT=0` turns it off for one run. `createRouter` (and so the CLI, REST server and MCP
 server) reports when it is on; for a router you construct yourself, wrap its ledger with
 `reportingLedger`. Only ids, provider ids, sizes, times, states and prices leave the machine,
-plus the metadata keys you list. Never commands, env, file contents, provider error messages
-or keys.
+plus the metadata keys you list, and the environment a box was made from
+(`sandboxrouting.environment`, `name@version`: the router's own key, for the dashboard's
+Environment column). Never commands, env, file contents, provider error messages or keys.
 
 After every ledger write, and when a router starts, the reporter compares the ledger with what
 it last queued and queues an event for each thing that changed, in an outbox at

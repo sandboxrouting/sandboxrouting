@@ -16,7 +16,8 @@ The other routes (`/v1/providers`, `/v1/route`, `/v1/strategies`, `/v1/secrets`,
 `GET /v1/environments/{ref}/builds` and `POST /v1/environments/{ref}/prepare`, and `POST /v1/sandboxes/{id}/network`,
 which switches a running sandbox's network) are listed at the top of `src/server/http.ts` and are not part of this
 contract. The environment routes are described in [environments.md](environments.md#rest); their writes (`PUT`,
-`DELETE`, `promote`) answer `405` unless the server's config sets `environments.restWrites`; without it, a network
+`DELETE`, `promote`) answer `405` unless the server's config sets `environments.restWrites` (the hosted router takes
+them from admin keys, `403` for a router key, and queues `prepare` without `wait`); without it, a network
 switch that would widen a sandbox is `400`. `POST /v1/route` checks its body as a create does (an
 `environment` object or a key in the router's metadata namespace is `400`).
 
@@ -181,7 +182,7 @@ Without a key, every create makes a new sandbox, and a create retried after a lo
 | `avoid`, `prefer` | array of strings | | Rank these providers last, or first, within their lane. |
 | `os` | `linux` or `macos` | | Default `linux`. |
 | `environment` | string | | A named environment, `name` or `name@version` ([environments.md](environments.md)): its fields are the defaults and the body's fields merge over them. `""` opts out of the server's default environment. A name only: an object is `400`. |
-| `network` | object | | What the sandbox may reach (`{"mode": "open" \| "limited" \| "none", "allow": […]}`). With an environment it may only narrow the environment's. Only `open` is enforced so far: `limited` and `none` leave no provider. |
+| `network` | object | | What the sandbox may reach (`{"mode": "open" \| "limited" \| "none", "allow": […]}`). With an environment it may only narrow the environment's. `limited` and `none` go only to a provider that enforces them exactly (its own egress control); one that can't is skipped ([environments.md](environments.md), "Network"). |
 
 An unknown field is ignored today; don't rely on that.
 

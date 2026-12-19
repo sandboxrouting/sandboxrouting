@@ -171,7 +171,7 @@ is `invalid` with `environment "x" not found`. Neither touches the ledger.
 | `providers` | The intersection, in the environment's order; empty is invalid with both lists |
 | `exclude`, `avoid`, `needs` | A union |
 | `prefer` | The request's first, then the environment's |
-| `metadata` | Merged, the request wins; the router adds `sandboxrouting.environment = name@version` |
+| `metadata` | Merged, the request wins; the router adds `sandboxrouting.environment = name@version` (always reported to the dashboard, without `report.metadataKeys` listing it) |
 | `repos`, `files`, `setup` | The environment's only: a request carrying them is invalid |
 
 Destinations: `example.com` (that host, ports 443 and 80), `*.example.com` (any subdomain at any
@@ -298,7 +298,12 @@ sbr route --environment python-ci        # skip reasons include each provider's 
   exactly that draft: if someone replaced the draft meanwhile, it refuses (409 over REST) and says so.
 
 With `SBR_ROUTER_URL` set, every one of these but `check` and `create --from repo:` goes to that router
-over REST (writes, `promote` included, only if it takes them), and `create`/`run -E` make boxes there.
+over REST, and `create`/`run -E` make boxes there. Writes (`create`, `edit`, `delete`, `promote`) need
+a router that takes them: `sbr serve` with `environments.restWrites`, or the hosted router with an
+admin key (`SBR_TOKEN`), where they are saved as the dashboard saves them (versions are numbers there,
+`web@3`, and every change is in the environment's History). A router key only uses environments.
+On the hosted router, `prepare` (admin keys) queues builds and its sweep runs them; `--wait` is
+refused there, so follow `sbr environment builds`.
 
 ### Importing a definition from a repository
 
@@ -374,8 +379,9 @@ secret's value is 400. `POST /v1/sandboxes`, `POST /v1/route`, `POST /v1/jobs` (
 
 The other inputs (`image`, `cpu`, `providers`, …) merge over the environment's defaults by the rules
 above. The action checks the name's shape before anything is created; the router checks the rest.
-The environment lives on the router the action talks to: a self-hosted `sbr serve` (`router-url`)
-today; the hosted router gets environments in phase 5 of the plan.
+The environment lives on the router the action talks to: on the hosted router (the default
+`router-url`), the ones saved on the dashboard's Environments page that the key's `environments`
+list allows; on a self-hosted `sbr serve`, its definition files.
 
 ## Jobs
 
@@ -390,13 +396,19 @@ job moves to is made from the same definition even if someone edits it meanwhile
 | --- | --- |
 | Use an environment in a create | anyone who can call the router; MCP clients only within `environments.mcp.mayUse` |
 | Read definitions and plans | the same |
-| Create, edit, delete, promote | whoever edits the files (git review is the approval); over REST only with `environments.restWrites` |
+| Create, edit, delete, promote | whoever edits the files (git review is the approval); over REST only with `environments.restWrites`; on the hosted router, admin keys and signed-in members (the dashboard, back's API, or the CLI with an admin key) |
 | Propose a draft | an MCP client, only with `environments.mcp.mayPropose` |
 
 - **A request can only tighten.** Isolation, secret protection and network merge to the stronger of
   the two; there is no flag to widen from a request. Widening is an edit to the definition.
 - **Widening is visible.** `edit`, `promote`, `diff`, `create` and `propose_environment_change`
-  print what the new version allows that the old one didn't.
+  print what the new version allows that the old one didn't, and the dashboard's save dialog and
+  History show the same list: one implementation (`widenings`, src/core/environments/widen.ts)
+  covering the network (mode, hosts, presets, DNS, refused hosts dropped, weaker enforcement in any
+  mode), the network setup runs with (added, widened or removed), secrets and secret references,
+  1Password Environments, new repositories and files, a new or changed setup script or ready check,
+  setup as root, lower isolation and secret-protection floors, providers added or the list
+  removed, exclusions dropped, a longer or removed `maxTimeoutSec`, and fields no longer `locked`.
 - **An agent can't widen its own box.** It can propose a draft (if allowed); only a person promotes it.
 - **Definitions hold references only.** A secret's value in a stored definition is refused, and so is
   a file path in a definition sent over REST or MCP (it would read a file on the router's machine).

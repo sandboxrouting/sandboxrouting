@@ -41,3 +41,4 @@ export const ENVIRONMENT_KEY = "sandboxrouting.environment";
 export { COUNTER, HASH, environmentHash, parseEnvironmentRef, type EnvironmentStore } from "../../src/core/environments/store.js";
 export { ENVIRONMENT_NAME, environmentStoredSchema, formatIssues, parseStoredEnvironment } from "../../src/core/environments/schema.js";
 export type { EnvironmentSpec, EnvironmentSummary, EnvironmentVersion } from "../../src/core/environments/types.js";
+export { widenings } from "../../src/core/environments/diff.js";

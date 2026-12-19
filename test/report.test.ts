@@ -10,7 +10,8 @@ import { localShellProvider } from "./localshell.js";
 import { createRouter, FileLedger, MemoryLedger, SandboxRouter, loadConfig, parseConfig, type Ledger, type ProviderAdapter } from "../src/index.js";
 import { FileOutbox, MemoryOutbox, type Outbox } from "../src/report/outbox.js";
 import { claimBatch, observeInto, providerSnapshots, Reporter, ReportingLedger, reportingLedger, reportSettings, settle } from "../src/report/reporter.js";
-import { entityKey, wireEventSchema, wireSandboxProblem, type IngestResponse, type WireEvent } from "../src/report/wire.js";
+import { ALWAYS_REPORTED_METADATA, entityKey, toWireSandbox, wireEventSchema, wireSandboxProblem, type IngestResponse, type WireEvent } from "../src/report/wire.js";
+import { ENVIRONMENT_KEY } from "../src/core/router.js";
 
 const BACK = "https://back.test";
 
@@ -91,6 +92,14 @@ describe("what the reporter sends", () => {
     const wire = JSON.stringify(back.batches);
     expect(sandboxEvents(back.events())[0]!.sandbox.metadata).toEqual({ team: "infra" });
     for (const leak of ["hunter2", "sk-live-123", "sk-live-456", "API_KEY", "echo"]) expect(wire).not.toContain(leak);
+  });
+
+  it("always sends the environment a box was made from (a router key), without report.metadataKeys listing it", () => {
+    const rec = { id: "sbx_1", provider: "a", state: "creating", cpu: 1, memoryMiB: 512, createdAt: "2026-01-01T00:00:00.000Z", metadata: { [ENVIRONMENT_KEY]: "py@3", team: "infra" } } as const;
+    expect(toWireSandbox(rec as unknown as Parameters<typeof toWireSandbox>[0], []).metadata).toEqual({ [ENVIRONMENT_KEY]: "py@3" });
+    expect(toWireSandbox(rec as unknown as Parameters<typeof toWireSandbox>[0], ["team", ENVIRONMENT_KEY]).metadata).toEqual({ [ENVIRONMENT_KEY]: "py@3", team: "infra" });
+    // The key the router stamps is the one reported.
+    expect(ALWAYS_REPORTED_METADATA).toContain(ENVIRONMENT_KEY);
   });
 
   it("never sends a job's spec (commands, env, files), outputs or lease owner", async () => {

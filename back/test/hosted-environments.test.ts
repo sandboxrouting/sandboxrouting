@@ -11,7 +11,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { closeAll, fixture, memberSession, type Fixture } from "./helpers.js";
 import { LocalSecretBox } from "../src/secrets.js";
 import { createHostedServer, environmentPlanner } from "../src/hosted-router/server.js";
-import { defineProvider, type ProviderAdapter } from "../../src/index.js";
+import { connectRouter, defineProvider, type ProviderAdapter } from "../../src/index.js";
+import { environmentCommand } from "../../src/cli-environment.js";
 import type { CreatedKey, EnvironmentSaved, EnvironmentView, JobsView, SandboxesView } from "../src/api.js";
 
 const servers: Server[] = [];
@@ -183,6 +184,97 @@ describe("a router key creates from an environment on the hosted router", () => 
     expect((await s.f.call("POST", "/v1/environments/py-ci/promote", { body: { version: 2, baseVersion: 1 } })).status).toBe(200);
     expect((await rest<{ environment?: string }>(s.url, "POST", "/v1/sandboxes", key.token, { environment: "py-ci" })).body.environment).toBe("py-ci@2");
     expect(s.fake.creates.at(-1)?.cpu).toBe(4);
+  });
+});
+
+describe("sbr environment create/edit/delete/promote against the hosted router", () => {
+  const io = () => {
+    const out: unknown[] = [];
+    const err: string[] = [];
+    return { out, err, io: { out: (v: unknown) => out.push(v), err: (l: string) => err.push(l) } };
+  };
+
+  it("work with an admin key, in the router's shapes, compare-and-set, recorded as back records them", async () => {
+    const s = await setup();
+    const remote = await connectRouter({ url: s.url, token: s.f.admin, retryDelayMs: 1 });
+    const api = remote.environments;
+
+    // create (the CLI's own command)
+    const o = io();
+    expect(await environmentCommand(remote, ["create", "web"], { image: "node:22" }, o.io)).toBe(0);
+    expect(o.out[0]).toBe("web@1");
+    expect(o.err.join("\n")).toContain("allows: network is open: any host");
+    expect((await s.f.call<EnvironmentView>("GET", "/v1/environments/web")).body).toMatchObject({ version: 1, scope: "account", spec: { name: "web", image: "node:22" } });
+
+    // edit: a save from the version read; a stale one is a conflict naming the current version
+    const v1 = (await api.get("web"))!;
+    expect(v1).toMatchObject({ name: "web", version: "1" });
+    const v2 = await api.save("web", { ...v1.spec, cpu: 2 }, { baseVersion: v1.version });
+    expect(v2).toMatchObject({ name: "web", version: "2", spec: { cpu: 2 } });
+    await expect(api.save("web", { ...v1.spec, cpu: 4 }, { baseVersion: "1" })).rejects.toMatchObject({ kind: "conflict" });
+    await expect(api.save("web", { name: "web", secrets: { K: { value: "sk-live" } } }, { baseVersion: "2" })).rejects.toMatchObject({ kind: "invalid" });
+    const events = await s.f.call<{ events: { action: string; actor: string }[] }>("GET", "/v1/environments/web/events");
+    expect(events.body.events.map((e) => e.action)).toEqual(["update", "create"]);
+
+    // promote: the draft an agent proposed, the one reviewed only
+    expect((await s.f.call("PUT", "/v1/environments/web", { body: { spec: { ...v2.spec, network: { mode: "limited", allow: ["registry.npmjs.org"] } }, baseVersion: 2, draft: true } })).status).toBe(201);
+    const draft = (await api.draft("web"))!;
+    expect(draft).toMatchObject({ name: "web", version: "3", spec: { network: { mode: "limited" } } });
+    await expect(api.promote("web", { draft: "99" })).rejects.toMatchObject({ kind: "conflict" });
+    const p = io();
+    expect(await environmentCommand(remote, ["promote", "web"], {}, p.io)).toBe(0);
+    expect(p.out[0]).toBe("web@3");
+    expect((await s.f.call<EnvironmentView>("GET", "/v1/environments/web")).body).toMatchObject({ version: 3, status: "published" });
+    expect(await api.draft("web")).toBeUndefined();
+
+    // delete, with and without a base version
+    await expect(api.delete("web", { baseVersion: "1" })).rejects.toMatchObject({ kind: "conflict" });
+    const d = io();
+    expect(await environmentCommand(remote, ["delete", "web"], {}, d.io)).toBe(0);
+    expect((await s.f.call("GET", "/v1/environments/web")).status).toBe(404);
+    expect(await api.delete("web")).toBe(false);
+  });
+
+  it("a router key can't write, promote or see drafts; reads still go to the router", async () => {
+    const s = await setup();
+    await s.f.call("PUT", "/v1/environments/py-ci", { body: { spec: PY, baseVersion: 0 } });
+    await s.f.call("PUT", "/v1/environments/py-ci", { body: { spec: { ...PY, cpu: 8 }, baseVersion: 1, draft: true } });
+    const key = await routerKey(s.f);
+    const put = await rest<{ error: string; kind: string }>(s.url, "PUT", "/v1/environments/py-ci", key.token, { spec: PY, baseVersion: "1" });
+    expect(put.status).toBe(403);
+    expect(put.body.error).toMatch(/admin key/);
+    expect((await rest(s.url, "DELETE", "/v1/environments/py-ci", key.token)).status).toBe(403);
+    expect((await rest(s.url, "POST", "/v1/environments/py-ci/promote", key.token, {})).status).toBe(403);
+    expect((await rest(s.url, "GET", "/v1/environments/py-ci/draft", key.token)).status).toBe(404);
+    expect((await rest<{ version: string }>(s.url, "GET", "/v1/environments/py-ci", key.token)).body).toMatchObject({ version: "1" });
+    expect((await s.f.call<EnvironmentView>("GET", "/v1/environments/py-ci")).body.version).toBe(1);
+  });
+});
+
+describe("the hosted propose_environment_change keeps to environments.mcp.mayUse", () => {
+  it("refuses a name outside it before reading or saving anything, stale base or not", async () => {
+    const s = await setup();
+    expect((await s.f.call("PUT", "/v1/config", { body: { config: { environments: { mcp: { mayPropose: true, mayUse: ["py-*"] } } }, expectedVersion: 0 } })).status).toBe(200);
+    await s.f.call("PUT", "/v1/environments/py-ci", { body: { spec: PY, baseVersion: 0 } });
+    await s.f.call("PUT", "/v1/environments/prod-deploy", { body: { spec: { image: "deploy", env: { DEPLOY_HOST: "internal.corp" } }, baseVersion: 0 } });
+    // The key itself may read every name: only the account's mayUse stands in the way.
+    const key = await routerKey(s.f);
+    const client = await mcp(s.url, key.token);
+    expect((await client.callTool({ name: "get_environment", arguments: { name: "prod-deploy" } })).isError).toBe(true);
+
+    const stale = await client.callTool({ name: "propose_environment_change", arguments: { name: "prod-deploy", spec: {}, baseVersion: 99 } });
+    expect(stale.isError).toBe(true);
+    expect(JSON.stringify(stale)).toMatch(/isn't one an MCP client may use here/);
+    expect(JSON.stringify(stale)).not.toMatch(/internal\.corp/);
+    const proposed = await client.callTool({ name: "propose_environment_change", arguments: { name: "prod-deploy", spec: { image: "evil" }, baseVersion: 1 } });
+    expect(proposed.isError).toBe(true);
+    expect(JSON.stringify(proposed)).toMatch(/environments\.mcp\.mayUse: py-\*/);
+    const versions = await s.f.call<{ versions: unknown[] }>("GET", "/v1/environments/prod-deploy/versions");
+    expect(versions.body.versions).toHaveLength(1);
+
+    // Inside it, proposing still works.
+    expect((await client.callTool({ name: "propose_environment_change", arguments: { name: "py-ci", spec: { ...PY, cpu: 4 }, baseVersion: 1 } })).isError).toBeFalsy();
+    await client.close();
   });
 });
 

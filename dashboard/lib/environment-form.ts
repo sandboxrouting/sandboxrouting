@@ -4,15 +4,21 @@
 // tested without a browser. back checks every definition again with the router's schema; this
 // checks first so each mistake shows next to its field.
 //
-// The diff and the "what this version allows that the last didn't" summary are back's own
-// (back/src/environment-diff.ts), the code that writes them to the environment's history.
+// The diff is back's own (back/src/environment-diff.ts), the code that writes it to the
+// environment's history; the "what this version allows that the last didn't" summary is the
+// router's own (src/core/environments/widen.ts), which back writes to the history too and every
+// router surface (CLI, MCP, REST promote) shows.
 
-import { specChanges, widening, type SpecChange } from "@sandboxrouting/back/environment-diff";
+import { specChanges, type SpecChange } from "@sandboxrouting/back/environment-diff";
 // The router's own parser for network destinations (pure, imports nothing), so the form refuses
 // exactly what the router's schema would. Extensionless: the bundler resolves it to the .ts source.
-import { parseNetworkEntry } from "../../src/core/environments/entries";
+import { coveredBy, parseNetworkEntry } from "../../src/core/environments/entries";
+// The router's widening summary (imports nothing at run time), with the same destination reading.
+import { wideningsWith } from "../../src/core/environments/widen";
 
-export { specChanges, widening, type SpecChange };
+export { specChanges, type SpecChange };
+/** What `after` allows that `before` didn't: the router's own summary, as back's history records it. */
+export const widening = wideningsWith({ parse: parseNetworkEntry, coveredBy });
 
 export type Spec = Record<string, unknown>;
 
@@ -67,6 +73,11 @@ export interface RepoRow {
   via: "" | "archive" | "git";
   /** The secret binding a private repository is fetched with, "" for none. */
   auth: string;
+  /**
+   * Which repository of the loaded definition this row came from (its index), so the fields the
+   * form doesn't show (depth, bake) stay with it; undefined for a row added here.
+   */
+  from?: number;
 }
 export interface FileRow {
   path: string;
@@ -145,13 +156,14 @@ export function formFromSpec(spec: Spec): EnvironmentForm {
       minEnforcement: oneOf(net["minEnforcement"], ENFORCEMENTS),
       dns: net["dns"] !== false,
     },
-    repos: (Array.isArray(spec["repos"]) ? spec["repos"] : []).map((r) => {
+    repos: (Array.isArray(spec["repos"]) ? spec["repos"] : []).map((r, i) => {
       const repo = obj(r);
-      return { url: str(repo["url"]), ref: str(repo["ref"]), path: str(repo["path"]), via: oneOf(repo["via"], ["archive", "git"] as const), auth: str(obj(repo["auth"])["secret"]) };
+      return { url: str(repo["url"]), ref: str(repo["ref"]), path: str(repo["path"]), via: oneOf(repo["via"], ["archive", "git"] as const), auth: str(obj(repo["auth"])["secret"]), from: i };
     }),
     files: Object.entries(obj(spec["files"])).map(([path, f]) => {
       const file = obj(f);
-      return { path, content: str(file["content"]), mode: typeof file["mode"] === "number" ? `0${file["mode"].toString(8)}` : "", base64: file["encoding"] === "base64" };
+      // Four octal digits, so 0 is "0000" (not "00", which the mode field would refuse).
+      return { path, content: str(file["content"]), mode: typeof file["mode"] === "number" ? file["mode"].toString(8).padStart(4, "0") : "", base64: file["encoding"] === "base64" };
     }),
     setup: {
       script: str(setup["script"]),
@@ -284,16 +296,26 @@ export function specFromForm(base: Spec, form: EnvironmentForm): Built {
     if (problem) err(`network.deny.${i}`, problem);
   });
   if (n.mode !== "limited" && (allow.length || n.presets.length)) err("network.mode", 'Hosts and presets only mean something with "Limited".');
-  const network: Spec = { mode: n.mode };
+  // Keys the form doesn't own stay as loaded; the ones it owns are written from the form. A field
+  // the form hides for this mode (DNS outside "Limited", refused hosts with "None") keeps its
+  // loaded value while the mode is the loaded one, and is dropped when the person changes mode.
+  const baseNet = obj(base["network"]);
+  const sameMode = (baseNet["mode"] ?? "open") === n.mode;
+  const network: Spec = { ...baseNet, mode: n.mode };
+  for (const k of ["allow", "presets", "deny", "minEnforcement", "dns"]) delete network[k];
   if (n.mode === "limited") {
     if (allow.length) network["allow"] = allow;
     if (n.presets.length) network["presets"] = [...n.presets];
-    if (n.minEnforcement) network["minEnforcement"] = n.minEnforcement;
-    if (!n.dns) network["dns"] = false;
   }
-  if (n.mode !== "none" && deny.length) network["deny"] = deny;
+  if (deny.length && (n.mode !== "none" || sameMode)) network["deny"] = deny;
+  // The weakest enforcement applies in every mode: what enforces "None", or an open network's refusals.
+  if (n.minEnforcement) network["minEnforcement"] = n.minEnforcement;
+  if (n.mode === "limited" ? !n.dns || (sameMode && baseNet["dns"] === true) : sameMode && typeof baseNet["dns"] === "boolean") {
+    network["dns"] = n.mode === "limited" ? n.dns : baseNet["dns"];
+  }
   // No policy at all means open: write one only when it says something.
-  set("network", n.mode === "open" && !network["deny"] ? undefined : network);
+  // (An explicit open policy, as loaded, stays.)
+  set("network", n.mode === "open" && Object.keys(network).length === 1 && !(sameMode && base["network"] !== undefined) ? undefined : network);
 
   const secretNames = new Set(Object.keys(secrets));
   const repos: Spec[] = [];
@@ -318,7 +340,8 @@ export function specFromForm(base: Spec, form: EnvironmentForm): Built {
     if (paths.has(dest)) err(`repos.${i}.path`, `Another repository goes to ${dest}; give one a path.`);
     paths.add(dest);
     if (r.auth && !secretNames.has(r.auth)) err(`repos.${i}.auth`, `${r.auth} isn't one of the secrets above.`);
-    const kept = obj(baseRepos.find((b) => obj(b)["url"] === url));
+    // The loaded repository this row came from (by position when loaded, not by URL: two may share one).
+    const kept = r.from === undefined ? {} : obj(baseRepos[r.from]);
     repos.push({
       ...(kept["depth"] === undefined ? {} : { depth: kept["depth"] }),
       ...(kept["bake"] === undefined ? {} : { bake: kept["bake"] }),
@@ -332,6 +355,7 @@ export function specFromForm(base: Spec, form: EnvironmentForm): Built {
   set("repos", repos.length ? repos : undefined);
 
   const files: Record<string, Spec> = {};
+  const baseFiles = obj(base["files"]);
   form.files.forEach((f, i) => {
     const path = f.path.trim();
     if (!path && !f.content) return;
@@ -342,7 +366,9 @@ export function specFromForm(base: Spec, form: EnvironmentForm): Built {
       if (!/^0?[0-7]{3,4}$/.test(f.mode.trim())) err(`files.${i}.mode`, "An octal mode, such as 0644 or 0755.");
       else mode = parseInt(f.mode.trim(), 8);
     }
-    files[path] = { content: f.content, ...(f.base64 ? { encoding: "base64" } : {}), ...(mode === undefined ? {} : { mode }) };
+    // An explicit "utf8" (the default) stays as loaded, so a save without edits changes nothing.
+    const encoding = f.base64 ? "base64" : obj(baseFiles[path])["encoding"] === "utf8" ? "utf8" : undefined;
+    files[path] = { content: f.content, ...(encoding ? { encoding } : {}), ...(mode === undefined ? {} : { mode }) };
   });
   set("files", Object.keys(files).length ? files : undefined);
 
@@ -354,7 +380,8 @@ export function specFromForm(base: Spec, form: EnvironmentForm): Built {
     else setup[key] = v;
   };
   put("script", st.script.trim() ? st.script : undefined);
-  put("asRoot", st.asRoot ? undefined : false);
+  // An explicit true (the default) stays as loaded.
+  put("asRoot", st.asRoot ? (baseSetup["asRoot"] === true ? true : undefined) : false);
   put("cwd", st.cwd.trim() || undefined);
   const setupTimeout = st.timeoutSec.trim();
   if (setupTimeout && !(Number.isInteger(Number(setupTimeout)) && Number(setupTimeout) > 0 && Number(setupTimeout) <= 86_400)) err("setup.timeoutSec", "Whole seconds, 1 to 86400.");

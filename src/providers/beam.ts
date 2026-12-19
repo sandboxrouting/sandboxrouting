@@ -69,7 +69,8 @@ export const beamProvider = defineProvider({
       match: ["ip", "cidr4"],
       maxEntries: 10,
       setAt: "create",
-      liveUpdate: true,
+      // setNetwork can't read the policy back: the API only accepts it.
+      liveUpdate: "unconfirmed",
       enforced: "outside",
       source: "https://docs.beam.cloud/v2/sandbox/networking",
       checked: "2026-12-19",

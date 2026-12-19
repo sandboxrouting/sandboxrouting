@@ -1208,8 +1208,9 @@ export class SandboxRouter implements RouterApi {
 
   /**
    * Queues a build of `spec`'s environment on `adapter` if there is none (a lazy create). Only for
-   * environments the store knows (an SDK caller's inline definition isn't prepared), and only a
-   * ledger write: queued builds run in `runBuilds`, never inside a create.
+   * environments the store knows (an SDK caller's inline definition isn't prepared), only when the
+   * request leaves what the artifact holds as the environment says, and only a ledger write:
+   * queued builds run in `runBuilds`, never inside a create.
    */
   private async queueLazy(spec: ResolvedSpec, adapter: ProviderAdapter): Promise<void> {
     // A provider with no prepared builds of its own may still start from the image tier's image.
@@ -1219,6 +1220,11 @@ export class SandboxRouter implements RouterApi {
     try {
       if ((await this.ledger.read()).environmentBuilds[planned.key]) return;
       if (!(await this.environmentStore.get(`${planned.environment}@${planned.version}`))) return;
+      // Builds are of the environment's version alone (runBuild makes them from it): a request
+      // whose own fields change what the artifact would hold (image, template, os, network) queues none.
+      const own = await this.resolveRequest({ environment: `${planned.environment}@${planned.version}` });
+      const base = viaImage ? this.plannedFor(own, this.imageTarget!) : plannedBuild(own, adapter);
+      if (base?.key !== planned.key) return;
       await this.ledger.update((data) => {
         if (data.environmentBuilds[planned.key]) return;
         data.environmentBuilds[planned.key] = transitionBuild(undefined, { type: "queue", build: planned }, this.now())!;
@@ -1928,6 +1934,7 @@ export class SandboxRouter implements RouterApi {
     const adapter = this.adapter(rec.provider);
     const eg = adapter.info.egress;
     if (!eg?.liveUpdate || !adapter.setNetwork) throw new SandboxRouterError("unsupported", `${rec.provider} can't change a running box's network`, rec.provider);
+    if (eg.liveUpdate === "unconfirmed") throw new SandboxRouterError("unsupported", `${rec.provider} can't confirm a running box's new network (its API doesn't read the policy back), so the router won't say the box has it`, rec.provider);
     const facet = networkFacet(restricts(policy) ? policy : undefined, adapter, this.environmentCaps());
     if ("problem" in facet) throw new SandboxRouterError("invalid", `${rec.provider} can't take that network: ${facet.problem}`, rec.provider);
     if (facet.enforcement === "advisory" || (facet.enforcement === "router" && eg.control !== "force-proxy") || this.config.providers[rec.provider]?.network?.declared) {

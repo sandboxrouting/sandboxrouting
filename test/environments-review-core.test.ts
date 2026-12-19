@@ -452,3 +452,37 @@ describe("10. maxTimeoutSec holds for config's default, setTimeout and resume", 
     await sbx.setTimeout(300);
   });
 });
+
+describe("12. a live update the provider can't confirm isn't counted on", () => {
+  const eg = (liveUpdate: true | "unconfirmed"): ProviderEgress => ({ control: "allowlist", match: ["host"], setAt: "create", liveUpdate, enforced: "outside", dnsWithAllowlist: "allowed" });
+  const env = { name: "e", network: { mode: "limited" as const, allow: ["pypi.org"] }, setup: { script: "true", network: { mode: "limited" as const, allow: ["pypi.org", "github.com"] } } };
+
+  it("a wider setup network isn't narrowed through it; a live switch refuses it", async () => {
+    const sure = shell({ id: "sure", tier, info: { egress: eg(true) } });
+    const unsure = shell({ id: "unsure", tier, info: { egress: eg("unconfirmed") } });
+    sure.setNetwork = async () => undefined;
+    unsure.setNetwork = async () => undefined;
+    const { r } = router([sure, unsure], [env, { name: "plain", network: { mode: "limited", allow: ["pypi.org", "github.com"] } }]);
+    const plan = await r.environments.plan("e");
+    expect(plan.providers.find((p) => p.provider === "sure")!.plan.problem).toBeUndefined();
+    expect(plan.providers.find((p) => p.provider === "unsure")!.plan.problem).toMatch(/can't confirm a narrowed egress policy after setup/);
+    const box = await r.create({ environment: "plain", providers: ["unsure"] });
+    await expect(r.switchNetwork(box.id, { network: { mode: "limited", allow: ["pypi.org"] } })).rejects.toThrow(/can't confirm/);
+  });
+});
+
+describe("13. a lazy create queues a build only of what the environment alone would hold", () => {
+  it("a request that overrides the template queues nothing; one that doesn't queues the environment's build", async () => {
+    const a = await preparable("a");
+    const { r } = router([a], [{ name: "py", template: { a: "base" }, setup: { script: "echo ok > done.txt" } }], { prepare: "lazy" });
+    await r.create({ environment: "py", template: { a: "other" } });
+    expect(Object.keys((await r.ledger.read()).environmentBuilds)).toEqual([]);
+    await r.create({ environment: "py" });
+    const builds = Object.values((await r.ledger.read()).environmentBuilds);
+    expect(builds).toHaveLength(1);
+    // And it can be built: its key is the environment's own.
+    const [view] = await r.environments.runBuilds();
+    expect(view!.status).toBe("ready");
+    await rm(a.store, { recursive: true, force: true });
+  });
+});

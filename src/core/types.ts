@@ -389,8 +389,14 @@ export interface ProviderEgress {
   openDeny?: boolean;
   /** Where the policy is set: on the create call, by a call right after it (bring-up applies and confirms it), or only by an operator. */
   setAt: "create" | "after-create" | "template" | "account";
-  /** A running box's policy can be replaced (`ProviderAdapter.setNetwork`). */
-  liveUpdate?: boolean;
+  /**
+   * A running box's policy can be replaced (`ProviderAdapter.setNetwork`): `true` when setNetwork
+   * reads the policy back and compares it, `"unconfirmed"` when the API answers only that it took
+   * the request. An unconfirmed update is never what the router counts on: a wider setup network
+   * isn't narrowed through it (the facet asks for one no wider than the runtime network instead),
+   * and a live switch (`router.switchNetwork`) refuses it.
+   */
+  liveUpdate?: boolean | "unconfirmed";
   /**
    * DNS under an allowlist: `allowed` (any name resolves), `blocked`, `filtered` (only allowed names
    * resolve), `configurable` (the adapter sets it from `dns`), `proxy` (names resolve at the egress proxy).

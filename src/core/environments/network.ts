@@ -128,7 +128,8 @@ function combined(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, c
   // Through the router's proxy, the grant's policy is replaced after setup: any setup network works.
   if (runtime.path === "proxy") return { ...runtime, plan: { ...runtime.plan, via: `${runtime.plan.via ?? id}; the setup network until setup ends` } };
   // A setup network that differs: applied at create, replaced by the runtime one after setup.
-  const switchable = runtime.path === "native" && Boolean(adapter.info.egress?.liveUpdate && adapter.setNetwork) && runtime.plan.enforcement !== "none";
+  // Only through a live update the provider confirms: an unconfirmed one may leave the setup network in force.
+  const switchable = runtime.path === "native" && adapter.info.egress?.liveUpdate === true && Boolean(adapter.setNetwork) && runtime.plan.enforcement !== "none";
   if (switchable) {
     const forSetup = facetFor(setup, adapter, ctx, false);
     if ("problem" in forSetup) return { problem: `setup network "${setup.mode}": ${forSetup.problem.replace(/^network "[a-z]+": /, "")}` };
@@ -138,7 +139,8 @@ function combined(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, c
   // Can't switch: fine only when setup asks for no more than the box will have anyway.
   const wider = policy ? narrows(policy, setup, ctx.presets) : undefined;
   if (wider === undefined) return runtime;
-  return { problem: `network "${mode}": the setup network is wider (${wider}), and ${id} can't narrow egress after setup` };
+  const why = adapter.info.egress?.liveUpdate === "unconfirmed" ? `${id} can't confirm a narrowed egress policy after setup` : `${id} can't narrow egress after setup`;
+  return { problem: `network "${mode}": the setup network is wider (${wider}), and ${why}` };
 }
 
 function facetFor(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, ctx: EnvironmentPlanContext, proxyOnly: boolean): Facet {
@@ -238,7 +240,7 @@ export function networkSteps(policy: NetworkPolicy | undefined, adapter: Provide
   if (!eg || ctx.declared?.[adapter.info.id]) return {};
   let initial = runtime;
   let afterSetup: CompiledNetwork | undefined;
-  if (differs && eg.liveUpdate && adapter.setNetwork) {
+  if (differs && eg.liveUpdate === true && adapter.setNetwork) {
     initial = sc;
     afterSetup = runtime;
   }

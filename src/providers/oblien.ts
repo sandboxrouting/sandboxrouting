@@ -89,7 +89,8 @@ export const oblienProvider = defineProvider({
       match: ["ip", "cidr4"],
       maxEntries: 50,
       setAt: "after-create",
-      liveUpdate: true,
+      // setNetwork can't read the policy back: the API only accepts it.
+      liveUpdate: "unconfirmed",
       dnsWithAllowlist: "allowed",
       enforced: "outside",
       source: "https://oblien.com/docs/api/network.md",

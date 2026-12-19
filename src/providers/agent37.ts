@@ -107,9 +107,10 @@ export const agent37Provider = defineProvider({
     const want = agent37Network(network);
     const url = `${control(ctx)}/instances/${encodeURIComponent(id)}`;
     await http(url, { method: "PATCH", headers: { authorization: `Bearer ${key(ctx)}` }, body: { network: want } });
-    // Confirmed when the instance reports its policy; a 2xx stands for it otherwise.
+    // Confirmed only by the policy the instance reports: a 2xx alone doesn't say it is in force.
     const got = (await httpJson<Instance>(url, { headers: { authorization: `Bearer ${key(ctx)}` } })).network;
-    if (got !== undefined && JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`agent37 instance ${id} didn't take the network policy`);
+    if (got === undefined) throw new Error(`agent37 instance ${id} doesn't report its network policy, so the change can't be confirmed`);
+    if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`agent37 instance ${id} didn't take the network policy`);
   },
 
   async kill(id, ctx) {

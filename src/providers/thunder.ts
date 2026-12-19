@@ -13,6 +13,8 @@ import { defineProvider, http, httpJson } from "./util.js";
 import { pollMs, sleep, shq, inline } from "./rest-helpers.js";
 import { SandboxRouterError } from "../core/errors.js";
 import type { ProviderContext } from "../core/types.js";
+import { cidrs, hostNames } from "./egress.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 const base = (ctx: ProviderContext) => String(ctx.env["TNR_API_URL"] ?? "https://api.thundercompute.com:8443/v1").replace(/\/+$/, "");
 const auth = (ctx: ProviderContext) => ({ authorization: `Bearer ${ctx.env["TNR_API_TOKEN"]}` });
@@ -103,6 +105,12 @@ async function target(id: string, ctx: ProviderContext) {
   return sbx.ssh;
 }
 
+/** `network_policy` for a compiled policy: closed, or restricted to the allowed ranges and (TLS) domains. */
+export function thunderNetworkPolicy(n: CompiledNetwork): { internet_access: "closed" } | { internet_access: "restricted"; cidr_allowlist: string[]; domain_allowlist: string[] } {
+  if (n.mode !== "limited") return { internet_access: "closed" };
+  return { internet_access: "restricted", cidr_allowlist: cidrs(n.allow, { v4: true }), domain_allowlist: hostNames(n.allow) };
+}
+
 export const thunderProvider = defineProvider({
   info: {
     id: "thunder",
@@ -119,6 +127,20 @@ export const thunderProvider = defineProvider({
     },
     pricing: { vcpuSecondUsd: 0.051 / 3600, gibSecondUsd: 0.016 / 3600, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://www.thundercompute.com/docs/sandboxes/pricing.md" },
     surfaces: { rest: "https://api.thundercompute.com:8443/v1", sdk: ["thunder-sandbox (PyPI)"], cli: "tnr (GPU instances only)" },
+    // network_policy {internet_access: open | closed | restricted, cidr_allowlist, domain_allowlist}:
+    // IPv4 ranges on any protocol, domains on TLS only (443); private, metadata and other sandboxes'
+    // networks always blocked; enforced on the node, outside the VM. `*.x` depth isn't documented,
+    // so wildcards aren't claimed. Replaceable live (PUT …/network-policy), not used yet.
+    egress: {
+      control: "allowlist",
+      match: ["host", "ip", "cidr4"],
+      hostPorts: [443],
+      setAt: "create",
+      enforced: "outside",
+      blocksPrivate: true,
+      source: "https://pypi.org/project/thunder-sandbox/ (0.9.0 NetworkPolicy, _network_policy_request)",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -134,7 +156,7 @@ export const thunderProvider = defineProvider({
           storage_gib: Number(ctx.options["storageGiB"] ?? 10),
         },
         lifetime: { enforce_ttl: true, max_ttl_seconds: spec.timeoutSec, max_grace_seconds: 30 },
-        network_policy: { internet_access: String(ctx.options["internet"] ?? "open") },
+        network_policy: spec.compiledNetwork && spec.compiledNetwork.mode !== "open" ? thunderNetworkPolicy(spec.compiledNetwork) : { internet_access: String(ctx.options["internet"] ?? "open") },
         workspace_id: ctx.env["TNR_WORKSPACE"],
       },
     });

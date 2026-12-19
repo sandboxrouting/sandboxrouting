@@ -6,7 +6,10 @@
 //   allow         a sample of the allowed destinations (at most `sample`, plus each preset's first
 //                 host): TCP connect, and a TLS handshake for a name on 443
 //   blocked       a destination not on the list, by name and by address, on each of `blocked.ports`,
-//                 directly and through the box's proxy variables when it has them
+//                 directly and through the box's proxy variables when it has them (with the
+//                 credential in their URL, and TLS to an https:// proxy)
+//   bypass        behind the router's proxy: an allowed destination dialed directly, blocked
+//   credential    behind the router's proxy: noted, the proxy's credential is the box's grant
 //   iptables      `iptables -F` / `nft flush ruleset` as root, then a blocked probe again
 //   none          every probe blocked
 //   setup         a destination only the setup network allowed: blocked after bring-up
@@ -46,7 +49,7 @@ export interface CheckOptions {
 export type CheckResult = "pass" | "fail" | "skip";
 
 export interface CheckRow {
-  check: "start" | "allow" | "blocked" | "iptables" | "none" | "setup" | "variables";
+  check: "start" | "allow" | "blocked" | "bypass" | "credential" | "iptables" | "none" | "setup" | "variables";
   target?: string;
   expect: string;
   result: CheckResult;
@@ -88,11 +91,18 @@ no = [x.strip() for x in env("no_proxy", "NO_PROXY").split(",") if x.strip()]
 def connect():
     if not proxy or h in no:
         return socket.create_connection((h, p), timeout=t)
-    from urllib.parse import urlparse
+    import base64
+    from urllib.parse import urlparse, unquote
     u = urlparse(proxy if "://" in proxy else "http://" + proxy)
-    s = socket.create_connection((u.hostname, u.port or 80), timeout=t)
+    s = socket.create_connection((u.hostname, u.port or (443 if u.scheme == "https" else 80)), timeout=t)
+    if u.scheme == "https":
+        s = ssl.create_default_context().wrap_socket(s, server_hostname=u.hostname)
     target = ("[%s]:%d" if ":" in h else "%s:%d") % (h, p)
-    s.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (target, target)).encode())
+    auth = ""
+    if u.username is not None:
+        cred = unquote(u.username) + ":" + unquote(u.password or "")
+        auth = "Proxy-Authorization: Basic %s\r\n" % base64.b64encode(cred.encode()).decode()
+    s.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (target, target, auth)).encode())
     buf = b""
     while b"\r\n\r\n" not in buf:
         c = s.recv(4096)
@@ -104,10 +114,29 @@ def connect():
         s.close()
         raise OSError("proxy answered " + (line or "nothing"))
     return s
+def tls_over(s):
+    # A TLS handshake inside the socket, which may itself be TLS (to an https:// proxy).
+    if not isinstance(s, ssl.SSLSocket):
+        return ssl.create_default_context().wrap_socket(s, server_hostname=h)
+    inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    obj = ssl.create_default_context().wrap_bio(inc, out, server_hostname=h)
+    while True:
+        try:
+            obj.do_handshake()
+            if out.pending:
+                s.sendall(out.read())
+            return s
+        except ssl.SSLWantReadError:
+            if out.pending:
+                s.sendall(out.read())
+            c = s.recv(16384)
+            if not c:
+                raise OSError("closed during the TLS handshake")
+            inc.write(c)
 try:
     s = connect()
     if tls:
-        s = ssl.create_default_context().wrap_socket(s, server_hostname=h)
+        s = tls_over(s)
     s.close()
     print("reachable")
 except Exception as e:
@@ -264,6 +293,23 @@ async function checkOne(router: SandboxRouter, ref: string | EnvironmentSpec, pr
       }
     } else {
       rows.push({ check: "blocked", expect: "blocked", result: "skip", detail: `network "${n.mode}" blocks nothing` });
+    }
+
+    // Behind the router's proxy: an allowed destination reached directly, not through the proxy,
+    // must be blocked (the box's egress is locked to the proxy alone).
+    const viaRouter = enforcement.enforcement === "router" && ways.length > 1;
+    if (viaRouter && n.mode === "limited") {
+      const first = probes.find((p) => p.key.startsWith("a"));
+      if (first) add({ check: "bypass", target: `${first.host}:${first.port} (direct)`, expect: "blocked", result: "skip" }, { ...first, key: "x0", tls: false, direct: true });
+      else rows.push({ check: "bypass", expect: "blocked", result: "skip", detail: "no allowed destination with one address to try directly" });
+    }
+    if (viaRouter && /:\/\/sbr:[^@\s]+@/.test(proxied.stdout)) {
+      rows.push({
+        check: "credential",
+        expect: "noted",
+        result: "skip",
+        detail: "the proxy's credential is the box's grant (in its proxy variables): whoever holds it can use the proxy, under the same policy, until the box ends and the grant is revoked; not probed from outside",
+      });
     }
 
     // A destination only the setup network allowed.

@@ -60,6 +60,8 @@ export interface BringUpOutcome {
 export interface BringUpNetwork {
   /** A provider that sets egress after create: locked before anything else runs in the box. */
   afterCreate?: () => Promise<void>;
+  /** Right after the lock: the router's proxy's CA put in the box (`installProxyCa`). */
+  bootstrap?: (sbx: SandboxHandle) => Promise<void>;
   /** A setup network wider than the runtime one: narrowed after setup and the ready check. */
   afterSetup?: () => Promise<void>;
 }
@@ -127,8 +129,10 @@ async function steps(input: BringUpInput): Promise<BringUpOutcome> {
   const now = t.now ?? Date.now;
   const sleep = t.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const shortSec = Math.max(1, Math.min(30, info.maxExecSec ?? 30));
-  // First: nothing runs in the box until a lock set after create is in force.
+  // First: nothing runs in the box until a lock set after create is in force, and the proxy's CA
+  // is trusted there (a box behind the router's proxy reaches nothing without it).
   await input.network?.afterCreate?.();
+  await input.network?.bootstrap?.(sbx);
 
   const homeR = await sbx.commands.run(`printf '%s' "$HOME"`, { timeoutSec: shortSec });
   const home = homeR.stdout.trim();
@@ -283,6 +287,61 @@ async function steps(input: BringUpInput): Promise<BringUpOutcome> {
   // Last: the box is handed over with the runtime network, never the setup one.
   await input.network?.afterSetup?.();
   return out;
+}
+
+/** Where the router's proxy's CA goes in a box, alone and appended to the system's bundle. */
+export const PROXY_CA_FILE = "/tmp/sbr-ca.crt";
+export const PROXY_CA_BUNDLE = "/tmp/sbr-ca-bundle.pem";
+
+/**
+ * The variables that send a box's clients through the router's proxy and make them trust its CA
+ * (docs/brokered-secrets-plan.md 3.5). `proxyUrl` carries the grant as its password.
+ */
+export function proxyVariables(proxyUrl: string): Record<string, string> {
+  const noProxy = "localhost,127.0.0.1,::1";
+  return {
+    HTTPS_PROXY: proxyUrl,
+    HTTP_PROXY: proxyUrl,
+    https_proxy: proxyUrl,
+    http_proxy: proxyUrl,
+    NO_PROXY: noProxy,
+    no_proxy: noProxy,
+    // Node 24 and later honour the proxy variables only with this.
+    NODE_USE_ENV_PROXY: "1",
+    SSL_CERT_FILE: PROXY_CA_BUNDLE,
+    REQUESTS_CA_BUNDLE: PROXY_CA_BUNDLE,
+    CURL_CA_BUNDLE: PROXY_CA_BUNDLE,
+    GIT_SSL_CAINFO: PROXY_CA_BUNDLE,
+    PIP_CERT: PROXY_CA_BUNDLE,
+    AWS_CA_BUNDLE: PROXY_CA_BUNDLE,
+    DENO_CERT: PROXY_CA_BUNDLE,
+    // Added to Node's own roots, so the CA alone.
+    NODE_EXTRA_CA_CERTS: PROXY_CA_FILE,
+  };
+}
+
+/**
+ * Puts the router's proxy's CA certificate in a box: the file, a bundle of the system's roots plus
+ * it (what the variables above name), and, as root (or through `sudo -n`), the system store
+ * (`update-ca-certificates` on Debian, Ubuntu and Alpine, `update-ca-trust` on the RHEL family).
+ * Only the certificate: the CA's key stays in the broker. Throws (the infrastructure's fault) when
+ * the bundle can't be written; the system store is best effort.
+ */
+export async function installProxyCa(sbx: SandboxHandle, ca: string, timeoutSec = 30): Promise<"system" | "bundle"> {
+  await sbx.files.write(PROXY_CA_FILE, new TextEncoder().encode(ca));
+  const script = [
+    `ca=${PROXY_CA_FILE}; bundle=${PROXY_CA_BUNDLE}; sys=""`,
+    `run() { if [ "$(id -u 2>/dev/null)" = 0 ]; then "$@"; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then sudo -n "$@"; else return 126; fi; }`,
+    `store=bundle`,
+    `if command -v update-ca-certificates >/dev/null 2>&1; then run sh -c "mkdir -p /usr/local/share/ca-certificates && cp $ca /usr/local/share/ca-certificates/sandboxrouting.crt && update-ca-certificates >/dev/null 2>&1" && store=system;`,
+    `elif command -v update-ca-trust >/dev/null 2>&1; then run sh -c "cp $ca /etc/pki/ca-trust/source/anchors/sandboxrouting.crt && update-ca-trust extract" && store=system; fi`,
+    `for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do if [ -s "$f" ]; then sys=$f; break; fi; done`,
+    `{ if [ -n "$sys" ]; then cat "$sys"; echo; fi; cat "$ca"; } > "$bundle.tmp" && mv "$bundle.tmp" "$bundle" && chmod 644 "$bundle" "$ca" && echo "ca:$store"`,
+  ].join("\n");
+  const r = await sbx.commands.run(script, { timeoutSec });
+  const m = /ca:(system|bundle)/.exec(r.stdout);
+  if (r.exitCode !== 0 || !m) throw new BringUpError("infrastructure", `putting the router's proxy CA in the box failed (exit ${r.exitCode}): ${tail((r.stderr || r.stdout).trim())}`);
+  return m[1] as "system" | "bundle";
 }
 
 /**

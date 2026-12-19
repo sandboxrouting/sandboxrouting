@@ -25,7 +25,8 @@ import type { RouterApi } from "./api.js";
 import { JobManager } from "./jobs/manager.js";
 import { hasSecretRefs, isSecretRef, onePasswordResolver, Secrets } from "./secrets/index.js";
 import { autoBrokerEnv, normalizeSecrets, planSecrets, SECRET_PRESETS, SECRET_PROTECTIONS, type Binding, type SecretPreset, type SecretPlan } from "./secrets/bindings.js";
-import { HttpBrokerClient, type BrokerClient, type GrantSecret } from "../broker/client.js";
+import { HttpBrokerClient, type BrokerClient, type GrantSecret, type ProxyInfo } from "../broker/client.js";
+import { toWireNetwork } from "../broker/policy.js";
 import { packageVersion } from "../version.js";
 import type { AppliedEnvironment, CompiledNetwork, EnvironmentPlan, EnvironmentPlanContext, EnvironmentRecord, EnvironmentSpec, EnvironmentSummary, EnvironmentVersion, RepoSpec } from "./environments/types.js";
 import { contentVersion, FileEnvironmentStore, isWritable, loadEnvironment, type EnvironmentStore, type WritableEnvironmentStore } from "./environments/store.js";
@@ -35,7 +36,7 @@ import { networkSteps, ROUTER_PROXY_UNAVAILABLE, type NetworkSteps } from "./env
 import { expandPresets, presetTable, type NetworkPreset } from "./environments/presets.js";
 import { checkEnvironment, type CheckOptions, type EnvironmentCheckReport } from "./environments/check.js";
 import { networkPolicySchema, formatIssues } from "./environments/schema.js";
-import { bringUp, BringUpError, bringUpTimeoutSec, fetchRepoArchive, needsBringUp, type BringUpNetwork, type BringUpTransport } from "./environments/bringup.js";
+import { bringUp, BringUpError, bringUpTimeoutSec, fetchRepoArchive, installProxyCa, needsBringUp, proxyVariables, type BringUpNetwork, type BringUpTransport } from "./environments/bringup.js";
 import { parseEnvironmentRef } from "./environments/store.js";
 import { repoName } from "./environments/schema.js";
 import {
@@ -384,6 +385,7 @@ export class SandboxRouter implements RouterApi {
           ...(sc.broker.adminUrl ? { adminUrl: sc.broker.adminUrl } : {}),
           token,
           resolves: sc.broker.resolve === "broker",
+          ...(sc.broker.proxyUrl ? { proxyUrl: sc.broker.proxyUrl } : {}),
         });
       } else this.brokerProblem = "secrets.broker.url is set, but SBR_BROKER_TOKEN (its admin token) isn't";
     }
@@ -619,12 +621,22 @@ export class SandboxRouter implements RouterApi {
   }
 
   /**
-   * Whether the router's forward proxy can enforce a network policy (plan 6.4, `router`). It isn't
-   * built yet: phase 3 makes this answer `{ available: true }` once the proxy is configured, and
-   * nothing else in the network facet changes.
+   * Whether the router's forward proxy can enforce a network policy (plan 6.4, `router`): a broker
+   * that runs one (`secrets.broker.proxyUrl`, or a broker in this process with a CA), and where
+   * boxes reach it, which is what a lock to it allows.
    */
   private routerProxy(): NonNullable<EnvironmentPlanContext["routerProxy"]> {
-    return { available: false, reason: ROUTER_PROXY_UNAVAILABLE };
+    const b = this.broker;
+    if (!b) return { available: false, reason: this.brokerProblem ? `the router's proxy needs the broker: ${this.brokerProblem}` : ROUTER_PROXY_UNAVAILABLE };
+    const p = b.proxy;
+    if (!p) return { available: false, reason: "the broker runs no forward proxy (secrets.broker.proxyUrl)" };
+    if ("unavailable" in p) return { available: false, reason: p.unavailable };
+    const u = new URL(p.url);
+    const addresses = this.config.secrets.broker.proxyAddresses;
+    return {
+      available: true,
+      endpoint: { host: u.hostname.replace(/^\[|\]$/g, ""), port: Number(u.port || (u.protocol === "https:" ? 443 : 80)), ...(addresses?.length ? { addresses } : {}) },
+    };
   }
 
   /** What the environment facets know about this router. */
@@ -665,6 +677,9 @@ export class SandboxRouter implements RouterApi {
         }
       : {};
     if (spec.environment) secretMeta[ENVIRONMENT_KEY] = spec.environment.ref;
+    const steps = this.networkStepsFor(spec, adapter);
+    // Behind the router's proxy the box holds a grant too: extended and revoked like a secret's.
+    if (steps.proxy) secretMeta[BROKER_KEY] = "1";
     const out: ResolvedSpec = {
       ...spec,
       cpu: spec.cpu || pricing.defaultCpu,
@@ -679,8 +694,7 @@ export class SandboxRouter implements RouterApi {
     delete out.environment;
     delete out.network;
     delete out.compiledNetwork;
-    const create = this.networkStepsFor(spec, adapter).create;
-    if (create) out.compiledNetwork = create;
+    if (steps.create) out.compiledNetwork = steps.create;
     return out;
   }
 
@@ -689,20 +703,27 @@ export class SandboxRouter implements RouterApi {
    * go to the adapter resolved, gateway ones get a grant on the broker and their base-URL
    * variable pointing at it. Returns whether a grant was made (so a failed create revokes it).
    */
-  private async applySecrets(spec: ResolvedSpec, bindings: Binding[], sp: SecretPlan, id: string, values: () => Promise<Map<string, string>>): Promise<boolean> {
+  private async applySecrets(
+    spec: ResolvedSpec,
+    bindings: Binding[],
+    sp: SecretPlan | undefined,
+    id: string,
+    values: () => Promise<Map<string, string>>,
+    proxy?: { network: CompiledNetwork; info: ProxyInfo; reachAt?: string },
+  ): Promise<boolean> {
     const env = { ...spec.env };
     const native: NativeSecret[] = [];
     const gateway: Binding[] = [];
-    for (const b of bindings) {
+    for (const b of sp ? bindings : []) {
       env[b.name] = b.placeholder;
-      if (sp.delivery[b.name] === "native") {
+      if (sp!.delivery[b.name] === "native") {
         const value = (await values()).get(b.name)!;
         native.push({ name: b.name, value, hosts: b.hosts, header: b.header, headerValue: b.format.split("{value}").join(value), placeholder: b.placeholder });
       } else gateway.push(b);
     }
     if (native.length) spec.nativeSecrets = native;
     let granted = false;
-    if (gateway.length) {
+    if (gateway.length || proxy) {
       const broker = this.broker!;
       const byRouter = !broker.resolves || this.config.secrets.broker.resolve === "router";
       const vals = byRouter || gateway.some((b) => b.value !== undefined) ? await values() : undefined;
@@ -714,10 +735,23 @@ export class SandboxRouter implements RouterApi {
         format: b.format,
         placeholder: b.placeholder,
       }));
-      const { token } = await broker.grant({ id, expiresAt: this.now() + spec.timeoutSec * 1000 + GRANT_SLACK_MS, secrets });
+      const { token } = await broker.grant({
+        id,
+        expiresAt: this.now() + spec.timeoutSec * 1000 + GRANT_SLACK_MS,
+        secrets,
+        ...(proxy ? { network: toWireNetwork(proxy.network), proxy: true } : {}),
+      });
       granted = true;
       for (const b of gateway) env[b.baseUrlEnv!] = `${broker.url}/g/${token}/${b.name}${b.baseUrlPath}`;
-      if (sp.level === "sealed") spec.egressAllow = [new URL(broker.url).origin];
+      if (proxy) {
+        // The grant is the proxy's password: `https://sbr:<grant>@broker:port`.
+        const u = new URL(proxy.info.url);
+        u.username = "sbr";
+        u.password = token;
+        if (proxy.reachAt) u.hostname = proxy.reachAt.includes(":") ? `[${proxy.reachAt}]` : proxy.reachAt;
+        Object.assign(env, proxyVariables(u.toString().replace(/\/$/, "")));
+      }
+      if (sp?.level === "sealed" && !proxy) spec.egressAllow = [new URL(broker.url).origin];
     }
     spec.env = env;
     return granted;
@@ -899,9 +933,14 @@ export class SandboxRouter implements RouterApi {
       delete forProvider.compiledNetwork;
       if (net.create) forProvider.compiledNetwork = net.create;
       let granted = false;
-      if (sp) {
+      let proxyInfo: ProxyInfo | undefined;
+      if (sp || net.proxy) {
         try {
-          granted = await this.applySecrets(forProvider, bindings, sp, id, values);
+          if (net.proxy) {
+            if (!this.broker?.proxyInfo) throw new SandboxRouterError("invalid", "the broker can't say where its forward proxy is");
+            proxyInfo = await this.broker.proxyInfo();
+          }
+          granted = await this.applySecrets(forProvider, bindings, sp, id, values, proxyInfo && net.proxy ? { network: net.proxy.initial, info: proxyInfo, reachAt: net.proxy.reachAt } : undefined);
         } catch (err) {
           // Not this provider's failure: a reference that can't be read, or the broker refusing.
           await this.ledger.update((data) => {
@@ -972,8 +1011,9 @@ export class SandboxRouter implements RouterApi {
         if (adapter.info.envAtCreate === false) this.execEnvs.set(id, { ...forProvider.env });
         let environment = envRecord;
         const applied = resolved.environment && startRef ? preparedApplied(resolved.environment) : resolved.environment;
-        // A lock set after create, or a setup network narrowed after setup: through setNetwork.
-        const lock = this.networkLock(adapter, made.providerSandboxId, net);
+        // A lock set after create, or a setup network narrowed after setup: through setNetwork, and
+        // behind the router's proxy its CA put in the box and the grant's policy replaced.
+        const lock = this.networkLock(adapter, id, made.providerSandboxId, net, proxyInfo?.ca);
         if (needsBringUp(applied)) {
           // Never hand over a half-set-up box: it is brought up here, or killed.
           const handle = new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts);
@@ -992,7 +1032,7 @@ export class SandboxRouter implements RouterApi {
           environment = up.environment;
         } else if (lock) {
           // Nothing else to bring up: the lock alone, before the box is handed over.
-          const failed = await this.lockOnly(adapter, id, made.providerSandboxId, lock, granted);
+          const failed = await this.lockOnly(adapter, withExecEnv(new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts), buildExecEnv), lock, granted);
           if (failed) {
             this.execEnvs.delete(id);
             attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: failed.slice(0, 300), until: this.now() });
@@ -1403,9 +1443,14 @@ export class SandboxRouter implements RouterApi {
     }
   }
 
-  /** The setNetwork calls bring-up makes for these steps, or undefined when there are none. */
-  private networkLock(adapter: ProviderAdapter, providerSandboxId: string, steps: NetworkSteps): BringUpNetwork | undefined {
-    if (!steps.afterCreate && !steps.afterSetup) return undefined;
+  /**
+   * What bring-up does to the network for these steps, or undefined when nothing: setNetwork calls
+   * (a lock after create, the runtime policy after setup), and behind the router's proxy the CA put
+   * in the box and the grant's policy replaced after setup.
+   */
+  private networkLock(adapter: ProviderAdapter, id: string, providerSandboxId: string, steps: NetworkSteps, ca?: string): BringUpNetwork | undefined {
+    const proxy = steps.proxy;
+    if (!steps.afterCreate && !steps.afterSetup && !proxy) return undefined;
     const apply = (n: CompiledNetwork, when: string) => async () => {
       if (!adapter.setNetwork) throw new BringUpError("infrastructure", `${adapter.info.id} can't set egress ${when}`);
       try {
@@ -1414,16 +1459,44 @@ export class SandboxRouter implements RouterApi {
         throw new BringUpError("infrastructure", `setting the network policy ${when} failed: ${err instanceof Error ? err.message : String(err)}`, undefined, {}, { cause: err });
       }
     };
+    const narrowGrant = proxy?.afterSetup
+      ? async () => {
+          if (!this.broker?.setNetwork) throw new BringUpError("infrastructure", "the broker can't replace a grant's network policy");
+          try {
+            await this.broker.setNetwork(id, toWireNetwork(proxy.afterSetup!));
+          } catch (err) {
+            throw new BringUpError("infrastructure", `narrowing the proxy's policy after setup failed: ${err instanceof Error ? err.message : String(err)}`, undefined, {}, { cause: err });
+          }
+        }
+      : undefined;
+    const afterSetup = steps.afterSetup ? apply(steps.afterSetup, "after setup") : undefined;
     return {
       ...(steps.afterCreate ? { afterCreate: apply(steps.afterCreate, "after create") } : {}),
-      ...(steps.afterSetup ? { afterSetup: apply(steps.afterSetup, "after setup") } : {}),
+      ...(proxy && ca !== undefined
+        ? {
+            bootstrap: async (sbx) => {
+              await installProxyCa(sbx, ca, Math.max(1, Math.min(60, adapter.info.maxExecSec ?? 60)));
+            },
+          }
+        : {}),
+      ...(afterSetup || narrowGrant
+        ? {
+            afterSetup: async () => {
+              await afterSetup?.();
+              await narrowGrant?.();
+            },
+          }
+        : {}),
     };
   }
 
-  /** Applies a network lock to a box with nothing else to bring up. Answers why it failed (the box is then killed), or undefined. */
-  private async lockOnly(adapter: ProviderAdapter, id: string, providerSandboxId: string, lock: BringUpNetwork, granted: boolean): Promise<string | undefined> {
+  /** Applies a network lock (and the proxy's CA) to a box with nothing else to bring up. Answers why it failed (the box is then killed), or undefined. */
+  private async lockOnly(adapter: ProviderAdapter, sbx: Sandbox, lock: BringUpNetwork, granted: boolean): Promise<string | undefined> {
+    const id = sbx.id;
+    const providerSandboxId = sbx.providerSandboxId;
     try {
       await lock.afterCreate?.();
+      await lock.bootstrap?.(sbx);
       await lock.afterSetup?.();
       return undefined;
     } catch (err) {

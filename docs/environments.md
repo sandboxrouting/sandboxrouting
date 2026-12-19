@@ -10,9 +10,10 @@ whichever provider it routes to, or says exactly why a provider can't.
 > REST, MCP, the GitHub Action, jobs) are built (phase 1 of
 > [environments-plan.md](environments-plan.md)). Network limits (`limited`, `none`, `deny`) are
 > enforced by the provider's own egress control on the wave-1 adapters, and by an egress proxy on
-> Docker (phase 2): see [Network](#network). Enforcing them through the router's own proxy on every
-> other provider is phase 3, not built yet; until then those providers are skipped. Preparation
-> (phase 4) is built: see [Preparation](#preparation).
+> Docker (phase 2): see [Network](#network). A provider that can only lock a box's egress to one
+> host has them enforced by the router's own forward proxy, in the broker (phase 3), when a
+> self-hosted broker runs one; the hosted router's broker can't (Cloud Run), so there those
+> providers are skipped. Preparation (phase 4) is built: see [Preparation](#preparation).
 
 - [Four things called "environment"](#four-things-called-environment)
 - [Quick start](#quick-start)
@@ -380,7 +381,8 @@ failed create's attempts say why, prefixed `environment <name>: `.
 | Reason | What to do |
 | --- | --- |
 | `cannot run an arbitrary image (give a template for it instead)` | The provider has no `customImage`: add `template: {"<provider>": "<its template>"}`, or exclude it |
-| `network "limited": <p> takes only …` / `… the router's proxy isn't built yet (phase 3)` (also `"none"`, or a `deny` list) | The provider's egress control can't express the policy exactly, and the router's proxy (phase 3) isn't built: see [Network](#network), "Exact or skip"; widen nothing, pick a provider that can, or check one with `sbr environment check` |
+| `network "limited": <p> takes only …` / `… the router's proxy needs a broker with a forward proxy …` (also `"none"`, or a `deny` list) | The provider's egress control can't express the policy exactly, and the router's forward proxy isn't configured (`secrets.broker.url` and `secrets.broker.proxyUrl`; never on the hosted router): see [Network](#network), "Exact or skip" and "The router's forward proxy"; widen nothing, pick a provider that can, or check one with `sbr environment check` |
+| `… can't lock its egress to the router's proxy at <host>:<port> (…)` | The proxy is configured, but this provider can't allow only the proxy: give the proxy a static address (`secrets.broker.proxyAddresses`) or a port the provider matches |
 | `setup may run 900s, over <p>'s 30s per command, and it can't keep a detached process` | Lower `setup.timeoutSec` under the provider's limit, or exclude it |
 | `repository <url>: the router fetches archives from GitHub only; use via "git"` | Set `via: "git"` for other hosts |
 | `repository <url>: a clone with auth needs the token in the box, which isn't supported yet` | Use `via: "archive"` (GitHub) for a private repository |
@@ -519,7 +521,7 @@ it, and `sbr route` and `router.environments.plan()` say why:
 
 ```text
 skip  render       environment ci: network "limited": render takes only host names, not IPv4 addresses like 203.0.113.7
-skip  vercel       environment ci: network "limited": vercel's *. wildcards aren't documented to exclude the apex or to match every depth (*.pythonhosted.org); the router's proxy isn't built yet (phase 3)
+skip  vercel       environment ci: network "limited": vercel's *. wildcards aren't documented to exclude the apex or to match every depth (*.pythonhosted.org); the router's proxy needs a broker with a forward proxy (secrets.broker.url and secrets.broker.proxyUrl)
 skip  e2b          environment ci: network "limited": e2b can't refuse 10.1.2.3 inside the allowed 10.1.0.0/16 (an allow entry wins over a deny entry there)
 skip  digitalocean environment ci: network "limited": the setup network is wider ("files.pythonhosted.org" isn't allowed by the environment), and digitalocean can't narrow egress after setup
 ```
@@ -536,11 +538,10 @@ matches it (some allow a name on 443 only); one with a port needs a provider tha
 Each box records how its policy is enforced (`environment.network.enforcement`):
 
 - `provider`: the provider's own egress control, set at create (or right after it, see below).
-- `router`: the router's own enforcement. Today that is Docker's egress proxy; the router's forward
-  proxy for every provider is phase 3 of the plan, and until it exists a provider that can't express
-  a policy natively is skipped with "the router's proxy isn't built yet (phase 3)".
+- `router`: the router's own enforcement: Docker's egress proxy, or the router's forward proxy (below)
+  for a provider that can lock a box's egress to one host but can't express the policy itself.
 - `advisory`: proxy variables only, which a program can ignore. Only with `minEnforcement: "advisory"`,
-  and only once the router's proxy exists.
+  and only with the router's forward proxy configured.
 - `none`: `open` with no deny list.
 
 `minEnforcement` (default `router`) is the weakest a box may get; `provider` rules out Docker.
@@ -562,10 +563,49 @@ host. `none` puts nothing else on it. Otherwise an egress proxy container (`node
 the policy's destinations (a bare name: ports 80 and 443); anything that ignores the proxy variables
 reaches nothing. The box has no `NET_ADMIN` or `NET_RAW`.
 
+**The router's forward proxy.** The broker (`sbr broker`, docs/brokered-secrets.md) also runs a
+forward proxy on its port: HTTPS proxy (`CONNECT`, and absolute-URI HTTP, over TLS to the proxy or
+plain) and SOCKS5. Set `secrets.broker.proxyUrl` (where boxes reach it, e.g.
+`https://broker.example.com:8443`) and, when that is a name, `secrets.broker.proxyAddresses` (its
+static addresses, for providers that match addresses only). Then, for a provider whose own egress
+control can't say a policy (names on an address-only allowlist, a wildcard, a port, `none` where
+an empty list would allow everything):
+
+1. The box's egress is locked to the proxy alone, in the provider's own terms and exact or skip like
+   any policy: the proxy's `host:port`, else its address on every port (`/32`), else its name on 80
+   and 443, else its static addresses. A provider that can't say even that is skipped with why
+   ("koyeb can't lock its egress to the router's proxy at broker.example.com:8443 (koyeb takes only
+   IP addresses and CIDRs…)").
+2. The box gets a grant on the broker that carries the policy (the setup network first, replaced by
+   the runtime one after setup, then confirmed), revoked when the box ends. The proxy resolves names
+   itself, connects to the address it checked (no second lookup, so DNS rebinding can't move it), and
+   refuses private, loopback, link-local and metadata addresses unless the policy names that address
+   or range. `none` through the proxy is a lock to it with a grant that allows nothing.
+3. Bring-up puts the broker's CA certificate in the box before anything else runs: into the system
+   store (`/usr/local/share/ca-certificates/sandboxrouting.crt` and `update-ca-certificates`, or
+   `update-ca-trust`) when the box's user is root or has passwordless sudo, and always into
+   `/tmp/sbr-ca.crt` and a combined bundle `/tmp/sbr-ca-bundle.pem` (the system bundle plus the CA).
+   Only the certificate goes in; its key stays with the broker.
+4. The box gets these variables (at create, or on every command for a provider that takes none at
+   create): `HTTPS_PROXY`, `HTTP_PROXY`, `https_proxy`, `http_proxy` =
+   `https://sbr:<grant>@<proxy>` (the grant is the proxy password), `NO_PROXY`/`no_proxy` =
+   `localhost,127.0.0.1,::1`, `NODE_USE_ENV_PROXY=1`, `NODE_EXTRA_CA_CERTS=/tmp/sbr-ca.crt`, and
+   `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `PIP_CERT`,
+   `AWS_CA_BUNDLE`, `DENO_CERT` = `/tmp/sbr-ca-bundle.pem`. With DNS off and the proxy known by
+   name, the URL names its first static address instead.
+
+The CA is what lets the proxy add a brokered secret inside TLS: a `CONNECT` to a host one of the
+box's secrets is bound to, on 443, is intercepted (a certificate for that name, minted by the CA) and
+the secret's header added and its value scrubbed from the answer, as the gateway does. Every other
+tunnel is passed through untouched. The record says `enforcement: "router"`; anything that ignores
+the proxy variables reaches nothing, because the provider's lock allows only the proxy. The hosted
+router's broker runs on Cloud Run, which passes neither `CONNECT` nor raw TCP, so it has no forward
+proxy: there, this path is skipped with that reason.
+
 **Declared by an operator.** For a provider whose egress is set per template, account or VPC (so the
 router can't set it per box), config `providers.<id>.network.declared` states what is in force:
 `"none"` (the box has no egress at all, so it can take `none`) or `"egress-to-proxy"` (locked to the
-router's proxy; usable once phase 3 exists).
+router's proxy by the operator: the router then only sets the grant, the CA and the variables).
 
 ### Providers
 
@@ -590,6 +630,17 @@ provider's source and the date it was checked):
 | boxlite | outbound `disabled` | `allowNet` names, IPv4, CIDRs; wildcards skipped | skipped | `network.updateOutbound`, read back |
 | tenki | `allowOutbound: false` | `allowDomains` (`*.x` sent as `**.x`), `allowCidrs` | skipped | no |
 | azure-sandboxes | skipped: DNS still answers | skipped: TLS inspection, globs undocumented | skipped | — |
+| beam | `blockNetwork` | `allowList` of IPv4 CIDRs (up to 10; names skipped) | skipped | `updateNetworkPermissions` |
+| lizard | `internetAccess: false` | `allowedHosts` IPv4 CIDRs (up to 50); names skipped | skipped | no |
+| keln | `internet: false` | `allow` IPv4 CIDRs, `deny` wins; names skipped | skipped | no |
+| gmi | `egress_control` with empty lists | `allowed_cidrs` (IPv4); names skipped | skipped | no |
+| createos | skipped: an empty list allows everything | `host:port` / `ip:port` rules (a bare one on 80 and 443) | skipped | no |
+| thunder | `closed` | `restricted`: IPv4 CIDRs and TLS domains (443); private ranges skipped | skipped | no |
+| oblien | `allow_internet: false`, set after create | `egress` IPv4 CIDRs, set after create; names skipped | skipped | `PATCH /v1/vms/{id}/network` |
+
+The last seven come from SDK types and API pages, not live calls (their adapters mark the fields
+low confidence); they matter mostly as locks to the router's proxy, which each can express by its
+address (createos by `ip:port`, thunder by name on 443 or a public address).
 
 E2B-compatible services (the adapters built on E2B's API) never get a policy: only E2B itself says it
 enforces one.
@@ -601,8 +652,11 @@ Docs and research say what should happen; only a box shows what does. `sbr envir
 the environment on each provider and probes it from inside: it boots; a sample of the allowed
 destinations is reachable (TCP, and a TLS handshake for a name on 443); a destination outside the
 policy (by default `example.com` and `1.1.1.1` on 443, 80 and 8443) is blocked, by name and by
-address, directly and through the box's proxy variables; still blocked after root flushes
-`iptables`/`nft`; a destination only the setup network allowed is blocked after setup; and every
+address, directly and through the box's proxy variables (with the credential in their URL, and TLS
+to an `https://` proxy); behind the router's proxy, an allowed destination dialed directly (around
+the proxy) is blocked, and a `credential` row notes that the proxy's credential is the box's grant
+(whoever holds it can use the proxy under the same policy until the box ends); still blocked after
+root flushes `iptables`/`nft`; a destination only the setup network allowed is blocked after setup; and every
 variable is there. Rows pass, fail or skip with the reason (a box with no `python3`, `bash` or `nc`
 can't probe). It exits non-zero on any failure. The probes need no service of ours on the internet;
 an external canary that shows whether DNS leaks is for later.

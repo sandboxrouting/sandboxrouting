@@ -76,9 +76,12 @@ Usage:
                                      later boxes start from it (docs/environments.md, Preparation)
   sbr environment builds <ref>       an environment's prepared builds and their state
   sbr serve [--port 8787]            REST API; every 5 minutes it also resumes orphaned jobs
-  sbr broker [--port 7788] [--host 127.0.0.1] [--public-url <url>]
+  sbr broker [--port 7788] [--host 127.0.0.1] [--public-url <url>] [--proxy-url <url>]
+             [--ca-dir <dir>] [--no-forward-proxy]
                                      the brokered-secrets broker (docs/brokered-secrets.md); its
-                                     admin token is SBR_BROKER_TOKEN
+                                     admin token is SBR_BROKER_TOKEN. Also a forward proxy (TLS,
+                                     plain HTTP and SOCKS5 on the same port) with a CA kept in
+                                     --ca-dir (default $SBR_HOME/broker-ca)
   sbr mcp                            MCP server over stdio
   sbr --version                      the installed version
 
@@ -154,6 +157,9 @@ const { values, positionals } = parseOrExit(() => parseArgs({
     "min-protection": { type: "string" },
     host: { type: "string" },
     "public-url": { type: "string" },
+    "proxy-url": { type: "string" },
+    "ca-dir": { type: "string" },
+    "no-forward-proxy": { type: "boolean" },
     needs: { type: "string", multiple: true },
     strategy: { type: "string" },
     "min-isolation": { type: "string" },
@@ -605,15 +611,21 @@ async function main(router: RouterApi): Promise<number> {
       const token = process.env["SBR_BROKER_TOKEN"];
       if (!token) throw new SandboxRouterError("invalid", "set SBR_BROKER_TOKEN (at least 16 characters): the router sends it to ask for grants");
       const { Broker } = await import("./broker/server.js");
+      const { loadOrCreateCa } = await import("./broker/ca.js");
+      const { defaultHome } = await import("./core/ledger.js");
+      const { join } = await import("node:path");
+      // The forward proxy's CA lives on disk, so boxes that trust it keep trusting a restarted broker.
+      const ca = values["no-forward-proxy"] ? undefined : await loadOrCreateCa(values["ca-dir"] ?? join(defaultHome(), "broker-ca"));
       const broker = new Broker({
         adminToken: token,
         // References are read here, with this machine's 1Password sign-in and allow list.
         secrets: local.secrets,
         ...(values["public-url"] ? { publicUrl: values["public-url"] } : {}),
+        ...(ca ? { proxy: { ca, ...(values["proxy-url"] ? { url: values["proxy-url"] } : {}) } } : {}),
         audit: (e) => console.error(JSON.stringify({ at: new Date().toISOString(), ...e })),
       });
       const url = await broker.listen(Number(values.port ?? process.env["PORT"] ?? 7788), values.host ?? "127.0.0.1");
-      console.error(`sbr broker on ${url} (gateway /g/…, admin /v1/grants)`);
+      console.error(`sbr broker on ${url} (gateway /g/…, admin /v1/grants${broker.proxyUrl ? `, forward proxy ${broker.proxyUrl}` : ""})`);
       await new Promise(() => undefined);
       return 0;
     }

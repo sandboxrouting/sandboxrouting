@@ -243,12 +243,22 @@ export interface EnvironmentPlanContext {
   prepared?: string;
   /**
    * Whether the router's forward proxy can enforce a policy for a box whose egress is locked to it
-   * (plan 6.4, `router`; also what `advisory` needs). Unset: not available, with
-   * `ROUTER_PROXY_UNAVAILABLE` as the reason. Phase 3 sets `{ available: true }` once it is built.
+   * (plan 6.4, `router`; also what `advisory` needs), and where boxes reach it. Unset: not
+   * available, with `ROUTER_PROXY_UNAVAILABLE` as the reason. Without `endpoint`, any provider
+   * whose allowlist takes a host or an address counts as able to lock to it.
    */
-  routerProxy?: { available: true } | { available: false; reason: string };
+  routerProxy?: { available: true; endpoint?: ProxyEndpoint } | { available: false; reason: string };
   /** Config `providers.<id>.network.declared`, by provider id: an operator's statement about egress the provider can't set per box. */
   declared?: Record<string, DeclaredNetwork>;
+}
+
+/** Where boxes reach the router's forward proxy: what a lock to it allows. */
+export interface ProxyEndpoint {
+  /** A name or an address. */
+  host: string;
+  port: number;
+  /** Its static addresses, for allowlists that take only IPs or CIDRs (`secrets.broker.proxyAddresses`). */
+  addresses?: string[];
 }
 
 /**

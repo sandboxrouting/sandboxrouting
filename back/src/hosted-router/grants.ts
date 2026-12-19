@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 import type { Db, Queryable } from "../db.js";
 import type { Principal } from "../plugins.js";
-import type { GrantSecret } from "./from-router.js";
+import type { GrantSecret, WireNetwork } from "./from-router.js";
 
 /** What the table keeps of one secret: where it may go and how, and its reference. Never a value. */
 export type StoredGrantSecret = Omit<GrantSecret, "value"> & { ref: string };
@@ -24,6 +24,8 @@ export interface NewGrant {
   /** In ms. */
   expiresAt: number;
   secrets: StoredGrantSecret[];
+  /** What a forward proxy lets the sandbox reach (migration 0008); none for a gateway-only grant. */
+  network?: WireNetwork;
   /** The credential that made it: the grant stops working when it is revoked. */
   principal: Principal;
 }
@@ -35,14 +37,14 @@ export interface NewGrant {
  */
 export async function insertGrant(q: Queryable, g: NewGrant): Promise<boolean> {
   const { rowCount } = await q.query(
-    `INSERT INTO broker_grants (account_id, id, token_hash, state, expires_at, secrets, via, credential_id, scope)
-     SELECT a.id, $2, $3, 'active', to_timestamp($4::double precision / 1000), $5::jsonb, $6, $7, $8
+    `INSERT INTO broker_grants (account_id, id, token_hash, state, expires_at, secrets, network, via, credential_id, scope)
+     SELECT a.id, $2, $3, 'active', to_timestamp($4::double precision / 1000), $5::jsonb, $9::jsonb, $6, $7, $8
      FROM accounts a WHERE a.id = $1 AND a.status = 'active'
      ON CONFLICT (account_id, id) DO UPDATE
-       SET token_hash = EXCLUDED.token_hash, expires_at = EXCLUDED.expires_at, secrets = EXCLUDED.secrets,
+       SET token_hash = EXCLUDED.token_hash, expires_at = EXCLUDED.expires_at, secrets = EXCLUDED.secrets, network = EXCLUDED.network,
            via = EXCLUDED.via, credential_id = EXCLUDED.credential_id, scope = EXCLUDED.scope, updated_at = now()
        WHERE broker_grants.state = 'active'`,
-    [g.accountId, g.id, g.tokenHash, g.expiresAt, JSON.stringify(g.secrets), g.principal.via, g.principal.credentialId, g.principal.scope],
+    [g.accountId, g.id, g.tokenHash, g.expiresAt, JSON.stringify(g.secrets), g.principal.via, g.principal.credentialId, g.principal.scope, g.network ? JSON.stringify(g.network) : null],
   );
   return rowCount === 1;
 }
@@ -71,6 +73,7 @@ export interface LiveGrant {
   accountId: string;
   id: string;
   secrets: StoredGrantSecret[];
+  network?: WireNetwork;
   principal: Principal;
   /** The account's saved router config, as stored (its 1Password allow list applies to every read). */
   config: Record<string, unknown>;
@@ -85,12 +88,13 @@ export async function liveGrant(q: Queryable, tokenHash: string): Promise<LiveGr
     account_id: string;
     id: string;
     secrets: StoredGrantSecret[] | string;
+    network: WireNetwork | string | null;
     via: Principal["via"];
     credential_id: string;
     scope: Principal["scope"];
     config: Record<string, unknown> | string | null;
   }>(
-    `SELECT g.account_id, g.id, g.secrets, g.via, g.credential_id, g.scope, c.config
+    `SELECT g.account_id, g.id, g.secrets, g.network, g.via, g.credential_id, g.scope, c.config
      FROM broker_grants g
      JOIN accounts a ON a.id = g.account_id
      LEFT JOIN account_router_config c ON c.account_id = g.account_id
@@ -104,6 +108,7 @@ export async function liveGrant(q: Queryable, tokenHash: string): Promise<LiveGr
     accountId: r.account_id,
     id: r.id,
     secrets: json(r.secrets),
+    ...(r.network === null ? {} : { network: json(r.network) }),
     principal: { accountId: r.account_id, via: r.via, credentialId: r.credential_id, scope: r.scope },
     config: r.config === null ? {} : json(r.config),
   };

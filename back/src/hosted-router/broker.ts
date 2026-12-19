@@ -29,8 +29,17 @@ export interface HostedBrokerOptions {
 const NOT_SAVED =
   "brokered secrets on the hosted router are read by its broker with the 1Password connection saved on the account: add one on the Provider keys page (a token sent in X-1Password-Token is used for one request and isn't kept)";
 
+/**
+ * Why the hosted broker can't be the router's forward proxy: Cloud Run's front end takes HTTP
+ * requests only, so a CONNECT tunnel, a SOCKS5 handshake or TLS to the proxy itself never reaches
+ * the service. Network limits there come from providers that enforce them, never the router's proxy.
+ */
+export const HOSTED_NO_PROXY =
+  "the hosted broker runs on Cloud Run, whose front end passes neither CONNECT nor raw TCP, so it has no forward proxy: the router's proxy path is for a self-hosted broker (sbr broker)";
+
 export class HostedBrokerClient implements BrokerClient {
   readonly resolves = true;
+  readonly proxy = { unavailable: HOSTED_NO_PROXY };
 
   constructor(private readonly o: HostedBrokerOptions) {}
 
@@ -45,6 +54,7 @@ export class HostedBrokerClient implements BrokerClient {
       if (err instanceof BrokerError) throw new SandboxRouterError("invalid", `broker: ${err.message}`);
       throw err;
     }
+    if (req.proxy || req.network) throw new SandboxRouterError("invalid", `broker: ${HOSTED_NO_PROXY}`);
     const { principal } = this.o;
     if (!principal) throw new SandboxRouterError("invalid", "broker: only a caller's request makes a grant");
     const stored: StoredGrantSecret[] = [];

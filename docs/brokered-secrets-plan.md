@@ -510,7 +510,24 @@ A first slice across phases 1 to 3, enough to use end to end:
   the `broker` profile in `deploy/docker-compose.yml`. A grant needs the account's saved 1Password
   connection (a header token isn't kept).
 
-Not built yet: the forward proxy, CA and SOCKS5 (phase 4); the `sbr://` store, a dashboard view
+- **Forward proxy, CA, SOCKS5 and egress locks** (phase 4, built with environments phase 3):
+  `src/broker/proxy.ts` (HTTPS proxy, CONNECT and absolute-URI HTTP, TLS to the proxy or plain;
+  SOCKS5 with the grant as password; per-grant network policy, names resolved and pinned on the
+  proxy, private and metadata addresses refused unless named; MITM only for hosts a grant's secret
+  is bound to, with the gateway's injection and scrub), `src/broker/ca.ts` (a P-256 CA per broker,
+  persisted in `--ca-dir`; leaves minted per name), `src/broker/policy.ts`; grants take `network`
+  and `proxy: true`, `PATCH /v1/grants/:id` replaces a network, `GET /v1/capabilities` says where
+  the proxy is and gives the CA. The router locks a box to the proxy where the provider can say
+  that (exact or skip), puts the CA in at bring-up and sets the proxy and CA variables (replayed per
+  command for providers without create-time env). Egress-lock payloads for beam, lizard, keln, gmi,
+  createos, thunder and oblien (after create), beside koyeb, agent37 and tensorlake's. The hosted
+  broker stays gateway-only: Cloud Run passes neither CONNECT nor raw TCP; migration
+  `0008_broker_grants_network` adds the grant's `network` column for a broker that can.
+  Not done from phase 4: h2 inside intercepted tunnels, static addresses published per region,
+  E2B `egressProxy`/Mandala `egress_proxy`, the Cloud Run `execd` tunnel, the canary per B provider
+  against live services, and counting the proxy path as `sealed`.
+
+Not built yet: the `sbr://` store, a dashboard view
 of grants and audit entries, and per-grant and per-account limits for the hosted broker; egress
 locks for the other B adapters; native injection for the rest of wave 1; the provider-secret
 lifecycle of section 3.3; `sbr route` showing levels beyond skip reasons.

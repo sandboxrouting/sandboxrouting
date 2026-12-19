@@ -118,8 +118,8 @@ describe("the cache key", () => {
     const long = artifactName("a".repeat(64), "0123456789ab");
     expect(long.length).toBe(63);
     expect(long.endsWith("-0123456789ab")).toBe(true);
-    expect(artifactName("ab-cd", "0123456789ab", 21)).toBe("sbr-ab-c-0123456789ab");
-    expect(artifactName("ab-cd", "0123456789ab", 20)).toBe("sbr-ab-0123456789ab");
+    expect(artifactName("ab-cd", "0123456789ab", undefined, 21)).toBe("sbr-ab-c-0123456789ab");
+    expect(artifactName("ab-cd", "0123456789ab", undefined, 20)).toBe("sbr-ab-0123456789ab");
   });
 });
 
@@ -229,7 +229,8 @@ describe("preparation through the router", () => {
     expect(build).toMatchObject({ provider: "a", status: "ready", usable: true, current: true, attempts: 1, bytes: 1234, environment: "py", version: v.hash });
     expect(build.setupMs).toBeGreaterThanOrEqual(0);
     expect(build.key).toBe(`py@${build.hash}/a`);
-    expect(build.artifact).toBe(`sbr-py-${build.hash}`);
+    expect(build.artifact).toBe(`sbr-py-${build.hash}-${(await r.ledger.read()).id}`);
+    expect((await r.ledger.read()).id).toMatch(/^[0-9a-f]{8}$/);
     // The build box and the check box are recorded, labelled, and over.
     const boxes = Object.values((await r.ledger.read()).sandboxes);
     expect(boxes).toHaveLength(2);
@@ -340,7 +341,7 @@ describe("preparation through the router", () => {
     expect(builds[0]).toMatchObject({ state: "ready", attempts: 2 }); // re-queued, then built again by the sweep
     // Every artifact the provider holds is one a record knows.
     expect([...a.artifacts.keys()]).toEqual([builds[0]!.ref]);
-    expect(a.deleted).toEqual([`sbr-py-${builds[0]!.hash}:1`]);
+    expect(a.deleted).toEqual([`sbr-py-${builds[0]!.hash}-${(await ledger.read()).id}:1`]);
   });
 
   it("the sweep retires superseded builds after the grace period, deletes them, and leaves others' artifacts alone", async () => {

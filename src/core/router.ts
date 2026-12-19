@@ -334,6 +334,19 @@ function overMax(rec: SandboxRecord, timeoutSec: number): void {
 const until = (t: number | undefined) => (t === undefined ? {} : { until: t });
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+/** Hex characters of a ledger's id in the names of the artifacts it makes. */
+const LEDGER_ID_LENGTH = 8;
+
+/**
+ * A build about to be queued, named with this ledger's id (made here, in the write, the first time
+ * one is): routers with different ledgers on one provider account never make, or delete, each
+ * other's artifacts (docs/environments.md, "Preparation").
+ */
+function ownedBuild(data: LedgerData, planned: PlannedBuild): PlannedBuild {
+  data.id ??= randomBytes(LEDGER_ID_LENGTH / 2).toString("hex");
+  return { ...planned, artifact: artifactName(planned.environment, planned.hash, data.id) };
+}
+
 /**
  * What bring-up still does on a box started from a prepared artifact: repositories that weren't
  * baked (a moving ref) are fetched fresh, files are pushed again, the readiness check is polled;
@@ -920,6 +933,8 @@ export class SandboxRouter implements RouterApi {
       return p;
     };
 
+    // Providers tried again from setup after their prepared build turned out to be gone.
+    const refreshed = new Set<string>();
     for (const entry of first.ordered) {
       const adapter = this.adapter(entry.provider);
       const id = newSandboxId();
@@ -932,6 +947,7 @@ export class SandboxRouter implements RouterApi {
       // Or the image tier's image (a provider without a prepared build of its own).
       let imageRef: string | undefined;
       let envRecord: EnvironmentRecord | undefined;
+      let usedKey: string | undefined;
       const caps = this.environmentCaps();
       // The lifetime the caller asked for, and what the box is made with: that plus the bring-up's
       // time limit, so a long setup never runs the box out of time; the asked-for one is set again
@@ -965,6 +981,7 @@ export class SandboxRouter implements RouterApi {
           const image = build || purpose.build || purpose.verify ? undefined : this.imageBuildFor(data, resolved, adapter, now);
           const used = build ?? image;
           if (used) data.environmentBuilds[used.key] = transitionBuild(used, { type: "used" }, now)!;
+          usedKey = build?.key;
           startRef = purpose.verify?.ref ?? build?.ref;
           imageRef = image?.ref;
           const applied = startRef || imageRef ? preparedApplied(resolved.environment) : resolved.environment;
@@ -1036,6 +1053,30 @@ export class SandboxRouter implements RouterApi {
       } catch (raw) {
         if (granted) await this.broker!.revoke(id).catch(() => undefined);
         const err = classify(raw, entry.provider);
+        // A prepared build the provider no longer has (or no longer takes): not the provider's
+        // failure. The build is retired in the same write as the failed record, so no create tries
+        // it again, and this provider is tried once more, from setup (docs/environments.md, "Preparation").
+        if (startRef && usedKey && !purpose.verify && (err.kind === "not_found" || err.kind === "invalid") && !refreshed.has(entry.provider)) {
+          const reason = `a create from it failed: ${err.message.slice(0, 300)}`;
+          await this.ledger.update((data) => {
+            const now = this.now();
+            const rec = data.sandboxes[id];
+            if (rec?.state === "creating") data.sandboxes[id] = transition(rec, { type: "createFailed", error: `the prepared build is gone: ${err.message}` }, now);
+            const b = data.environmentBuilds[usedKey!];
+            if (b?.ref === startRef) {
+              // Not found: nothing left at the provider to delete, so the record goes too (and a
+              // lazy create may queue the build again). Refused: retired, and its artifact deleted by the sweep.
+              let next = transitionBuild(b, { type: "retire", reason }, now);
+              if (next && err.kind === "not_found") next = transitionBuild(next, { type: "deleted" }, now);
+              if (next) data.environmentBuilds[usedKey!] = next;
+              else delete data.environmentBuilds[usedKey!];
+            }
+          });
+          refreshed.add(entry.provider);
+          attempts.push({ provider: entry.provider, outcome: "failed", kind: err.kind, detail: `its prepared build ${startRef} is gone; trying again from setup` });
+          first.ordered.splice(first.ordered.indexOf(entry) + 1, 0, entry);
+          continue;
+        }
         // One write for the failed record and its sample or mark: a refused probe of a half-open
         // free tier and the mark that renews it land together, so no plan sees the tier half-open
         // with nothing in flight and sends another create into the same refusal.
@@ -1227,7 +1268,7 @@ export class SandboxRouter implements RouterApi {
       if (base?.key !== planned.key) return;
       await this.ledger.update((data) => {
         if (data.environmentBuilds[planned.key]) return;
-        data.environmentBuilds[planned.key] = transitionBuild(undefined, { type: "queue", build: planned }, this.now())!;
+        data.environmentBuilds[planned.key] = transitionBuild(undefined, { type: "queue", build: ownedBuild(data, planned) }, this.now())!;
       });
     } catch (err) {
       process.emitWarning(`sandboxrouting: queueing a prepared build of ${planned.environment} on ${planned.provider} failed: ${errText(err)}`);
@@ -1313,7 +1354,7 @@ export class SandboxRouter implements RouterApi {
       const why = await this.ledger.update((d) => {
         const cur = d.environmentBuilds[planned.key];
         if (cur?.uncacheable) return `not cacheable: ${cur.uncacheable}`;
-        const next = transitionBuild(cur, { type: "queue", build: planned, reset: true }, this.now());
+        const next = transitionBuild(cur, { type: "queue", build: ownedBuild(d, planned), reset: true }, this.now());
         if (next) d.environmentBuilds[planned.key] = next;
         return undefined;
       });
@@ -1555,14 +1596,17 @@ export class SandboxRouter implements RouterApi {
       if (!adapter?.deletePrepared) continue;
       try {
         await adapter.deletePrepared(b.ref, await this.contextFor(adapter));
-      } catch {
-        continue;
+      } catch (err) {
+        // Already gone at the provider: as deleted as it gets.
+        if (classify(err, b.provider).kind !== "not_found") continue;
       }
       await this.buildEvent(b.key, { type: "deleted" });
     }
 
-    // Orphans: artifacts named like ours (sbr-<one of our environments>-<hash12>) that no record knows.
+    // Orphans: artifacts named like ours (sbr-<one of our environments>-<hash12>-<this ledger's id>)
+    // that no record knows. Another ledger's, and names from before ledgers had ids, are never touched.
     const ours = new Set([...names, ...(await this.environmentStore.list().catch(() => [])).map((e) => e.name)]);
+    const ledgerId = data.id;
     for (const adapter of this.buildTargets()) {
       if (!adapter.listPrepared || !adapter.deletePrepared || !isConfigured(adapter, this.ctxFor(adapter))) continue;
       let listed: { ref: string; name: string }[];
@@ -1584,8 +1628,8 @@ export class SandboxRouter implements RouterApi {
       }
       for (const a of listed) {
         if (known.has(a.ref) || inProgress.has(a.name)) continue;
-        const m = /^sbr-(.+)-([0-9a-f]{12})$/.exec(a.name);
-        if (!m || ![...ours].some((env) => artifactName(env, m[2]!) === a.name)) continue;
+        const m = /^sbr-(.+)-([0-9a-f]{12})-([0-9a-f]{8})$/.exec(a.name);
+        if (!m || ledgerId === undefined || m[3] !== ledgerId || ![...ours].some((env) => artifactName(env, m[2]!, ledgerId) === a.name)) continue;
         await adapter.deletePrepared(a.ref, ctx).catch(() => undefined);
       }
     }

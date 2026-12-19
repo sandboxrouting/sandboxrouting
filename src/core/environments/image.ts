@@ -57,9 +57,9 @@ const runDocker: Run = (args, o = {}) =>
     });
   });
 
-/** The image's repository and tag for an artifact name `sbr-<env>-<hash12>`. */
+/** The image's repository and tag for an artifact name `sbr-<env>-<hash12>[-<ledger id>]`: `sbr-<env>:<hash12>[-<ledger id>]`. */
 export function imageTag(artifact: string, registry?: string): string {
-  const m = /^(sbr-.+)-([0-9a-f]{12})$/.exec(artifact);
+  const m = /^(sbr-.+)-([0-9a-f]{12}-[0-9a-f]{8})$/.exec(artifact) ?? /^(sbr-.+)-([0-9a-f]{12})$/.exec(artifact);
   if (!m) throw new SandboxRouterError("invalid", `${artifact} isn't an artifact name`, IMAGE_TARGET);
   return `${registry ? `${registry}/` : ""}${m[1]}:${m[2]}`;
 }

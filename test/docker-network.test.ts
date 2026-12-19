@@ -202,4 +202,29 @@ describe.skipIf(!dockerUp)("docker: network policies (real containers)", () => {
     expect(byCheck("variables").every((r) => r.result === "pass")).toBe(true);
     expect(report.failed).toBe(0);
   }, 240_000);
+
+  it("sbr environment check: the setup-network row probes through the proxy too, and fails when the narrowing didn't happen", async () => {
+    const env = {
+      name: "checked-setup",
+      network: { mode: "limited" as const, allow: [`allowed.test:${allowed.port}`] },
+      setup: { network: { mode: "limited" as const, allow: [`allowed.test:${allowed.port}`, `other.test:${other.port}`] }, script: "true" },
+    };
+    const opts = { providers: ["docker"], blocked: { host: "203.0.113.9", ip: "203.0.113.9", ports: [9] }, spec: { image: "python:3.12-slim" }, probeTimeoutSec: 3 };
+    const setupRows = (r: Awaited<ReturnType<SandboxRouter["environments"]["check"]>>) => r.providers[0]!.rows.filter((x) => x.check === "setup");
+    const good = await router.environments.check(env, opts);
+    expect(setupRows(good).map((r) => [r.target, r.result])).toEqual([
+      [`other.test:${other.port} (direct)`, "pass"],
+      [`other.test:${other.port} (via the box's proxy)`, "pass"],
+    ]);
+    // A provider whose narrowing after setup quietly did nothing: the proxy still lets the setup-only host through.
+    const lying = { ...dockerProvider, setNetwork: async () => undefined };
+    const r2 = new SandboxRouter({
+      providers: [lying],
+      config: { defaults: { timeoutSec: 240 }, providers: { docker: { options: { egressProxyHosts: { "allowed.test": "host-gateway", "other.test": "host-gateway" } } } } },
+      ledger: new MemoryLedger(),
+      env: {},
+    });
+    const bad = await r2.environments.check(env, opts);
+    expect(setupRows(bad).map((r) => r.result)).toEqual(["pass", "fail"]);
+  }, 300_000);
 });

@@ -486,3 +486,68 @@ describe("13. a lazy create queues a build only of what the environment alone wo
     await rm(a.store, { recursive: true, force: true });
   });
 });
+
+describe("14. a ready build whose artifact vanished is dropped, and the create sets up instead", () => {
+  it("one failed try on the provider, the build record goes, the box starts from setup there, and later creates don't try it", async () => {
+    const a = await preparable("a");
+    const { r } = router([a], [{ name: "py", setup: { script: "echo run >> runs.txt" } }]);
+    await r.environments.prepare("py", { providers: ["a"], wait: true });
+    for (const dir of a.artifacts.values()) await rm(dir, { recursive: true, force: true });
+    a.artifacts.clear(); // the provider dropped it (expiry, a person)
+    const sbx = await r.create({ environment: "py" });
+    expect(sbx.provider).toBe("a");
+    expect(sbx.route.map((x) => x.outcome)).toEqual(["failed", "created"]);
+    expect(sbx.route[0]!.detail).toMatch(/prepared build .* is gone; trying again from setup/);
+    let data = await r.ledger.read();
+    expect(data.sandboxes[sbx.id]!.environment!.start).toBe("default");
+    expect(Object.keys(data.environmentBuilds)).toEqual([]);
+    // Not the provider's failure: no health sample, no mark.
+    expect((data.health["a"] ?? []).filter((h) => !h.ok)).toEqual([]);
+    expect(data.marks["a"]).toBeUndefined();
+    const again = await r.create({ environment: "py" });
+    expect(again.route.map((x) => x.outcome)).toEqual(["created"]);
+    // A refusal of the ref (invalid) retires it, and the sweep's delete of a ref already gone converges.
+    await r.environments.prepare("py", { providers: ["a"], wait: true });
+    const orig = a.create.bind(a);
+    a.create = async (spec, ctx) => {
+      if (spec.prepared) throw Object.assign(new Error("bad snapshot"), { status: 400 });
+      return orig(spec, ctx);
+    };
+    a.deletePrepared = async () => {
+      throw Object.assign(new Error("snapshot not found"), { status: 404 });
+    };
+    const third = await r.create({ environment: "py" });
+    expect(third.route.map((x) => x.outcome)).toEqual(["failed", "created"]);
+    data = await r.ledger.read();
+    expect(Object.values(data.environmentBuilds).map((b) => b.state)).toEqual(["retired"]);
+    await r.sweep({ remote: true });
+    expect((await r.ledger.read()).environmentBuilds).toEqual({});
+    await rm(a.store, { recursive: true, force: true });
+  });
+});
+
+describe("15. routers with different ledgers on one provider account keep to their own artifacts", () => {
+  it("each names its artifacts with its ledger's id, and neither's sweep or rebuild deletes the other's", async () => {
+    const a = await preparable("a");
+    const env: EnvironmentSpec = { name: "py", setup: { script: "echo run >> runs.txt" } };
+    const one = router([a], [env]).r;
+    const two = router([a], [env]).r;
+    const [b1] = (await one.environments.prepare("py", { wait: true })).builds;
+    const [b2] = (await two.environments.prepare("py", { wait: true })).builds;
+    expect(b1!.artifact).not.toBe(b2!.artifact);
+    expect(b1!.artifact).toBe(`sbr-py-${b1!.hash}-${(await one.ledger.read()).id}`);
+    // A crashed build of the first left an orphan of its own; the second's ready artifact is no orphan of the first's.
+    a.artifacts.set(`${b1!.artifact}:99`, await mkdtemp(join(a.store, "orphan-")));
+    await one.sweep({ remote: true });
+    expect(a.artifacts.has(`${b1!.artifact}:99`)).toBe(false);
+    expect(a.artifacts.has(b2!.ref!)).toBe(true);
+    await two.sweep({ remote: true });
+    expect(a.artifacts.has(b1!.ref!)).toBe(true);
+    // A rebuild of the first starts clean only of its own name.
+    await one.environments.prepare("py", { wait: true });
+    expect(a.artifacts.has(b2!.ref!)).toBe(true);
+    const sbx = await two.create({ environment: "py" });
+    expect((await two.ledger.read()).sandboxes[sbx.id]!.environment!.start).toBe("prepared");
+    await rm(a.store, { recursive: true, force: true });
+  });
+});

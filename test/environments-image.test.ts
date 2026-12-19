@@ -141,10 +141,11 @@ describe("image builds in the builds lifecycle", () => {
     const b = report.builds[0]!;
     expect(b).toMatchObject({ provider: IMAGE_TARGET, status: "ready", via: "recipe", usable: true, current: true, bytes: 12345 });
     expect(b.key).toBe(`py@${b.hash}/${IMAGE_TARGET}`);
-    expect(b.ref).toBe(`reg.example/envs/sbr-py:${b.hash}`);
+    const id = (await r.ledger.read()).id!;
+    expect(b.ref).toBe(`reg.example/envs/sbr-py:${b.hash}-${id}`);
     // The recipe: FROM the image, the files, the setup script; no variables, no repositories.
     const dockerfile = d.runs.find((x) => x[0] === "build")!;
-    expect(dockerfile).toContain(`sandboxrouting.artifact=sbr-py-${b.hash}`);
+    expect(dockerfile).toContain(`sandboxrouting.artifact=sbr-py-${b.hash}-${id}`);
 
     const sbx = await r.create({ environment: "py" });
     expect(p.images.at(-1)).toBe(b.ref);
@@ -196,13 +197,20 @@ describe("image builds in the builds lifecycle", () => {
     });
     const first = (await r.environments.prepare("py", { wait: true })).builds[0]!;
     await store.save("py", { ...PY, setup: { script: "echo v2 > /opt/marker" } }, { baseVersion: (await store.get("py"))!.hash });
-    // An orphan: named like ours, no record knows it.
-    d.images.set("reg.example/envs/sbr-py:aaaaaaaaaaaa", "sbr-py-aaaaaaaaaaaa");
+    // An orphan: named like ours (this ledger's id), no record knows it. Another ledger's, and a
+    // name from before ledgers had ids, are left alone.
+    const id = (await r.ledger.read()).id!;
+    d.images.set(`reg.example/envs/sbr-py:aaaaaaaaaaaa-${id}`, `sbr-py-aaaaaaaaaaaa-${id}`);
+    d.images.set("reg.example/envs/sbr-py:bbbbbbbbbbbb-0000ffff", "sbr-py-bbbbbbbbbbbb-0000ffff");
+    d.images.set("reg.example/envs/sbr-py:cccccccccccc", "sbr-py-cccccccccccc");
     now += 120_000;
     await r.sweep({ remote: true });
     const after = await r.environments.builds("py");
     expect(after.find((x) => x.key === first.key)).toBeUndefined();
-    expect(d.runs.filter((x) => x[0] === "rmi").map((x) => x[2])).toEqual(expect.arrayContaining([first.ref, "reg.example/envs/sbr-py:aaaaaaaaaaaa"]));
+    const removed = d.runs.filter((x) => x[0] === "rmi").map((x) => x[2]);
+    expect(removed).toEqual(expect.arrayContaining([first.ref, `reg.example/envs/sbr-py:aaaaaaaaaaaa-${id}`]));
+    expect(removed).not.toContain("reg.example/envs/sbr-py:bbbbbbbbbbbb-0000ffff");
+    expect(removed).not.toContain("reg.example/envs/sbr-py:cccccccccccc");
     // The sweep ran the queued... nothing: the new version's image is built only when asked or lazily.
     expect(after.every((x) => x.status !== "retired")).toBe(true);
   });
@@ -256,7 +264,7 @@ describe.skipIf(!dockerUp)("the image tier on real Docker (local image, no regis
     const b = report.builds[0]!;
     expect(b, JSON.stringify(report)).toMatchObject({ status: "ready", provider: IMAGE_TARGET });
     made.push(b.ref!);
-    expect(b.ref).toBe(`sbr-imgtest:${b.hash}`);
+    expect(b.ref).toBe(`sbr-imgtest:${b.hash}-${(await r.ledger.read()).id}`);
     expect(execFileSync("docker", ["image", "inspect", "-f", '{{index .Config.Labels "sandboxrouting.image"}}', b.ref!]).toString().trim()).toBe("1");
 
     const sbx = await r.create({ environment: "imgtest" });

@@ -61,7 +61,8 @@ describe.skipIf(!dockerUp)("preparation on Docker (real containers)", () => {
     const build = report.builds[0]!;
     expect(build).toMatchObject({ provider: "docker", status: "ready", usable: true });
     made.add(build.ref!);
-    expect(build.ref).toBe(`sbr-${env.name}-${build.hash}:prepared`);
+    // Named with the ledger's id: another ledger's router on this daemon never touches it.
+    expect(build.ref).toBe(`sbr-${env.name}-${build.hash}-${(await r.ledger.read()).id}:prepared`);
     expect(build.bytes).toBeGreaterThan(0);
     // The image carries the label the orphan sweep lists by, and none of the request's variables.
     expect(docker("image", "inspect", "-f", '{{index .Config.Labels "sandboxrouting.prepared"}}', build.ref!)).toBe("1");

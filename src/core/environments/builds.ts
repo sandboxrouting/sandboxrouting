@@ -297,13 +297,16 @@ export function prepareHash(spec: ResolvedSpec, provider: string, prepareVersion
 export const buildKey = (environment: string, hash: string, provider: string) => `${environment}@${hash}/${provider}`;
 
 /**
- * An artifact's name: `sbr-<env>-<hash12>`, at most `max` characters (the environment's name is
- * shortened, never the hash), so names never collide and an orphan is recognisable by its prefix.
+ * An artifact's name: `sbr-<env>-<hash12>-<ledger id>`, at most `max` characters (the environment's
+ * name is shortened, never the hash or the id), so names never collide, an orphan is recognisable
+ * by its prefix, and whose it is by its last part. The router names every build it queues with its
+ * ledger's id; without `owner` (plans, before a ledger has one), `sbr-<env>-<hash12>`.
  */
-export function artifactName(environment: string, hash: string, max = 63): string {
-  const room = Math.max(1, max - 5 - hash.length);
+export function artifactName(environment: string, hash: string, owner?: string, max = 63): string {
+  const tail = owner ? `-${owner}` : "";
+  const room = Math.max(1, max - 5 - hash.length - tail.length);
   const env = environment.slice(0, room).replace(/-+$/, "") || "env";
-  return `sbr-${env}-${hash}`;
+  return `sbr-${env}-${hash}${tail}`;
 }
 
 /** The prefix every artifact the router makes starts with (the orphan sweep lists by it). */

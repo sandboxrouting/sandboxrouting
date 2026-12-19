@@ -5697,7 +5697,7 @@ var init_ledger = __esm({
     init_state();
     init_state2();
     init_builds();
-    emptyLedger = () => ({ version: 1, sandboxes: {}, marks: [], archivedUsd: {}, health: {}, jobs: {}, environmentBuilds: {} });
+    emptyLedger = () => ({ version: 1, sandboxes: {}, marks: [], archivedUsd: {}, health: {}, jobs: {}, environmentBuilds: {}, environmentChecks: {} });
     MemoryLedger = class {
       data = emptyLedger();
       queue = Promise.resolve();
@@ -5738,6 +5738,7 @@ var init_ledger = __esm({
         data3.health ??= {};
         data3.jobs ??= {};
         data3.environmentBuilds ??= {};
+        data3.environmentChecks ??= {};
         for (const rec of Object.values(data3.sandboxes)) {
           const problem = validateRecord(rec);
           if (problem) throw new Error(`${this.path}: sandbox ${rec.id}: ${problem}`);
@@ -6017,6 +6018,25 @@ var init_config = __esm({
         mayPropose: external_exports.boolean().default(false),
         /** Let an MCP client run `check_environment`, which creates a box per provider. Off by default. */
         mayCheck: external_exports.boolean().default(false)
+      }).strict().default({}),
+      /**
+       * `sbr environment check` results (docs/environments.md, "Checking it"): how long a recorded
+       * result counts for routing, and checks to run on a schedule (`sbr serve`, the hosted router's
+       * POST /internal/checks, or `router.environments.runScheduledChecks()`).
+       */
+      checks: external_exports.object({
+        /** A recorded result older than this is ignored: a failed network check stops downgrading its provider. */
+        maxAgeDays: external_exports.number().positive().default(30),
+        schedule: external_exports.array(
+          external_exports.object({
+            /** The environment to check (`name`; the current version at each run). */
+            environment: external_exports.string().min(1),
+            /** Providers to check it on. Default: every provider routing would use for it (a downgraded one included). */
+            providers: external_exports.array(external_exports.string().min(1)).min(1).optional(),
+            /** Due once the environment's latest check on a provider is this old. */
+            everyHours: external_exports.number().positive()
+          }).strict()
+        ).default([])
       }).strict().default({}),
       /** Let `sbr serve` take writes to definitions over REST. Off: definitions are files. */
       restWrites: external_exports.boolean().default(false),
@@ -6740,6 +6760,135 @@ var init_bindings = __esm({
   }
 });
 
+// ../src/core/environments/checks.ts
+function failedRows(rows) {
+  const failed3 = rows.filter((r) => r.result === "fail");
+  if (!failed3.length) return void 0;
+  return failed3.slice(0, MAX_FAILED_ROWS).map((r) => ({ check: r.check, ...r.target ? { target: r.target } : {}, expect: r.expect, ...r.detail ? { detail: cut(r.detail) } : {} }));
+}
+function facetResult(rows) {
+  if (rows.some((r) => r.result === "fail")) return "fail";
+  return rows.some((r) => r.result === "pass") ? "pass" : "skip";
+}
+function checkRecords(report, p, checkedAt) {
+  const base74 = { provider: p.provider, environment: report.name, version: report.version, hash: report.hash, checkedAt, ...p.sandbox ? { sandbox: p.sandbox } : {} };
+  const startRows = p.rows.filter((r) => r.check === "start");
+  const start2 = {
+    ...base74,
+    facet: "start",
+    result: p.status === "skipped" ? "skip" : p.status === "failed" ? "fail" : facetResult(startRows),
+    ...p.reason ? { reason: cut(p.reason) } : {},
+    ...failedRows(startRows) ? { failed: failedRows(startRows) } : {}
+  };
+  if (p.status !== "checked") return [start2];
+  const out2 = [start2];
+  const groups = [
+    ["network", p.rows.filter((r) => NETWORK_ROWS.has(r.check))],
+    ["reach", p.rows.filter((r) => r.check === "allow")],
+    ["secrets", p.rows.filter((r) => r.check === "variables" && r.expect === "placeholder")]
+  ];
+  for (const [facet, rows] of groups) {
+    if (!rows.length) continue;
+    const failed3 = failedRows(rows);
+    out2.push({
+      ...base74,
+      facet,
+      result: facetResult(rows),
+      ...facet === "network" && p.network ? { enforcement: p.network.enforcement, mode: p.network.mode } : {},
+      ...failed3 ? { failed: failed3 } : {}
+    });
+  }
+  return out2;
+}
+function recordCheck(data3, records, now, maxAgeDays = 30) {
+  const checks = data3.environmentChecks ??= {};
+  const keep = Math.max(KEEP_DAYS, 2 * maxAgeDays) * DAY2;
+  for (const [k, r] of Object.entries(checks)) if (now - Date.parse(r.checkedAt) > keep) delete checks[k];
+  for (const r of records) {
+    const key4 = checkKey(r.provider, r.facet, r.environment);
+    const prev = checks[key4];
+    if (prev && Date.parse(prev.checkedAt) > Date.parse(r.checkedAt)) continue;
+    checks[key4] = r;
+  }
+}
+function latestChecks(data3, opts = {}) {
+  const best = /* @__PURE__ */ new Map();
+  for (const r of Object.values(data3.environmentChecks ?? {})) {
+    if (opts.provider && r.provider !== opts.provider) continue;
+    if (opts.environment && r.environment !== opts.environment) continue;
+    const k = `${r.provider}/${r.facet}`;
+    const b = best.get(k);
+    if (!b || Date.parse(r.checkedAt) > Date.parse(b.checkedAt)) best.set(k, r);
+  }
+  return [...best.values()].sort((a, b) => Date.parse(b.checkedAt) - Date.parse(a.checkedAt) || a.provider.localeCompare(b.provider) || CHECK_FACETS.indexOf(a.facet) - CHECK_FACETS.indexOf(b.facet));
+}
+function rowText(r) {
+  if (!r) return "a row failed";
+  return `${r.check}${r.target ? ` ${r.target}` : ""}: expected ${r.expect}`;
+}
+function networkCheckFailures(data3, provider, now, maxAgeDays) {
+  const latest = /* @__PURE__ */ new Map();
+  for (const r of Object.values(data3.environmentChecks ?? {})) {
+    if (r.provider !== provider || r.facet !== "network" || r.result === "skip") continue;
+    if (r.enforcement !== "provider" && r.enforcement !== "router") continue;
+    const b = latest.get(r.enforcement);
+    if (!b || Date.parse(r.checkedAt) > Date.parse(b.checkedAt)) latest.set(r.enforcement, r);
+  }
+  const out2 = [];
+  for (const [enforcement, r] of latest) {
+    if (r.result !== "fail" || now - Date.parse(r.checkedAt) > maxAgeDays * DAY2) continue;
+    out2.push({ enforcement, at: r.checkedAt, row: rowText(r.failed?.[0]) });
+  }
+  return out2;
+}
+function checkContext(data3, provider, now, maxAgeDays) {
+  const failures = networkCheckFailures(data3, provider, now, maxAgeDays);
+  return failures.length ? { networkChecks: { [provider]: failures } } : {};
+}
+function lastChecked(data3, provider, environment) {
+  let best;
+  for (const r of Object.values(data3.environmentChecks ?? {})) {
+    if (r.provider !== provider || environment !== void 0 && r.environment !== environment) continue;
+    if (!best || Date.parse(r.checkedAt) > Date.parse(best.checkedAt)) best = r;
+  }
+  return best;
+}
+function lastCheckOf(data3, provider, now, maxAgeDays) {
+  const last = lastChecked(data3, provider);
+  if (!last) return void 0;
+  const net2 = data3.environmentChecks?.[checkKey(provider, "network", last.environment)];
+  const failures = networkCheckFailures(data3, provider, now, maxAgeDays);
+  return {
+    checkedAt: last.checkedAt,
+    environment: last.environment,
+    ...net2 && net2.checkedAt === last.checkedAt ? { network: net2.result } : {},
+    ...failures.length ? { downgraded: failures.map((f) => failureText(f)).join("; ") } : {}
+  };
+}
+function failureText(f) {
+  return `its last network check failed on ${f.at.slice(0, 10)}: ${f.row}`;
+}
+function checkDue(data3, environment, provider, everyHours, now) {
+  const last = lastChecked(data3, provider, environment);
+  if (!last) return { due: true, overdueMs: Number.POSITIVE_INFINITY };
+  const overdueMs = now - Date.parse(last.checkedAt) - everyHours * 36e5;
+  return { due: overdueMs >= 0, last: last.checkedAt, overdueMs };
+}
+var CHECK_FACETS, NETWORK_ROWS, MAX_FAILED_ROWS, MAX_DETAIL, DAY2, KEEP_DAYS, checkKey, cut;
+var init_checks = __esm({
+  "../src/core/environments/checks.ts"() {
+    "use strict";
+    CHECK_FACETS = ["start", "network", "reach", "secrets"];
+    NETWORK_ROWS = /* @__PURE__ */ new Set(["blocked", "bypass", "iptables", "none", "setup"]);
+    MAX_FAILED_ROWS = 10;
+    MAX_DETAIL = 300;
+    DAY2 = 864e5;
+    KEEP_DAYS = 180;
+    checkKey = (provider, facet, environment) => `${provider}/${facet}/${environment}`;
+    cut = (s2) => s2 === void 0 ? void 0 : s2.length > MAX_DETAIL ? `${s2.slice(0, MAX_DETAIL)}\u2026` : s2;
+  }
+});
+
 // ../src/core/environments/presets.ts
 function llmHosts(secretPresets) {
   const out2 = [];
@@ -7149,12 +7298,18 @@ function facetFor(policy, adapter, ctx, proxyOnly) {
   const min = policy.minEnforcement ?? DEFAULT_MIN_ENFORCEMENT2;
   const declared = ctx.declared?.[id2];
   const label2 = `network "${mode2}"`;
+  const failures = ctx.networkChecks?.[id2] ?? [];
+  const failedFor = (e) => failures.find((f) => f.enforcement === e);
   if (declared === "none") {
+    const f = failedFor("provider");
+    if (f && n.mode === "none") return { problem: `${label2}: ${failureText(f)}` };
     if (n.mode === "none") return { plan: { mode: mode2, enforcement: "provider", via: `declared (providers.${id2}.network.declared)` }, path: "native" };
     return { problem: `${label2}: ${id2} is declared with no egress at all (providers.${id2}.network.declared), which would break it` };
   }
   const native = proxyOnly ? { problem: `${id2} can't carry both the setup and the runtime network itself` } : nativePlan(n, adapter);
   if (!("problem" in native)) {
+    const f = failedFor(native.enforcement);
+    if (f) return { problem: `${label2}: ${failureText(f)}` };
     if (n.mode === "limited" && NETWORK_ENFORCEMENT_STRENGTH[native.enforcement] < NETWORK_ENFORCEMENT_STRENGTH[min]) {
       return { problem: `${label2}: ${id2} enforces it through ${native.via} (${native.enforcement}), weaker than minEnforcement "${min}"` };
     }
@@ -7174,6 +7329,8 @@ function facetFor(policy, adapter, ctx, proxyOnly) {
     } else canLock = couldLock(adapter);
   } else if (!canLock) canLock = couldLock(adapter);
   if (proxy2.available && canLock && NETWORK_ENFORCEMENT_STRENGTH.router >= NETWORK_ENFORCEMENT_STRENGTH[min]) {
+    const f = failedFor("router") ?? (declared === "egress-to-proxy" ? void 0 : failedFor("provider"));
+    if (f) return { problem: `${label2}: ${failureText(f)}` };
     return { plan: { mode: mode2, enforcement: "router", via: declared === "egress-to-proxy" ? "the router's proxy (declared)" : "the router's proxy" }, path: "proxy", ...lock ? { lock } : {} };
   }
   if (proxy2.available && min === "advisory" && n.mode === "limited") return { plan: { mode: mode2, enforcement: "advisory", via: "proxy variables only" }, path: "advisory" };
@@ -7224,6 +7381,7 @@ var init_network = __esm({
     "use strict";
     init_compile();
     init_egress();
+    init_checks();
     init_merge();
     init_types4();
     ROUTER_PROXY_UNAVAILABLE = "the router's proxy needs a broker with a forward proxy (secrets.broker.url and secrets.broker.proxyUrl)";
@@ -7389,7 +7547,8 @@ function assess(input, adapter, budget) {
     const build = spec2.environment ? preparedBuild(data3, spec2, adapter, now) : void 0;
     prepared = build !== void 0;
     const caps = input.environmentCaps ?? (input.secretCaps ? { secretCaps: input.secretCaps } : {});
-    const ep = environmentPlan(spec2, adapter, { ...caps, ...build?.ref ? { prepared: build.ref } : {} });
+    const checks = input.ignoreChecks ? void 0 : checkContext(data3, id2, now, config2.environments.checks.maxAgeDays);
+    const ep = environmentPlan(spec2, adapter, { ...caps, ...checks, ...build?.ref ? { prepared: build.ref } : {} });
     if (ep.problem) return { reason: ep.problem };
     setupMs = prepared || spec2.environment?.setup?.script === void 0 ? 0 : measuredSetupMs(data3, spec2.environment.name, id2);
   }
@@ -7554,6 +7713,7 @@ var init_candidates = __esm({
     init_network();
     init_egress();
     init_builds();
+    init_checks();
     HOUR2 = 36e5;
     iso4 = (ms5) => new Date(ms5).toISOString();
     fits = (left, need3) => left >= need3 - 1e-9;
@@ -7586,7 +7746,7 @@ function freeFirstScore(c, lane, now) {
   if (lane === "paid") return -c.ratePerSecondUsd;
   if (c.free.state !== "available") return 0;
   if (c.free.resetsAt === void 0) return c.free.fraction;
-  const daysLeft = Math.max((c.free.resetsAt - now) / DAY2, 1 / 24);
+  const daysLeft = Math.max((c.free.resetsAt - now) / DAY3, 1 / 24);
   return c.free.fraction / daysLeft;
 }
 function freeValues(candidates, lanes, now) {
@@ -7654,15 +7814,15 @@ function usageText(c, lane, now) {
   if (lane === "paid") return priceText(c);
   if (c.free.state !== "available") return "your hardware";
   const left = `${pct(c.free.fraction)} left`;
-  return c.free.resetsAt === void 0 ? left : `${left}, resets in ${((c.free.resetsAt - now) / DAY2).toFixed(1)} d`;
+  return c.free.resetsAt === void 0 ? left : `${left}, resets in ${((c.free.resetsAt - now) / DAY3).toFixed(1)} d`;
 }
-var DAY2, DEFAULT_CREATE_MS, freeFirst, cheapest, balanced, fastest, spread, billed, pct, perHour;
+var DAY3, DEFAULT_CREATE_MS, freeFirst, cheapest, balanced, fastest, spread, billed, pct, perHour;
 var init_strategies = __esm({
   "../src/core/routing/strategies.ts"() {
     "use strict";
     init_candidates();
     init_types6();
-    DAY2 = 864e5;
+    DAY3 = 864e5;
     DEFAULT_CREATE_MS = 1e4;
     freeFirst = {
       name: "free-first",
@@ -10085,10 +10245,13 @@ function ipHost(e) {
 async function checkEnvironment(router2, environment, opts = {}) {
   const version2 = await router2.lookupEnvironment(environment);
   const ref2 = typeof environment === "string" ? environment : environment;
-  const plan3 = await router2.environments.plan(ref2, opts.spec ?? {});
-  const providers = opts.providers?.length ? opts.providers : plan3.providers.filter((p) => !p.skipped).map((p) => p.provider);
+  const providers = opts.providers?.length ? opts.providers : (await router2.planForCheck(ref2, opts.spec ?? {})).providers.filter((p) => !p.skipped).map((p) => p.provider);
   const results = [];
-  for (const provider of providers) results.push(await checkOne(router2, ref2, provider, version2.spec, opts));
+  for (const provider of providers) {
+    const result = await checkOne(router2, ref2, provider, version2.spec, opts);
+    results.push(result);
+    if (opts.record !== false) await router2.recordCheckResult(checkRecords(version2, result, new Date(router2.now()).toISOString()));
+  }
   return {
     name: version2.name,
     version: version2.version,
@@ -10103,10 +10266,12 @@ function tally(p) {
   return { ...p, passed: count("pass"), failed: count("fail"), skipped: count("skip") };
 }
 async function checkOne(router2, ref2, provider, envSpec, opts) {
-  const request = { ...opts.spec, environment: ref2, providers: [provider] };
+  const caps = [CHECK_BOX_TIMEOUT_SEC, router2.providers().find((a) => a.info.id === provider)?.info.maxTimeoutSec, envSpec.maxTimeoutSec].filter((x) => x !== void 0);
+  const life = envSpec.timeoutSec === void 0 ? { timeoutSec: Math.min(...caps) } : {};
+  const request = { ...life, ...opts.spec, environment: ref2, providers: [provider] };
   let sbx2;
   try {
-    sbx2 = await router2.create(request);
+    sbx2 = await router2.createForCheck(request);
   } catch (err) {
     if (err instanceof NoProviderAvailableError) {
       const a = err.attempts.find((x) => x.provider === provider) ?? err.attempts[0];
@@ -10269,7 +10434,7 @@ f=""; if command -v iptables >/dev/null 2>&1; then run iptables -F && f="$f ipta
     await sbx2.kill().catch(() => void 0);
   }
 }
-var PROBE, verdict;
+var CHECK_BOX_TIMEOUT_SEC, PROBE, verdict;
 var init_check = __esm({
   "../src/core/environments/check.ts"() {
     "use strict";
@@ -10278,6 +10443,8 @@ var init_check = __esm({
     init_compile();
     init_entries();
     init_network();
+    init_checks();
+    CHECK_BOX_TIMEOUT_SEC = 1800;
     PROBE = String.raw`sbr_probe() {
   h=$1; p=$2; tls=$3; t=$4; direct=$5
   if command -v python3 >/dev/null 2>&1; then
@@ -15031,8 +15198,8 @@ var init_docker = __esm({
         await must2(["exec", "-i", proxy2, "sh", "-c", `cat > ${POLICY_FILE}.new && mv ${POLICY_FILE}.new ${POLICY_FILE}`], { input: Buffer.from(want) });
         const got = (await must2(["exec", proxy2, "cat", POLICY_FILE])).stdout;
         if (got !== want) throw new SandboxRouterError("transient", `docker: the egress proxy of ${id2} didn't take the policy`, "docker");
-        const cut = await docker(["exec", proxy2, "node", "-e", `require("http").get("http://127.0.0.1:${PROXY_PORT}${RECHECK_PATH}",(r)=>process.exit(r.statusCode===200?0:1)).on("error",()=>process.exit(1))`]);
-        if (cut.exitCode !== 0) throw new SandboxRouterError("transient", `docker: the egress proxy of ${id2} didn't check its open connections against the policy`, "docker");
+        const cut2 = await docker(["exec", proxy2, "node", "-e", `require("http").get("http://127.0.0.1:${PROXY_PORT}${RECHECK_PATH}",(r)=>process.exit(r.statusCode===200?0:1)).on("error",()=>process.exit(1))`]);
+        if (cut2.exitCode !== 0) throw new SandboxRouterError("transient", `docker: the egress proxy of ${id2} didn't check its open connections against the policy`, "docker");
       },
       async exec(id2, command, opts) {
         const args = ["exec", "-i"];
@@ -23124,10 +23291,10 @@ function tarGz(name2, data3, mode2 = 420) {
     let prefix = "";
     let base74 = entryName;
     if (enc2.encode(entryName).length > 100) {
-      const cut = entryName.lastIndexOf("/", entryName.length - 1);
-      if (cut > 0 && cut <= 155 && enc2.encode(entryName.slice(cut + 1)).length <= 100) {
-        prefix = entryName.slice(0, cut);
-        base74 = entryName.slice(cut + 1);
+      const cut2 = entryName.lastIndexOf("/", entryName.length - 1);
+      if (cut2 > 0 && cut2 <= 155 && enc2.encode(entryName.slice(cut2 + 1)).length <= 100) {
+        prefix = entryName.slice(0, cut2);
+        base74 = entryName.slice(cut2 + 1);
       } else base74 = entryName.slice(0, 100);
     }
     const put = (s2, at3, len2) => h.write(s2, at3, Math.min(len2, Buffer.byteLength(s2)), "utf8");
@@ -23901,9 +24068,9 @@ var init_zipbox = __esm({
         return new Uint8Array(await (await onBox2(ctx, id2, `/files/download?path=${encodeURIComponent(path)}`, {})).arrayBuffer());
       },
       async writeFile(id2, path, data3, ctx) {
-        const cut = path.lastIndexOf("/");
-        const dir = cut > 0 ? path.slice(0, cut) : "/";
-        const name2 = path.slice(cut + 1);
+        const cut2 = path.lastIndexOf("/");
+        const dir = cut2 > 0 ? path.slice(0, cut2) : "/";
+        const name2 = path.slice(cut2 + 1);
         await onBox2(ctx, id2, "/files/mutate", { body: { action: "mkdir", path: dir } }).catch(() => void 0);
         await onBox2(ctx, id2, `/files/write?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name2)}`, {
           method: "POST",
@@ -29934,7 +30101,7 @@ async function createRouter(opts = {}) {
   });
   return router2;
 }
-var ROUTER_METADATA_PREFIX, OWNER_KEY, IDEMPOTENCY_KEY, SECRETS_KEY, SECRET_PROTECTION_KEY, BROKER_KEY, ENVIRONMENT_KEY, PURPOSE_KEY, GRANT_SLACK_MS, IDEMPOTENCY_WINDOW_MS, IDEMPOTENCY_KEY_SHAPE, DAY3, until, errText, LEDGER_ID_LENGTH, SandboxRouter;
+var ROUTER_METADATA_PREFIX, OWNER_KEY, IDEMPOTENCY_KEY, SECRETS_KEY, SECRET_PROTECTION_KEY, BROKER_KEY, ENVIRONMENT_KEY, PURPOSE_KEY, GRANT_SLACK_MS, IDEMPOTENCY_WINDOW_MS, IDEMPOTENCY_KEY_SHAPE, DAY4, until, errText, LEDGER_ID_LENGTH, SandboxRouter;
 var init_router = __esm({
   "../src/core/router.ts"() {
     "use strict";
@@ -29967,6 +30134,7 @@ var init_router = __esm({
     init_image();
     init_presets();
     init_check();
+    init_checks();
     init_schema();
     init_bringup();
     init_store();
@@ -29983,7 +30151,7 @@ var init_router = __esm({
     GRANT_SLACK_MS = 6e4;
     IDEMPOTENCY_WINDOW_MS = 24 * 36e5;
     IDEMPOTENCY_KEY_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
-    DAY3 = 864e5;
+    DAY4 = 864e5;
     until = (t) => t === void 0 ? {} : { until: t };
     errText = (err) => err instanceof Error ? err.message : String(err);
     LEDGER_ID_LENGTH = 8;
@@ -30036,7 +30204,7 @@ var init_router = __esm({
         for (const k of Object.keys(this.stamp)) {
           if (k.startsWith(ROUTER_METADATA_PREFIX)) throw new Error(`stamp key ${k} is in the router's own namespace`);
         }
-        this.compactAfterMs = (opts.compactAfterDays ?? 62) * DAY3;
+        this.compactAfterMs = (opts.compactAfterDays ?? 62) * DAY4;
         const sc = this.config.secrets;
         this.secrets = opts.secrets ?? new Secrets({
           resolver: onePasswordResolver(sc.onepassword, this.env, packageVersion),
@@ -30114,8 +30282,73 @@ var init_router = __esm({
           prepare: (environment, opts = {}) => this.prepareEnvironment(environment, opts),
           builds: (environment) => this.environmentBuilds(environment),
           runBuilds: (opts = {}) => this.runBuilds(opts),
-          check: (environment, opts = {}) => checkEnvironment(this, environment, opts)
+          check: (environment, opts = {}) => checkEnvironment(this, environment, opts),
+          checks: async (opts = {}) => latestChecks(await this.ledger.read(), opts),
+          runScheduledChecks: (opts = {}) => this.runScheduledChecks(opts)
         };
+      }
+      /** For check.ts only: the environment's plan with recorded check results left out, so a downgraded provider can be checked again. */
+      planForCheck(environment, spec2) {
+        return this.planEnvironment(environment, spec2, true);
+      }
+      /** For check.ts only: a box made the way a check makes it (see `BoxPurpose.check`). */
+      createForCheck(spec2) {
+        return this.createBox({ ...spec2, metadata: { ...spec2.metadata, [PURPOSE_KEY]: "check" } }, {}, { check: true });
+      }
+      /** For check.ts only: records what a check found on one provider (environments/checks.ts). */
+      async recordCheckResult(records) {
+        if (!records.length) return;
+        await this.ledger.update((data3) => recordCheck(data3, records, this.now(), this.config.environments.checks.maxAgeDays));
+      }
+      async runScheduledChecks(opts) {
+        const startedAt = this.now();
+        const report = { ran: [], passed: 0, failed: 0, deferred: 0, errors: [] };
+        const schedule = this.config.environments.checks.schedule;
+        if (!schedule.length) return report;
+        const data3 = await this.ledger.read();
+        const due = /* @__PURE__ */ new Map();
+        for (const entry of schedule) {
+          let name2;
+          let providers = entry.providers;
+          try {
+            name2 = (await this.lookupEnvironment(entry.environment)).name;
+            providers ??= (await this.planEnvironment(entry.environment, {}, true)).route.ordered.map((e) => e.provider);
+          } catch (err) {
+            report.errors.push({ environment: entry.environment, error: errText(err) });
+            continue;
+          }
+          for (const provider of providers) {
+            const d = checkDue(data3, name2, provider, entry.everyHours, startedAt);
+            const key4 = `${name2}/${provider}`;
+            const prev = due.get(key4);
+            if (d.due && (!prev || prev.everyHours > entry.everyHours)) due.set(key4, { environment: entry.environment, provider, everyHours: entry.everyHours, overdueMs: d.overdueMs });
+          }
+        }
+        const order = [...due.values()].sort((a, b) => b.overdueMs - a.overdueMs || a.provider.localeCompare(b.provider));
+        const budgetMs = opts.budgetMs ?? Number.POSITIVE_INFINITY;
+        const max = opts.maxProviders ?? Number.POSITIVE_INFINITY;
+        for (const d of order) {
+          if (report.ran.length >= max || this.now() - startedAt >= budgetMs) {
+            report.deferred++;
+            continue;
+          }
+          const fresh2 = await this.ledger.read();
+          const name2 = (await this.lookupEnvironment(d.environment).catch(() => void 0))?.name;
+          if (!name2 || !checkDue(fresh2, name2, d.provider, d.everyHours, this.now()).due) continue;
+          let r;
+          try {
+            r = await checkEnvironment(this, d.environment, { ...opts.check, providers: [d.provider] });
+          } catch (err) {
+            report.errors.push({ environment: d.environment, error: errText(err) });
+            continue;
+          }
+          const p = r.providers[0];
+          if (!p) continue;
+          report.ran.push({ environment: r.name, version: r.version, provider: p.provider, status: p.status, passed: p.passed, failed: p.failed, ...p.reason ? { reason: p.reason } : {} });
+          if (p.status === "failed" || p.failed > 0) report.failed++;
+          else if (p.status === "checked") report.passed++;
+        }
+        return report;
       }
       writableStore() {
         if (!isWritable(this.environmentStore)) throw new SandboxRouterError("unsupported", "this router's environments can't be written to");
@@ -30129,11 +30362,11 @@ var init_router = __esm({
       get prepareMode() {
         return this.config.environments.prepare ?? this.prepareDefault;
       }
-      async planEnvironment(environment, spec2) {
+      async planEnvironment(environment, spec2, ignoreChecks = false) {
         const resolved = await this.resolveRequest({ ...spec2, environment });
         const applied = resolved.environment;
         const data3 = await this.ledger.read();
-        const route = this.planWith(data3, resolved);
+        const route = this.planWith(data3, resolved, ignoreChecks);
         const skipped = new Map(route.skipped.map((s2) => [s2.provider, s2.reason]));
         const now = this.now();
         const ctx = this.environmentCaps();
@@ -30144,8 +30377,11 @@ var init_router = __esm({
           providers: this.providers().map((a) => {
             const reason = skipped.get(a.info.id);
             const build = preparedBuild(data3, resolved, a, now);
-            const plan3 = environmentPlan(resolved, a, { ...ctx, ...build?.ref ? { prepared: build.ref } : {} });
-            return { provider: a.info.id, plan: plan3, ...reason === void 0 ? {} : { skipped: reason } };
+            const maxAgeDays = this.config.environments.checks.maxAgeDays;
+            const checks = ignoreChecks ? {} : checkContext(data3, a.info.id, now, maxAgeDays);
+            const plan3 = environmentPlan(resolved, a, { ...ctx, ...checks, ...build?.ref ? { prepared: build.ref } : {} });
+            const lastCheck = lastCheckOf(data3, a.info.id, now, maxAgeDays);
+            return { provider: a.info.id, plan: plan3, ...reason === void 0 ? {} : { skipped: reason }, ...lastCheck ? { lastCheck } : {} };
           }),
           route
         };
@@ -30420,7 +30656,7 @@ var init_router = __esm({
         const data3 = await this.ledger.read();
         return this.planWith(data3, resolved);
       }
-      policyInput(data3, spec2) {
+      policyInput(data3, spec2, ignoreChecks = false) {
         const sized = { ...spec2, cpu: spec2.cpu || 2, memoryMiB: spec2.memoryMiB || 2048 };
         return {
           adapters: this.providers(),
@@ -30432,11 +30668,12 @@ var init_router = __esm({
           ctxFor: (a) => this.ctxFor(a),
           reported: Object.fromEntries([...this.usageCache].map(([k, v]) => [k, v.usage])),
           secretCaps: this.secretCaps(),
-          environmentCaps: this.environmentCaps()
+          environmentCaps: this.environmentCaps(),
+          ...ignoreChecks ? { ignoreChecks } : {}
         };
       }
-      planWith(data3, spec2) {
-        return plan({ ...this.policyInput(data3, spec2), strategy: this.strategyFor(spec2) });
+      planWith(data3, spec2, ignoreChecks = false) {
+        return plan({ ...this.policyInput(data3, spec2, ignoreChecks), strategy: this.strategyFor(spec2) });
       }
       async create(spec2 = {}, opts = {}) {
         return this.createBox(spec2, opts, {});
@@ -30455,7 +30692,7 @@ var init_router = __esm({
           const reused = this.reuse(snapshot, key4);
           if (reused) return reused;
         }
-        const first = this.planWith(snapshot, resolved);
+        const first = this.planWith(snapshot, resolved, purpose.check === true);
         const attempts = first.skipped.map((s2) => ({ provider: s2.provider, outcome: "skipped", detail: s2.reason, ...until(s2.until) }));
         const keep = this.config.routing.healthSamples;
         const unresolved = { env: { ...resolved.env }, ...resolved.envFrom?.length ? { envFrom: resolved.envFrom } : {} };
@@ -30503,8 +30740,13 @@ var init_router = __esm({
               const live = Object.values(data3.sandboxes).filter((r) => isLive(r, now)).length;
               if (live >= this.maxLive) throw new SandboxRouterError("quota", `${live} sandboxes are live, and this account may have at most ${this.maxLive} at once; kill one first`);
             }
-            const again = eligibility(this.policyInput(data3, resolved), entry.provider);
+            const again = eligibility(this.policyInput(data3, resolved, purpose.check === true), entry.provider);
             if (!again.ok) return again;
+            if (purpose.check) {
+              const now = this.now();
+              const busy = Object.values(data3.sandboxes).find((r) => r.provider === entry.provider && r.metadata[PURPOSE_KEY] === "check" && isLive(r, now));
+              if (busy) return { reason: `a check is already running on ${entry.provider} (sandbox ${busy.id})` };
+            }
             const problem2 = billingProblem(again.candidate, entry.billing);
             if (problem2) return { reason: `planned as ${entry.billing}, but ${problem2}`, until: this.now() };
             if (resolved.environment) {
@@ -30672,7 +30914,7 @@ var init_router = __esm({
               if (lifetimeSec > requestedSec) await this.restoreLifetime(adapter, id2, made.providerSandboxId, requestedSec);
             }
             attempts.push({ provider: entry.provider, outcome: "created", detail: entry.lane, lane: entry.lane, billing: entry.billing });
-            if (!baked && !purpose.build && !purpose.verify && resolved.environment && this.prepareMode === "lazy") await this.queueLazy(resolved, adapter);
+            if (!baked && !purpose.build && !purpose.verify && !purpose.check && resolved.environment && this.prepareMode === "lazy") await this.queueLazy(resolved, adapter);
             return new Sandbox(this, id2, entry.provider, made.providerSandboxId, attempts, false, environment);
           }
           const error2 = `created ${made.providerSandboxId}, but ${problem}`;
@@ -31371,7 +31613,8 @@ ${err.logTail}` : "";
         const eg = adapter.info.egress;
         if (!eg?.liveUpdate || !adapter.setNetwork) throw new SandboxRouterError("unsupported", `${rec.provider} can't change a running box's network`, rec.provider);
         if (eg.liveUpdate === "unconfirmed") throw new SandboxRouterError("unsupported", `${rec.provider} can't confirm a running box's new network (its API doesn't read the policy back), so the router won't say the box has it`, rec.provider);
-        const facet = networkFacet(restricts(policy) ? policy : void 0, adapter, this.environmentCaps());
+        const checks = checkContext(await this.ledger.read(), rec.provider, this.now(), this.config.environments.checks.maxAgeDays);
+        const facet = networkFacet(restricts(policy) ? policy : void 0, adapter, { ...this.environmentCaps(), ...checks });
         if ("problem" in facet) throw new SandboxRouterError("invalid", `${rec.provider} can't take that network: ${facet.problem}`, rec.provider);
         if (facet.enforcement === "advisory" || facet.enforcement === "router" && eg.control !== "force-proxy" || this.config.providers[rec.provider]?.network?.declared) {
           throw new SandboxRouterError("unsupported", `${rec.provider} would enforce that network through ${facet.via ?? facet.enforcement}, which a live switch can't change`, rec.provider);
@@ -32335,6 +32578,11 @@ async function handleRequest(router2, req, res, opts = {}) {
       if (!withJobs) return send2(res, 200, { sandboxes });
       return send2(res, 200, { sandboxes, jobs: await jobs().sweep({ resumeOrphans: true }) });
     }
+    if (resource === "environments" && id2 === "checks" && !sub && method === "GET") {
+      const provider = url6.searchParams.get("provider");
+      const environment = url6.searchParams.get("environment");
+      return send2(res, 200, await router2.environments.checks({ ...provider ? { provider } : {}, ...environment ? { environment } : {} }));
+    }
     if (resource === "environments" && id2 && !subsub && (sub === "builds" || sub === "prepare")) {
       if (sub === "builds" && method === "GET") return send2(res, 200, await router2.environments.builds(id2));
       if (sub === "prepare" && method === "POST") {
@@ -32948,11 +33196,11 @@ var init_proxy = __esm({
        * policy as it is now: a policy replaced while `decide` was resolving the name applies here.
        * Answers false (nothing kept) when that policy refuses it.
        */
-      track(grant2, host, port2, address2, cut, closed) {
+      track(grant2, host, port2, address2, cut2, closed) {
         if (!stillAllowed(grant2.network, host, port2, address2)) return false;
         let set2 = this.live.get(grant2.id);
         if (!set2) this.live.set(grant2.id, set2 = /* @__PURE__ */ new Set());
-        const entry = { grant: grant2, host, port: port2, address: address2, cut };
+        const entry = { grant: grant2, host, port: port2, address: address2, cut: cut2 };
         set2.add(entry);
         closed.once("close", () => {
           set2.delete(entry);
@@ -34346,7 +34594,7 @@ var init_regexes = __esm({
 
 // ../node_modules/zod/v4/core/checks.js
 var $ZodCheck, numericOriginMap, $ZodCheckLessThan, $ZodCheckGreaterThan, $ZodCheckMultipleOf, $ZodCheckNumberFormat, $ZodCheckMaxLength, $ZodCheckMinLength, $ZodCheckLengthEquals, $ZodCheckStringFormat, $ZodCheckRegex, $ZodCheckLowerCase, $ZodCheckUpperCase, $ZodCheckIncludes, $ZodCheckStartsWith, $ZodCheckEndsWith, $ZodCheckOverwrite;
-var init_checks = __esm({
+var init_checks2 = __esm({
   "../node_modules/zod/v4/core/checks.js"() {
     init_core();
     init_regexes();
@@ -34982,7 +35230,7 @@ function handleRefineResult(result, payload, input, inst2) {
 var $ZodType, $ZodString, $ZodStringFormat, $ZodGUID, $ZodUUID, $ZodEmail, $ZodURL, $ZodEmoji, $ZodNanoID, $ZodCUID, $ZodCUID2, $ZodULID, $ZodXID, $ZodKSUID, $ZodISODateTime, $ZodISODate, $ZodISOTime, $ZodISODuration, $ZodIPv4, $ZodIPv6, $ZodCIDRv4, $ZodCIDRv6, $ZodBase64, $ZodBase64URL, $ZodE164, $ZodJWT, $ZodNumber, $ZodNumberFormat, $ZodBoolean, $ZodNull, $ZodUnknown, $ZodNever, $ZodArray, $ZodObject, $ZodUnion, $ZodDiscriminatedUnion, $ZodIntersection, $ZodRecord, $ZodEnum, $ZodLiteral, $ZodTransform, $ZodOptional, $ZodNullable, $ZodDefault, $ZodPrefault, $ZodNonOptional, $ZodCatch, $ZodPipe, $ZodReadonly, $ZodCustom;
 var init_schemas = __esm({
   "../node_modules/zod/v4/core/schemas.js"() {
-    init_checks();
+    init_checks2();
     init_core();
     init_doc();
     init_parse();
@@ -36664,7 +36912,7 @@ function _refine(Class2, fn, _params) {
 }
 var init_api = __esm({
   "../node_modules/zod/v4/core/api.js"() {
-    init_checks();
+    init_checks2();
     init_util3();
   }
 });
@@ -37462,7 +37710,7 @@ var init_core2 = __esm({
     init_parse();
     init_errors3();
     init_schemas();
-    init_checks();
+    init_checks2();
     init_versions();
     init_util3();
     init_regexes();
@@ -37538,7 +37786,7 @@ var init_schemas2 = __esm({
 });
 
 // ../node_modules/zod/v4/mini/checks.js
-var init_checks2 = __esm({
+var init_checks3 = __esm({
   "../node_modules/zod/v4/mini/checks.js"() {
   }
 });
@@ -37561,7 +37809,7 @@ var init_external2 = __esm({
     init_core2();
     init_parse2();
     init_schemas2();
-    init_checks2();
+    init_checks3();
     init_core2();
     init_locales();
     init_iso();
@@ -37750,7 +37998,7 @@ var init_zod_compat = __esm({
 });
 
 // ../node_modules/zod/v4/classic/checks.js
-var init_checks3 = __esm({
+var init_checks4 = __esm({
   "../node_modules/zod/v4/classic/checks.js"() {
     init_core2();
   }
@@ -38056,7 +38304,7 @@ var init_schemas3 = __esm({
   "../node_modules/zod/v4/classic/schemas.js"() {
     init_core2();
     init_core2();
-    init_checks3();
+    init_checks4();
     init_iso2();
     init_parse3();
     ZodType2 = /* @__PURE__ */ $constructor("ZodType", (inst2, def) => {
@@ -38496,7 +38744,7 @@ var init_external3 = __esm({
   "../node_modules/zod/v4/classic/external.js"() {
     init_core2();
     init_schemas3();
-    init_checks3();
+    init_checks4();
     init_errors4();
     init_parse3();
     init_compat();
@@ -52351,7 +52599,8 @@ var ENVIRONMENT_HELP = `Environments (docs/environments.md), alias sbr environme
                                      what changed between two versions (or two environments)
   sbr environment plan <name> [--explain] [spec flags]
                                      which providers can make it, and how; --explain: every facet
-                                     of every provider (same as sbr route --environment)
+                                     of every provider and its last check (same as
+                                     sbr route --environment <name> --explain)
   sbr environment delete <name>      remove its definition (boxes made from it keep their version)
   sbr environment promote <name>     make a proposed draft (<name>.draft.json, from an MCP client's
                                      propose_environment_change) its definition; shows what it widens
@@ -52373,6 +52622,10 @@ function defaultEditor(path) {
   const editor = process.env["VISUAL"] || process.env["EDITOR"] || "vi";
   const r = spawnSync(`${editor} '${path.replace(/'/g, `'\\''`)}'`, { shell: true, stdio: "inherit" });
   return r.status ?? 1;
+}
+function checkedText(c) {
+  if (!c) return "never";
+  return `${c.checkedAt.slice(0, 10)}${c.network ? ` network ${c.network}` : ""}${c.downgraded ? " (downgraded)" : ""}`;
 }
 function table(rows) {
   const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => (r[i] ?? "").length)));
@@ -52441,12 +52694,12 @@ ${vb.name}@${vb.version} allows what ${va.name}@${va.version} didn't:`);
       if (flags.json) return io.out(r), 0;
       io.out(`environment ${r.name}@${r.version} \xB7 strategy ${r.route.strategy}`);
       if (flags.explain) {
-        const rows = [["PROVIDER", "START", "NETWORK", "SETUP", "REPOS", "ENV", "VERDICT"]];
+        const rows = [["PROVIDER", "START", "NETWORK", "SETUP", "REPOS", "ENV", "CHECKED", "VERDICT"]];
         const order = new Map(r.route.ordered.map((e, i) => [e.provider, i + 1]));
         const sorted = [...r.providers].sort((x, y) => (order.get(x.provider) ?? 1e9) - (order.get(y.provider) ?? 1e9) || x.provider.localeCompare(y.provider));
         for (const p of sorted) {
           const n = order.get(p.provider);
-          rows.push([p.provider, ...facets(p.plan), n !== void 0 ? `#${n}` : `skip: ${p.skipped ?? p.plan.problem ?? "?"}`]);
+          rows.push([p.provider, ...facets(p.plan), checkedText(p.lastCheck), n !== void 0 ? `#${n}` : `skip: ${p.skipped ?? p.plan.problem ?? "?"}`]);
         }
         io.out(table(rows));
       } else {
@@ -52634,6 +52887,7 @@ function summary2(p) {
 
 // ../src/cli.ts
 init_config();
+init_checks();
 init_errors2();
 init_state2();
 var HELP = `sbr: one router for every sandbox provider, free tiers first
@@ -52643,6 +52897,8 @@ Usage:
   sbr strategies                     routing strategies; * marks the configured one
   sbr route [spec flags]             which provider a new sandbox would go to, and why
   sbr route --compare [spec flags]   the plan under every strategy
+  sbr route -E <name> --explain      every facet of every provider for an environment, and each
+                                     provider's last recorded check
   sbr create [spec flags]            create a sandbox; prints its id
   sbr run [spec flags] -- <command>  create, run one command, kill (exit code passes through)
   sbr exec <id> [--env K=V] -- <cmd> run a command in a sandbox
@@ -52679,10 +52935,14 @@ Usage:
                                      detached process that lives --hold s (default 90), outbound
                                      HTTPS (default https://example.com), files, a 6 h 15 min life.
                                      docs/runner-hosts.md
-  sbr environment check <ref> [--provider <id>]... [--json]
+  sbr environment check <ref> [--provider <id>]... [--json] [--no-record]
                                      make a box from the environment on each provider and probe it:
                                      allowed destinations reachable, others blocked (also after root
-                                     flushes the firewall), variables present. docs/environments.md
+                                     flushes the firewall), variables present. docs/environments.md.
+                                     Recorded: a failed network check downgrades the provider in
+                                     routing until a check passes (--no-record: don't record)
+  sbr environment checks [--provider <id>] [--json]
+                                     the latest recorded check per provider and facet
   sbr sweep                          reconcile with providers (close what's gone) and reap boxes
                                      left behind by jobs
   sbr reset <provider>               clear quota/rate-limit/auth marks on a provider
@@ -52774,6 +53034,7 @@ var { values, positionals } = parseOrExit(() => parseArgs({
     "proxy-url": { type: "string" },
     "ca-dir": { type: "string" },
     "no-forward-proxy": { type: "boolean" },
+    "no-record": { type: "boolean" },
     needs: { type: "string", multiple: true },
     strategy: { type: "string" },
     "min-isolation": { type: "string" },
@@ -52905,6 +53166,7 @@ async function main(router2) {
   const [cmd, a1, a2] = positionals;
   if (cmd === "environment" && (a1 === "prepare" || a1 === "builds")) return environmentBuilds(localOnly(router2, `environment ${a1}`), a1, need2(a2, "environment"));
   if (cmd === "environment" && a1 === "check") return environmentCheck(localOnly(router2, "environment check"), need2(a2, "environment"));
+  if (cmd === "environment" && a1 === "checks") return environmentChecks(localOnly(router2, "environment checks"));
   switch (cmd) {
     case "providers": {
       const status2 = await router2.status({ refreshUsage: values.refresh });
@@ -52932,6 +53194,10 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
     }
     case "route": {
       const s2 = spec();
+      if (values.explain && typeof s2.environment === "string" && s2.environment) {
+        const rest = Object.fromEntries(Object.entries(s2).filter(([k, v]) => v !== void 0 && k !== "environment" && k !== "metadata"));
+        return environmentCommand(router2, ["plan", s2.environment], { json: values.json, explain: true }, { out, err: (line) => console.error(line) }, () => rest);
+      }
       if (values.compare) {
         const mine = (await router2.plan(s2)).strategy;
         const plans = await router2.planAll(s2);
@@ -53180,6 +53446,17 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
         void local2.environments.runBuilds().catch((e) => console.error(`[sbr] builds: ${e.message}`)).finally(() => building = false);
       }, 3e4);
       builds.unref();
+      if (local2.config.environments.checks.schedule.length) {
+        let checking = false;
+        const checks = setInterval(() => {
+          if (checking) return;
+          checking = true;
+          void local2.environments.runScheduledChecks({ budgetMs: 10 * 6e4 }).then((r) => {
+            if (r.ran.length || r.errors.length) console.error(`[sbr] scheduled checks: ${r.passed} passed, ${r.failed} failed, ${r.deferred} deferred${r.errors.length ? `; ${r.errors.map((e) => `${e.environment}: ${e.error}`).join("; ")}` : ""}`);
+          }).catch((e) => console.error(`[sbr] scheduled checks: ${e.message}`)).finally(() => checking = false);
+        }, 10 * 6e4);
+        checks.unref();
+      }
       await new Promise(() => void 0);
       return 0;
     }
@@ -53218,7 +53495,7 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
   }
 }
 async function environmentCheck(router2, ref2) {
-  const report = await router2.environments.check(ref2, { providers: values.provider });
+  const report = await router2.environments.check(ref2, { providers: values.provider, record: !values["no-record"] });
   if (values.json) return out(report), report.failed ? 1 : 0;
   out(`environment ${report.name}@${report.version}: ${report.passed} passed, ${report.failed} failed`);
   for (const p of report.providers) {
@@ -53228,6 +53505,23 @@ ${p.provider}: ${p.status}${p.reason ? ` (${p.reason})` : ""}${net2}`);
     if (p.rows.length) out(table2([["CHECK", "TARGET", "EXPECT", "RESULT", "DETAIL"], ...p.rows.map((r) => [r.check, r.target ?? "", r.expect, r.result, r.detail ?? ""])]));
   }
   return report.failed || report.providers.some((p) => p.status === "failed") ? 1 : 0;
+}
+async function environmentChecks(router2) {
+  const provider = values.provider?.[0];
+  const list2 = await router2.environments.checks(provider ? { provider } : {});
+  if (values.json) return out(list2), 0;
+  if (!list2.length) return out(`no recorded checks${provider ? ` on ${provider}` : ""} (run sbr environment check <name>)`), 0;
+  const maxAgeDays = router2.config.environments.checks.maxAgeDays;
+  const now = router2.now();
+  const rows = [["PROVIDER", "FACET", "RESULT", "CHECKED", "ENVIRONMENT", "NOTE"]];
+  for (const r of list2) {
+    const old = now - Date.parse(r.checkedAt) > maxAgeDays * 864e5;
+    const what = r.facet === "network" && r.enforcement ? `${r.mode ?? ""} (${r.enforcement})` : "";
+    const note = [what, r.reason ?? "", r.failed?.[0] ? rowText(r.failed[0]) : "", old ? `older than ${maxAgeDays} days: ignored` : ""].filter(Boolean).join(" \xB7 ");
+    rows.push([r.provider, r.facet, r.result, at2(r.checkedAt), `${r.environment}@${r.version}`, note]);
+  }
+  out(table2(rows));
+  return 0;
 }
 async function job(router2, sub, id2) {
   const jobs = router2.jobs;

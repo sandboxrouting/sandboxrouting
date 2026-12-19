@@ -187,13 +187,14 @@ async function steps(input: BringUpInput): Promise<BringUpOutcome> {
     const timeoutSec = setup.timeoutSec ?? DEFAULT_SETUP_TIMEOUT_SEC;
     let sudo = "";
     if (setup.asRoot !== false) {
-      const who = await sbx.commands.run(
-        `if [ "$(id -u 2>/dev/null)" = 0 ]; then echo root; elif sudo -n -E true >/dev/null 2>&1; then echo sudo-env; elif sudo -n true >/dev/null 2>&1; then echo sudo; else echo user; fi`,
-        { timeoutSec: shortSec },
-      );
+      const who = await sbx.commands.run(`if [ "$(id -u 2>/dev/null)" = 0 ]; then echo root; elif sudo -n true >/dev/null 2>&1; then echo sudo; else echo user; fi`, { timeoutSec: shortSec });
       const w = who.stdout.trim();
-      out.asRoot = w === "root" ? "root" : w === "sudo-env" || w === "sudo" ? "sudo" : "user";
-      sudo = w === "sudo-env" ? "sudo -n -E " : w === "sudo" ? "sudo -n " : "";
+      out.asRoot = w === "root" ? "root" : w === "sudo" ? "sudo" : "user";
+      // Through sudo, the box's variables go along explicitly: sudo resets the environment, and
+      // -E is refused or ignored by many policies (sudo-rs ignores it). The shell that runs setup
+      // as root reads back `export -p` from the one that started it (the same sh, so the same
+      // quoting), passed as an argument: nothing is written to disk.
+      if (w === "sudo") sudo = `sudo -n sh -c 'eval "$1"; shift; exec "$@"' sbr-setup "$(export -p)" `;
     }
     await sbx.files.write(`${dir}/setup.sh`, new TextEncoder().encode(setup.script));
     const run = [

@@ -98,7 +98,8 @@ Every field but `name` is optional. The schema is strict: an unknown key is an e
   its content is part of the version).
 - **Setup** (`setup`): `script` (run with `bash -euo pipefail`, else `sh -eu`), `asRoot` (default
   true: as root, through `sudo -n` when the default user isn't root, else as the default user and
-  the record says so), `cwd` (default the first repository, else `$HOME`), `timeoutSec` (default
+  the record says so; through sudo, the box's variables, `HOME` included, go along as the user had
+  them, whatever the sudo policy keeps), `cwd` (default the first repository, else `$HOME`), `timeoutSec` (default
   900), `ready: {command, timeoutSec, intervalSec}` (polled until it exits 0; default 120 s, every 2 s).
 - **Where it may run**: `minIsolation`, `needs`, `providers`, `exclude`, `prefer`, `avoid`,
   `region`, `strategy`.

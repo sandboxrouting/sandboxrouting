@@ -48,6 +48,35 @@ async function rejection(p: Promise<unknown>): Promise<SandboxRouterError> {
 }
 
 describe("bring-up", () => {
+  it("setup through sudo keeps the environment's variables, where sudo resets them and ignores -E", async () => {
+    // A box where the user isn't root and sudo works without a password but resets the environment,
+    // ignoring -E with a warning and setting HOME to root's (sudo-rs, as on current Ubuntu runners):
+    // `id` and `sudo` on PATH say so.
+    const fake = await mkdtemp(join(tmpdir(), "sbr-fake-sudo-"));
+    temps.push(fake);
+    await writeFile(join(fake, "id"), '#!/bin/sh\nif [ "$1" = -u ]; then echo 1000; else exec /usr/bin/id "$@"; fi\n', { mode: 0o755 });
+    await writeFile(
+      join(fake, "sudo"),
+      [
+        "#!/bin/sh",
+        "while [ $# -gt 0 ]; do case \"$1\" in -E) echo \"sudo: preserving the entire environment is not supported, '-E' is ignored\" >&2; shift ;; -*) shift ;; *) break ;; esac; done",
+        'exec env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$@"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const a = shell({ id: "a", tier, createEnv: true });
+    const { r } = router([a], [{ name: "vars", env: { PATH: `${fake}:${process.env["PATH"] ?? "/usr/bin:/bin"}`, GREETING: "it's \"quoted\"\nand two lines" }, setup: { script: 'printf "%s" "$GREETING" > saw.txt; echo here > "$HOME/home-saw"' } }]);
+    const sbx = await r.create({ environment: "vars" });
+    const home = a.dirs.get(sbx.providerSandboxId)!;
+    expect(readFileSync(join(home, "saw.txt"), "utf8")).toBe('it\'s "quoted"\nand two lines');
+    // $HOME is the box's, as the setup's user had it, not root's.
+    expect(readFileSync(join(home, "home-saw"), "utf8")).toBe("here\n");
+    const bringUp = (await r.ledger.read()).sandboxes[sbx.id]!.environment!.bringUp!;
+    expect(bringUp).toMatchObject({ state: "done", asRoot: "sudo" });
+    expect(bringUp.logTail ?? "").not.toMatch(/-E/);
+  });
+
   it("files, a setup script and a readiness check, before create returns", async () => {
     const a = shell({ id: "a", tier });
     const { r, store } = router(

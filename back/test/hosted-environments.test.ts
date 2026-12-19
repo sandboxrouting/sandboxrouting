@@ -113,8 +113,10 @@ describe("a router key creates from an environment on the hosted router", () => 
     const second = await rest<{ environment?: string }>(s.url, "POST", "/v1/sandboxes", key.token, { environment: "py-ci" });
     expect(second.body.environment).toBe("py-ci@2");
     expect(s.fake.creates[1]?.cpu).toBe(4);
-    // A pinned version still works.
-    expect((await rest<{ environment?: string }>(s.url, "POST", "/v1/sandboxes", key.token, { environment: "py-ci@1" })).body.environment).toBe("py-ci@1");
+    // An older version is refused over REST: a person narrowed it for a reason (environments.allowOldVersions).
+    const old = await rest<{ error: string; kind?: string }>(s.url, "POST", "/v1/sandboxes", key.token, { environment: "py-ci@1" });
+    expect(old.status).toBe(400);
+    expect(s.fake.creates).toHaveLength(2);
   });
 
   it("never from a draft, nor from another person's own environment", async () => {

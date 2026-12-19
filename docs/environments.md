@@ -88,7 +88,8 @@ Every field but `name` is optional. The schema is strict: an unknown key is an e
   branch), `path` (under `$HOME`; default the repository's name), `via`, `depth`, `auth.secret`
   (the name of a binding in the environment's `secrets`).
   - `via: "archive"` (the default for GitHub): the router fetches the archive and pushes it, so the
-    box needs no git and no network to GitHub, and with `auth` the token stays in the router. The
+    box needs no git and no network to GitHub, and with `auth` the token stays in the router: a
+    binding named only by a repository's `auth` never reaches the box (no variable, no grant). The
     checkout has no `.git`.
   - `via: "git"` (the default for other hosts): `git clone` in the box. `auth` with `git` isn't
     supported yet.
@@ -149,7 +150,8 @@ Config (`sandboxrouting.json`):
   "dir": "./environments",             // default: next to the config file
   "definitions": { "small": { "cpu": 1 } },
   "mcp": { "mayUse": ["*"], "mayPropose": false },
-  "restWrites": false                  // let `sbr serve` take PUT/DELETE /v1/environments/{name}
+  "restWrites": false,                 // let `sbr serve` take PUT/DELETE /v1/environments/{name}
+  "allowOldVersions": false            // let REST and MCP callers name a version that isn't current
 }
 ```
 
@@ -162,13 +164,13 @@ is `invalid` with `environment "x" not found`. Neither touches the ledger.
 | Field | Rule |
 | --- | --- |
 | `image`, `template`, `cpu`, `memoryMiB`, `region`, `strategy`, `os` | The request wins (`template` per provider id), unless the field is `locked`: then a different value is invalid |
-| `timeoutSec` | The request wins, at most `maxTimeoutSec` |
+| `timeoutSec` | The request wins, at most `maxTimeoutSec`. With neither giving one, config `defaults.timeoutSec`, also at most `maxTimeoutSec`; `setTimeout`, `extend` and `resume` keep to it too |
 | `execTimeoutSec` | The larger of the two |
 | `env` | By key, the request wins, unless `env` is locked. A key the environment brokers in `secrets` may not be in the request's `env` |
 | `envFrom` | The environment's first, then the request's |
 | `secrets` | A union; a name in both is invalid (so is brokering a variable the environment sets in `env`) |
 | `minSecretProtection`, `minIsolation` | The stronger of the two |
-| `network` | The request may only narrow: its mode no wider (`open` → `limited` → `none`), every destination it allows covered by one the environment allows, its presets the environment's, `minEnforcement` no weaker. The environment's `deny` list stays |
+| `network` | The request may only narrow: its mode no wider (`open` → `limited` → `none`), every destination it allows covered by one the environment allows, its presets the environment's (the router's preset table, config presets included), `minEnforcement` no weaker, `dns` never on where the environment turns it off. What the request leaves out it inherits: the environment's `allow`/`presets` (both `limited`), `minEnforcement` and `dns`. The environment's `deny` list stays |
 | `providers` | The intersection, in the environment's order; empty is invalid with both lists |
 | `exclude`, `avoid`, `needs` | A union |
 | `prefer` | The request's first, then the environment's |
@@ -215,7 +217,20 @@ A failure never hands over a half-set-up box:
   health sample, and the create fails over to the next candidate.
 
 A box whose bring-up never finished (the process doing it exited) is ended by the sweep after its
-time limit plus five minutes.
+time limit plus five minutes. The time limit is five minutes, plus ten per repository, plus setup's
+and `ready`'s own limits.
+
+The bring-up never eats the box's lifetime: the box is made with the lifetime the request asked for
+plus the bring-up's time limit (within the provider's maximum), and given the asked-for lifetime
+again, from then, once it is brought up. A provider that can't change a live box's timeout keeps
+the longer one. A box whose lifetime still ran out during bring-up fails as the environment's
+(`invalid`, "give it a longer timeoutSec"), not the provider's.
+
+A provider that sets its policy after create (Sprites), or a lock to the router's proxy set after
+create: the box stays `creating` in the ledger until the policy is set and read back, so nobody can
+connect to it, reuse it under an idempotency key, or list it as running before then. A crash in
+between leaves a `creating` record with the provider's id: the sweep marks it lost after ten minutes
+and deletes the box.
 
 ## Variables on providers that take none at create
 
@@ -339,6 +354,13 @@ is the stored form: scripts and file contents inline, secrets as references; a f
 secret's value is 400. `POST /v1/sandboxes`, `POST /v1/route`, `POST /v1/jobs` (`sandbox`) and
 `POST /v1/sandboxes/{id}/move` (`spec`) take `environment` as a name string; an object is 400.
 
+**Versions.** Over REST and MCP a new box, a job, a move and a network switch use an environment's
+current version only: `name@version` naming any other is 400 (`invalid`), so a caller can't pick
+an older, wider version back up after a person narrowed it. Config `environments.allowOldVersions`
+(default false) lets them. The SDK and the CLI, run by whoever owns the config, may always. What
+the router pins itself is unaffected: a job's later steps, and a move without a `spec`, keep the
+version their box was made from.
+
 ## MCP
 
 - `list_environments`: the environments this client may use, each with what is set up in a box made
@@ -436,8 +458,12 @@ template, OS), the setup (script, `asRoot`, `cwd`, and the network setup ran wit
 the repositories pinned at a full commit id (baked in), the provider, and the adapter's
 `prepareVersion`. Variables and secrets are not in it: they never go into an artifact. A repository
 at a branch or tag is not baked: every box started from the artifact fetches it fresh. The
-artifact is named `sbr-<env>-<hash12>`, the name shortened to fit a provider's limits, never the
-hash.
+artifact is named `sbr-<env>-<hash12>-<ledger id>`, the name shortened to fit a provider's limits,
+never the hash or the id. The ledger id (8 hex, `LedgerData.id`) is made in the write that queues
+the ledger's first build, so two routers with different ledgers on one provider account (a laptop
+and CI, `sbr serve` and the hosted router) make different artifacts and never delete each other's.
+A lazy create queues a build only when the request leaves what the artifact holds as the
+environment's version says (a request with its own `image` or `template` queues none).
 
 **The lifecycle** (one transition function, `environments/builds.ts`), kept in the ledger
 (`environmentBuilds`):
@@ -460,11 +486,15 @@ environment's variables and secrets on each command, never at create, so a provi
 its create-time environment can't bake them.
 
 **The secret check.** The build box carries a random marker the same way the secrets go. The
-artifact's first boot (a check box) searches for it: every process's environment
-(`/proc/*/environ`), `/etc`, `$HOME`, `/root` and the setup log (`/tmp/sbr-env`). A hit means setup
-wrote a variable to disk: the artifact is deleted and the build fails for good, marked not cacheable
-("setup writes a secret to disk; use brokered secrets for what setup needs"). Boxes keep running
-setup on create.
+artifact's first boot (a check box) searches for it, and for every value the build box got from a
+reference (`op://`, `envFrom`, a secret binding's value), as written and base64-encoded, values of
+at least 8 characters: every process's environment (`/proc/*/environ`), `/etc`, `$HOME`, `/root`
+and the setup log (`/tmp/sbr-env`). The values reach the check box in two halves, never whole, and
+a hit names the variable, never its value. A hit means setup wrote a secret to disk: the artifact is
+deleted and the build fails for good, marked not cacheable ("setup writes a secret to disk; use
+brokered secrets for what setup needs"). Boxes keep running setup on create. A plain value written
+in the definition's `env` isn't searched for: it is in the definition already, and may be in the
+artifact.
 
 **Using.** A create on a provider with a usable build starts from it (`prepared.ref`), skips the
 setup and its readiness wait for setup, fetches moving repositories fresh, writes the files and
@@ -474,6 +504,11 @@ explicitly at create (or right after it, confirmed, where the provider sets it t
 the artifact was built with: Render's snapshots would hand down the build box's, Upstash's restore
 none, and an Upstash ephemeral box's can't be changed once it runs. Docker's committed image keeps
 none of the build box's proxy variables.
+
+A ready build whose artifact the provider no longer has (a create from it fails not found) is
+dropped in the same write as the failed create, and the create tries that provider once more, from
+setup; one the provider refuses (invalid) is retired the same way and deleted by the sweep. Neither
+counts against the provider's health.
 
 **When builds happen.** `environments.prepare` in config: `lazy` (a create on a provider without a
 build queues one) or `explicit` (only `sbr environment prepare`). Unset, `sbr serve` is lazy and
@@ -485,8 +520,9 @@ command never leaves work running behind it (`--wait` runs the builds before it 
 expired ones at once, and the least recently used ready ones past `maxPreparedPerProvider`
 (default 20); deletes retired artifacts (`deletePrepared`); puts builds whose lease lapsed back in
 the queue, deleting the half-made artifact; and deletes orphans: artifacts named
-`sbr-<env>-<hash12>` for an environment this router knows that no build record holds (a crash
-between the snapshot and its ledger write). Other names are never touched.
+`sbr-<env>-<hash12>-<this ledger's id>` for an environment this router knows that no build record
+holds (a crash between the snapshot and its ledger write). Other names are never touched: another
+ledger's, and names from before ledgers had ids (`sbr-<env>-<hash12>`; delete those by hand).
 
 **Routing.** Within its lane, a provider holding a usable build ranks first (after `avoided` and
 `priority`, like `prefer`), and `fastest` and `balanced` add the measured setup time to a provider
@@ -763,6 +799,13 @@ MCP  switch_sandbox_network {id, environment}
   (`networkSwitched`) whose guard sits in the write: a switch that raced another is refused, and the
   provider gets the record's network back, so the box and the record converge.
 - Not for a box still in bring-up, a box not made from an environment, or one that isn't running.
+- **Open connections too.** On Docker's egress proxy and the router's proxy, a connection opened
+  under the old policy (a tunnel, a download a daemon holds) is checked against the new one and cut
+  where it refuses it, before the switch returns; the same happens after setup and when a grant
+  ends. Other providers apply their own rules to established flows.
+- **Confirmed or not counted.** A provider whose new policy can't be read back (modal, vercel,
+  beam, oblien: `liveUpdate: "unconfirmed"`) gets no live switch and no setup network to narrow
+  after setup; docker, e2b, daytona, sprites, agent37, boxlite and tensorlake read it back.
 
 ### Checking it: `sbr environment check`
 
@@ -775,7 +818,8 @@ address, directly and through the box's proxy variables (with the credential in 
 to an `https://` proxy); behind the router's proxy, an allowed destination dialed directly (around
 the proxy) is blocked, and a `credential` row notes that the proxy's credential is the box's grant
 (whoever holds it can use the proxy under the same policy until the box ends); still blocked after
-root flushes `iptables`/`nft`; a destination only the setup network allowed is blocked after setup; and every
+root flushes `iptables`/`nft`; a destination only the setup network allowed is blocked after setup,
+directly and through the box's proxy (where the narrowed policy is enforced); and every
 variable is there. Rows pass, fail or skip with the reason (a box with no `python3`, `bash` or `nc`
 can't probe). It exits non-zero on any failure. The probes need no service of ours on the internet;
 an external canary that shows whether DNS leaks is for later.

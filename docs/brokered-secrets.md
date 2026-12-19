@@ -58,7 +58,11 @@ A request with `secrets` accepts `brokered` or stronger by default
 (`secrets.broker.minProtection`). Ask for more per request with `minSecretProtection`
 (`--min-protection`): providers that can't give it are skipped with the reason, as with
 `minIsolation`. Asking for `sealed` is also what seals: a Docker box that isn't asked to be
-sealed keeps its network and counts as `brokered`.
+sealed keeps its network and counts as `brokered`. A box whose network policy still lets it
+reach something (`limited`, or `open` with a `deny` list, at runtime or during setup) reaches
+that through an egress proxy, not only the broker, so it counts as `brokered` too, and a request
+for `sealed` skips the provider with the reason ("its network policy lets the box reach more than
+the broker"). `open` with no `deny` list and `none` seal.
 
 Each sandbox records what it got in its metadata: `sandboxrouting.secrets` (the names),
 `sandboxrouting.secretProtection` (the weakest level among them) and `sandboxrouting.broker`.

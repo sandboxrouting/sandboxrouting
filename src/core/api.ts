@@ -5,7 +5,8 @@
 import type { RouteAttempt } from "./errors.js";
 import type { ExecOptions, ExecResult, FileInfo, SandboxSpec } from "./types.js";
 import type { Plan } from "./policy.js";
-import type { CreateOptions, ProviderStatus, SandboxView, StrategyInfo } from "./router.js";
+import type { CreateOptions, EnvironmentPlanReport, ProviderStatus, SandboxView, StrategyInfo } from "./router.js";
+import type { EnvironmentSummary, EnvironmentVersion } from "./environments/types.js";
 
 /** A sandbox you hold: the same shape whatever provider, and whether the router is local or remote. */
 export interface SandboxHandle {
@@ -32,8 +33,22 @@ export interface SandboxHandle {
   kill(): Promise<void>;
 }
 
+/** Named environments (docs/environments.md), local or remote. Remote: names only, never an inline definition. */
+export interface RouterEnvironmentsApi {
+  list(): Promise<EnvironmentSummary[]>;
+  /** `name` or `name@version`. Undefined when there is no such environment or version. */
+  get(ref: string): Promise<EnvironmentVersion | undefined>;
+  /** Per provider, how it would honour the environment (merged with `spec`), and the ranked plan. */
+  plan(name: string, spec?: SandboxSpec): Promise<EnvironmentPlanReport>;
+  /** Compare-and-set save of a stored definition: `baseVersion` is the version it was made from, `null` for a new one. */
+  save(name: string, spec: unknown, opts: { baseVersion: string | null }): Promise<EnvironmentVersion>;
+  /** False when there was none. */
+  delete(name: string, opts?: { baseVersion?: string }): Promise<boolean>;
+}
+
 /** The router's operations on sandboxes and routing, local or remote. Jobs are local only for now. */
 export interface RouterApi {
+  readonly environments: RouterEnvironmentsApi;
   status(opts?: { refreshUsage?: boolean }): Promise<ProviderStatus[]>;
   listStrategies(): Promise<StrategyInfo[]>;
   plan(spec?: SandboxSpec): Promise<Plan>;

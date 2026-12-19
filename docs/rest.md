@@ -10,8 +10,12 @@ test's fake provider (id `fake`, gVisor isolation, any image); with real provide
 do not.
 
 The other routes (`/v1/providers`, `/v1/route`, `/v1/strategies`, `/v1/secrets`, files list and read, `url`,
-`pause`, `resume`, `move`, `/v1/jobs`, `/v1/sweep`) are listed at the top of `src/server/http.ts` and are not
-part of this contract.
+`pause`, `resume`, `move`, `/v1/jobs`, `/v1/sweep`, and the environment routes `GET /v1/environments`,
+`GET /v1/environments/{name}[?version=]`, `POST /v1/environments/{name}/plan`, `PUT /v1/environments/{name}` and
+`DELETE /v1/environments/{name}`) are listed at the top of `src/server/http.ts` and are not part of this contract.
+The environment routes are described in [environments.md](environments.md#rest); their writes answer `405` unless
+the server's config sets `environments.restWrites`. `POST /v1/route` checks its body as a create does (an
+`environment` object or a key in the router's metadata namespace is `400`).
 
 ## What is stable
 

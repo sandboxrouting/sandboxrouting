@@ -189,6 +189,8 @@ async function followBuild(build: string, buildId: string, ctx: ProviderContext)
 export const togetherProvider = defineProvider({
   info: {
     id: "together",
+    // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+    envAtCreate: false,
     name: "Together Code Sandbox",
     homepage: "https://docs.together.ai/docs/together-code-sandbox",
     env: ["TOGETHER_API_KEY"],

@@ -34,6 +34,8 @@ const DONE = new Set(["succeeded", "failed", "cancelled", "expired"]);
 export const dedalusProvider = defineProvider({
   info: {
     id: "dedalus",
+    // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+    envAtCreate: false,
     name: "Dedalus Machines",
     homepage: "https://www.dedaluslabs.ai",
     env: ["DEDALUS_API_KEY"],

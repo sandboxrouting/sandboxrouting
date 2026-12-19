@@ -120,6 +120,8 @@ async function execStreaming(
 export const morphProvider = defineProvider({
   info: {
     id: "morph",
+    // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+    envAtCreate: false,
     name: "Morph Cloud",
     homepage: "https://cloud.morph.so",
     env: ["MORPH_API_KEY"],

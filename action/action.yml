@@ -16,6 +16,9 @@ inputs:
     description: The router to use. Default the hosted one; set your own if you self-host.
     required: false
     default: https://mcp.sandboxrouting.com
+  environment:
+    description: A named environment on the router (name or name@version), e.g. python-ci. Its image, network policy, repositories and setup script are applied before the script runs; the inputs below merge over its defaults and may only tighten its security settings.
+    required: false
   image:
     description: OCI image for the sandbox, e.g. node:22. Only providers that run any image are eligible.
     required: false

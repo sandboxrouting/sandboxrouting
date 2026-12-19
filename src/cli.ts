@@ -9,6 +9,7 @@ import type { RouterApi } from "./core/api.js";
 import { connectRouter, RemoteRouter } from "./client/remote.js";
 import { pullPaths, pushDir } from "./client/transfer.js";
 import { withRunMetadata } from "./client/github.js";
+import { ENVIRONMENT_HELP, environmentCommand } from "./cli-environment.js";
 import { strategyNameFor } from "./core/config.js";
 import { NoProviderAvailableError, SandboxRouterError, classify } from "./core/errors.js";
 import { checkJobSpec } from "./core/jobs/state.js";
@@ -73,9 +74,11 @@ Usage:
   sbr mcp                            MCP server over stdio
   sbr --version                      the installed version
 
+${ENVIRONMENT_HELP}
+
 Remote router: with SBR_ROUTER_URL set (e.g. https://mcp.sandboxrouting.com), every command but
-job, check, reset, serve and mcp goes to that router, authenticated with SBR_TOKEN. Its keys,
-config and ledger are on the server.
+job, check, reset, serve, mcp and environment promote goes to that router, authenticated with
+SBR_TOKEN. Its keys, config, environments and ledger are on the server.
 
 Spec flags:
   --provider <id>   (repeatable) only these    --exclude <id>  (repeatable)
@@ -95,6 +98,8 @@ Spec flags:
   --min-isolation <level>  container|gvisor|microvm|vm; weaker or unknown is skipped
   --exec-timeout <sec>     longest single command; providers that cut off sooner are skipped
   --os <os>                linux (default) or macos; providers running another OS are skipped
+  --environment, -E <name> a named environment (name or name@version): its fields are the
+                           defaults, these flags merge over them (docs/environments.md)
   --json            machine-readable output (job run: the final job, with step output on stderr)
 
 Job flags (spec flags choose the job's boxes):
@@ -165,6 +170,11 @@ const { values, positionals } = parseOrExit(() => parseArgs({
     from: { type: "string" },
     run: { type: "string" },
     attempt: { type: "string" },
+    environment: { type: "string", short: "E" },
+    allow: { type: "string", multiple: true },
+    preset: { type: "string", multiple: true },
+    "setup-file": { type: "string" },
+    explain: { type: "boolean" },
     help: { type: "boolean", short: "h" },
     version: { type: "boolean", short: "v" },
   },
@@ -218,6 +228,7 @@ function spec(): SandboxSpec {
     execTimeoutSec: values["exec-timeout"] ? Number(values["exec-timeout"]) : undefined,
     // The router refuses an OS it doesn't know.
     os: values.os as SandboxOS | undefined,
+    environment: values.environment,
     // Inside GitHub Actions, the run it belongs to (for the dashboard and `sbr cleanup`).
     metadata: withRunMetadata(undefined),
   };
@@ -333,8 +344,9 @@ async function main(router: RouterApi): Promise<number> {
     }
     case "run": {
       if (!after.length) throw new Error("usage: sbr run [spec flags] -- <command>");
-      const sbx = await router.create(spec());
-      console.error(`[sbr] ${sbx.provider} ${sbx.id}`);
+      const s = spec();
+      const sbx = await router.create(s);
+      console.error(`[sbr] ${sbx.provider} ${sbx.id}${s.environment ? ` (environment ${s.environment})` : ""}`);
       try {
         const r = await sbx.commands.run(after.join(" "), {
           onStdout: (s) => process.stdout.write(s),
@@ -432,6 +444,24 @@ async function main(router: RouterApi): Promise<number> {
       }
       if (!mine.length) out(`no live sandboxes for run ${run}${attempt ? ` attempt ${attempt}` : ""}`);
       return failed ? 1 : 0;
+    }
+    case "environment":
+    case "environments": {
+      const defined = (o: object) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+      // plan merges the spec flags over the environment, as a create would (not --environment: the name is the argument).
+      const planSpec = () => {
+        const s: Record<string, unknown> = defined(spec());
+        delete s["environment"];
+        delete s["metadata"];
+        return s;
+      };
+      return environmentCommand(
+        router,
+        positionals.slice(1),
+        { json: values.json, from: values.from, image: values.image, allow: values.allow, preset: values.preset, setupFile: values["setup-file"], explain: values.explain },
+        { out, err: (line) => console.error(line) },
+        planSpec,
+      );
     }
     case "job":
       return job(localOnly(router, "job"), a1, a2);

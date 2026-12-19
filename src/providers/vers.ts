@@ -32,6 +32,8 @@ interface Metadata {
 export const versProvider = defineProvider({
   info: {
     id: "vers",
+    // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+    envAtCreate: false,
     name: "Vers",
     homepage: "https://vers.sh",
     env: ["VERS_API_KEY"],

@@ -175,6 +175,8 @@ const MONTHLY_USD = 200 * 0.04032 + 400 * 0.0129;
 export const freestyleProvider = defineProvider({
   info: {
     id: "freestyle",
+    // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+    envAtCreate: false,
     name: "Freestyle",
     homepage: "https://freestyle.sh",
     env: ["FREESTYLE_API_KEY"],

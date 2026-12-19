@@ -38,9 +38,13 @@ export {
   canonicalJson,
   environmentHash,
   contentVersion,
+  isWritable,
+  parseWrite,
   type EnvironmentStore,
+  type WritableEnvironmentStore,
   type FileEnvironmentStoreOptions,
 } from "./core/environments/store.js";
+export { diffEnvironments, widenings, type FieldChange } from "./core/environments/diff.js";
 export { mergeEnvironment, narrows, type MergeResult } from "./core/environments/merge.js";
 export { environmentPlan, repoVia, isGitHub } from "./core/environments/plan.js";
 export { networkFacet } from "./core/environments/network.js";
@@ -49,7 +53,7 @@ export { parseNetworkEntry, covers, type NetworkEntry } from "./core/environment
 export { BringUpError, fetchRepoArchive, type BringUpTransport, type BringUpOutcome } from "./core/environments/bringup.js";
 export { pushArchive } from "./client/transfer.js";
 export { Sandbox } from "./core/sandbox.js";
-export type { RouterApi, SandboxHandle } from "./core/api.js";
+export type { RouterApi, RouterEnvironmentsApi, SandboxHandle } from "./core/api.js";
 export { connectRouter, RemoteRouter, RemoteSandbox, type ConnectOptions } from "./client/remote.js";
 export { staticToken, type Auth } from "./client/auth.js";
 export { loadConfig, loadConfigFile, parseConfig, configSchema, strategyNameFor, type RouterConfig, type ProviderConfig, type RoutingConfig, type JobPolicy, type EnvironmentsConfig } from "./core/config.js";

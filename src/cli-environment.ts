@@ -1,0 +1,309 @@
+// `sbr environment …` (alias `sbr environments`): named environments from a terminal. The same
+// operations as the SDK's router.environments, REST's /v1/environments and the MCP tools. Local
+// writes go to the directory form (`environments/<name>.json` next to the config file, a setup
+// script beside it as `<name>.setup.sh`); with SBR_ROUTER_URL they go over REST, which the server
+// takes only with config environments.restWrites. docs/environments.md.
+
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type { RouterApi } from "./core/api.js";
+import { SandboxRouter } from "./core/router.js";
+import { SandboxRouterError } from "./core/errors.js";
+import { diffEnvironments, widenings, type FieldChange } from "./core/environments/diff.js";
+import { FileEnvironmentStore, loadEnvironment } from "./core/environments/store.js";
+import type { EnvironmentPlan, EnvironmentSpec } from "./core/environments/types.js";
+
+export const ENVIRONMENT_HELP = `Environments (docs/environments.md), alias sbr environments:
+  sbr environment list               every environment and its current version
+  sbr environment show <name>[@version] [--json]
+                                     its definition (secrets as references, never values)
+  sbr environment create <name> [--from <file>] [--image <ref>] [--allow <host>]... [--preset <name>]...
+                             [--setup-file <f.sh>]
+                                     write environments/<name>.json (next to the config file);
+                                     --allow/--preset make its network "limited" to those
+  sbr environment edit <name>        open it in $EDITOR; saved only if it is valid and nobody
+                                     changed it meanwhile; prints what it now allows that it didn't
+  sbr environment diff <name>@<a> <name>@<b>
+                                     what changed between two versions (or two environments)
+  sbr environment plan <name> [--explain] [spec flags]
+                                     which providers can make it, and how; --explain: every facet
+                                     of every provider (same as sbr route --environment)
+  sbr environment delete <name>      remove its definition (boxes made from it keep their version)
+  sbr environment promote <name>     make a proposed draft (<name>.draft.json, from an MCP client's
+                                     propose_environment_change) its definition; shows what it widens
+  --environment, -E <name>           on create, run, route and job: make the box from it`;
+
+export interface EnvironmentFlags {
+  json?: boolean;
+  from?: string;
+  image?: string;
+  allow?: string[];
+  preset?: string[];
+  setupFile?: string;
+  explain?: boolean;
+}
+
+export interface EnvironmentIo {
+  out: (v: unknown) => void;
+  err: (line: string) => void;
+  /** Runs the editor on a file; returns its exit status. Default: $VISUAL, $EDITOR or vi, in a shell. */
+  edit?: (path: string) => number;
+}
+
+const need = (v: string | undefined, what: string): string => {
+  if (!v) throw new SandboxRouterError("invalid", `missing ${what}; see sbr environment --help`);
+  return v;
+};
+
+/** The local file store, when this router has one with a directory (writes then go to the directory form). */
+function fileStore(router: RouterApi): FileEnvironmentStore | undefined {
+  if (!(router instanceof SandboxRouter)) return undefined;
+  const store = router.environmentStore;
+  return store instanceof FileEnvironmentStore && store.dir ? store : undefined;
+}
+
+function defaultEditor(path: string): number {
+  const editor = process.env["VISUAL"] || process.env["EDITOR"] || "vi";
+  // A shell, so EDITOR="code --wait" works.
+  const r = spawnSync(`${editor} '${path.replace(/'/g, `'\\''`)}'`, { shell: true, stdio: "inherit" });
+  return r.status ?? 1;
+}
+
+function table(rows: string[][]): string {
+  const widths = rows[0]!.map((_, i) => Math.max(...rows.map((r) => (r[i] ?? "").length)));
+  return rows.map((r) => r.map((c, i) => c.padEnd(widths[i]!)).join("  ").trimEnd()).join("\n");
+}
+
+/** `sbr environment <sub> …`. Returns the exit code. */
+export async function environmentCommand(router: RouterApi, args: string[], flags: EnvironmentFlags, io: EnvironmentIo, spec: () => Record<string, unknown> = () => ({})): Promise<number> {
+  const [sub, a1, a2] = args;
+  const api = router.environments;
+  switch (sub) {
+    case "list":
+    case "ls": {
+      const list = await api.list();
+      if (flags.json) return io.out(list), 0;
+      if (!list.length) return io.out("no environments (create one with sbr environment create <name>)"), 0;
+      io.out(table([["NAME", "VERSION", "DESCRIPTION"], ...list.map((e) => [e.name, e.version, e.description ?? ""])]));
+      return 0;
+    }
+    case "show": {
+      const ref = need(a1, "environment name");
+      const v = await api.get(ref);
+      if (!v) throw new SandboxRouterError("not_found", `environment ${JSON.stringify(ref)} not found`);
+      if (flags.json) return io.out(v), 0;
+      io.out(`${v.name}@${v.version}${v.spec.description ? `  ${v.spec.description}` : ""}`);
+      const rest: Record<string, unknown> = { ...v.spec };
+      delete rest["name"];
+      delete rest["description"];
+      io.out(JSON.stringify(rest, null, 2));
+      const local = fileStore(router);
+      if (local && (await local.where(v.name)) !== "config" && (await local.getDraft(v.name))) io.err(`a draft of ${v.name} waits for review: sbr environment promote ${v.name}`);
+      return 0;
+    }
+    case "create": {
+      const name = need(a1, "environment name");
+      const def = await definitionFromFlags(name, flags);
+      const saved = await api.save(name, def, { baseVersion: null });
+      const where = fileStore(router)?.dir;
+      io.out(`${saved.name}@${saved.version}`);
+      io.err(`created environment ${name}${where ? ` in ${join(where, `${name}.json`)}` : ""}`);
+      for (const w of widenings(undefined, saved.spec)) io.err(`  allows: ${w}`);
+      return 0;
+    }
+    case "edit":
+      return edit(router, need(a1, "environment name"), io);
+    case "diff": {
+      const [a, b] = [need(a1, "two versions (name@a name@b)"), need(a2, "two versions (name@a name@b)")];
+      const [va, vb] = await Promise.all([api.get(a), api.get(b)]);
+      if (!va) throw new SandboxRouterError("not_found", `environment ${JSON.stringify(a)} not found`);
+      if (!vb) throw new SandboxRouterError("not_found", `environment ${JSON.stringify(b)} not found`);
+      const changes = diffEnvironments(va.spec, vb.spec);
+      const wider = widenings(va.spec, vb.spec);
+      if (flags.json) return io.out({ from: `${va.name}@${va.version}`, to: `${vb.name}@${vb.version}`, changes, widens: wider }), 0;
+      io.out(`${va.name}@${va.version} → ${vb.name}@${vb.version}`);
+      if (!changes.length) io.out("no differences");
+      for (const c of changes) io.out(changeLine(c));
+      if (wider.length) {
+        io.out(`\n${vb.name}@${vb.version} allows what ${va.name}@${va.version} didn't:`);
+        for (const w of wider) io.out(`  ${w}`);
+      }
+      return 0;
+    }
+    case "plan": {
+      const ref = need(a1, "environment name");
+      const r = await api.plan(ref, spec());
+      if (flags.json) return io.out(r), 0;
+      io.out(`environment ${r.name}@${r.version} · strategy ${r.route.strategy}`);
+      if (flags.explain) {
+        const rows = [["PROVIDER", "START", "NETWORK", "SETUP", "REPOS", "ENV", "VERDICT"]];
+        const order = new Map(r.route.ordered.map((e, i) => [e.provider, i + 1]));
+        const sorted = [...r.providers].sort((x, y) => (order.get(x.provider) ?? 1e9) - (order.get(y.provider) ?? 1e9) || x.provider.localeCompare(y.provider));
+        for (const p of sorted) {
+          const n = order.get(p.provider);
+          rows.push([p.provider, ...facets(p.plan), n !== undefined ? `#${n}` : `skip: ${p.skipped ?? p.plan.problem ?? "?"}`]);
+        }
+        io.out(table(rows));
+      } else {
+        const byId = new Map(r.providers.map((p) => [p.provider, p]));
+        r.route.ordered.forEach((e, i) => {
+          const p = byId.get(e.provider)!;
+          io.out(`${i + 1}. ${e.provider}  [${e.lane}]  ${summary(p.plan)}`);
+        });
+        if (!r.route.ordered.length) io.out("no provider can make this environment");
+        for (const sk of r.route.skipped) io.out(`   - ${sk.provider}: ${sk.reason}`);
+      }
+      return r.route.ordered.length ? 0 : 1;
+    }
+    case "delete":
+    case "rm": {
+      const name = need(a1, "environment name");
+      if (!(await api.delete(name))) throw new SandboxRouterError("not_found", `environment ${JSON.stringify(name)} not found`);
+      io.err(`deleted environment ${name} (boxes and jobs made from it keep their version)`);
+      return 0;
+    }
+    case "promote": {
+      const name = need(a1, "environment name");
+      if (!(router instanceof SandboxRouter)) throw new SandboxRouterError("invalid", "sbr environment promote works only with a local router; unset SBR_ROUTER_URL to use it");
+      const draft = await router.environments.draft(name);
+      if (!draft) throw new SandboxRouterError("not_found", `environment ${name} has no draft to promote`);
+      const current = await router.environments.get(name);
+      const wider = widenings(current?.spec, draft.spec);
+      const saved = await router.environments.promote(name);
+      io.out(`${saved.name}@${saved.version}`);
+      io.err(`promoted the draft of ${name}${current ? ` (was ${current.version})` : " (a new environment)"}`);
+      for (const w of wider) io.err(`  now allows: ${w}`);
+      return 0;
+    }
+    // `check` (docs/environments-plan.md section 12) and `prepare`/`builds` (section 7) are their
+    // own commands; they are dispatched here, beside these.
+    default:
+      io.out(ENVIRONMENT_HELP);
+      return sub && sub !== "help" ? 2 : 0;
+  }
+}
+
+/** A definition from `create`'s flags: --from as the base (paths in it read relative to it), then the rest over it. */
+async function definitionFromFlags(name: string, flags: EnvironmentFlags): Promise<EnvironmentSpec> {
+  let def: EnvironmentSpec = { name };
+  if (flags.from) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(await readFile(flags.from, "utf8"));
+    } catch (err) {
+      throw new SandboxRouterError("invalid", `${flags.from}: ${(err as Error).message}`);
+    }
+    if (raw && typeof raw === "object" && !Array.isArray(raw) && (raw as { name?: unknown }).name === undefined) raw = { ...raw, name };
+    def = await loadEnvironment(raw, { name, baseDir: dirname(flags.from), where: flags.from });
+  }
+  if (flags.image) def.image = flags.image;
+  if (flags.allow?.length || flags.preset?.length) {
+    const net = def.network?.mode === "limited" ? def.network : { mode: "limited" as const };
+    def.network = {
+      ...net,
+      ...(flags.allow?.length ? { allow: [...new Set([...(net.allow ?? []), ...flags.allow])] } : {}),
+      ...(flags.preset?.length ? { presets: [...new Set([...(net.presets ?? []), ...flags.preset])] } : {}),
+    };
+  }
+  if (flags.setupFile) {
+    let script: string;
+    try {
+      script = await readFile(flags.setupFile, "utf8");
+    } catch (err) {
+      throw new SandboxRouterError("invalid", `--setup-file ${flags.setupFile}: ${(err as Error).message}`);
+    }
+    def.setup = { ...def.setup, script };
+  }
+  return def;
+}
+
+/** `sbr environment edit`: the directory form in $EDITOR on a local router, the stored form over REST otherwise. */
+async function edit(router: RouterApi, name: string, io: EnvironmentIo): Promise<number> {
+  const editor = io.edit ?? defaultEditor;
+  const local = fileStore(router);
+  const tmpDir = await mkdtemp(join(tmpdir(), "sbr-env-edit-"));
+  const tmp = join(tmpDir, `${name}.json`);
+  let keep = false;
+  try {
+    let before: EnvironmentSpec;
+    let base: string;
+    let text: string;
+    if (local) {
+      const src = await local.readSource(name);
+      if (!src) throw new SandboxRouterError("not_found", `environment ${name} has no file in ${local.dir} (create it with sbr environment create ${name})`);
+      const cur = await router.environments.get(`${name}@${src.version}`);
+      before = cur!.spec;
+      base = src.version;
+      text = src.text;
+    } else {
+      const cur = await router.environments.get(name);
+      if (!cur) throw new SandboxRouterError("not_found", `environment ${JSON.stringify(name)} not found`);
+      before = cur.spec;
+      base = cur.version;
+      const rest: Record<string, unknown> = { ...cur.spec };
+      delete rest["name"];
+      text = `${JSON.stringify(rest, null, 2)}\n`;
+    }
+    await writeFile(tmp, text);
+    const status = editor(tmp);
+    if (status !== 0) throw new SandboxRouterError("invalid", `the editor exited ${status}; nothing saved`);
+    const edited = await readFile(tmp, "utf8");
+    if (edited === text) return io.err(`no changes to ${name}`), 0;
+    keep = true;
+    let after: EnvironmentSpec;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(edited);
+    } catch (err) {
+      throw new SandboxRouterError("invalid", `${name}: ${(err as Error).message}; your edit is in ${tmp}`);
+    }
+    try {
+      // Checked before anything is written; relative paths read from the environments directory, as they will be.
+      after = local ? await loadEnvironment(raw, { name, baseDir: local.dir!, where: `${name}.json` }) : await loadEnvironment(raw, { name, baseDir: tmpDir, where: name });
+    } catch (err) {
+      throw new SandboxRouterError("invalid", `${(err as Error).message}; your edit is in ${tmp}`);
+    }
+    let saved;
+    try {
+      saved = local ? await local.writeSource(name, edited, { baseVersion: base }) : await router.environments.save(name, after, { baseVersion: base });
+    } catch (err) {
+      if (err instanceof SandboxRouterError) throw new SandboxRouterError(err.kind, `${err.message}; your edit is in ${tmp}`);
+      throw err;
+    }
+    keep = false;
+    io.out(`${saved.name}@${saved.version}`);
+    io.err(`saved ${name} (was ${base})`);
+    for (const w of widenings(before, after)) io.err(`  now allows: ${w}`);
+    return 0;
+  } finally {
+    if (!keep) await rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+const show = (v: unknown) => (typeof v === "string" ? JSON.stringify(v) : JSON.stringify(v));
+
+function changeLine(c: FieldChange): string {
+  if (c.before === undefined) return `+ ${c.path}: ${show(c.after)}`;
+  if (c.after === undefined) return `- ${c.path}: ${show(c.before)}`;
+  return `~ ${c.path}: ${show(c.before)} → ${show(c.after)}`;
+}
+
+function facets(p: EnvironmentPlan): string[] {
+  return [
+    `${p.start.via}${p.start.ref ? ` ${p.start.ref}` : ""}`,
+    `${p.network.mode}/${p.network.enforcement}`,
+    p.setup.via === "none" ? "-" : `${p.setup.via}${p.setup.detached ? " (detached)" : ""}`,
+    p.repos.via === "none" ? "-" : p.repos.via,
+    p.env.via,
+  ];
+}
+
+function summary(p: EnvironmentPlan): string {
+  const parts = [`start ${p.start.via}${p.start.ref ? ` ${p.start.ref}` : ""}`, `network ${p.network.mode}${p.network.enforcement === "none" ? "" : ` by ${p.network.enforcement}`}`];
+  if (p.setup.via !== "none") parts.push(`setup ${p.setup.via}${p.setup.detached ? "" : " (foreground)"}`);
+  if (p.repos.via !== "none") parts.push(`repos by ${p.repos.via}`);
+  if (p.env.via === "per-exec") parts.push("variables per command");
+  return parts.join(", ");
+}

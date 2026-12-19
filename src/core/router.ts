@@ -4,7 +4,7 @@
 // back to the provider that owns it. Jobs (router.jobs) build on it to move work between boxes.
 
 import { dirname, join, resolve as resolvePath } from "node:path";
-import { ISOLATION_STRENGTH, SANDBOX_OS, SECRET_PROTECTION_STRENGTH, type CreatedSandbox, type NativeSecret, type ProviderAdapter, type ProviderContext, type ProviderUsage, type ResolvedSpec, type SandboxSpec } from "./types.js";
+import { ISOLATION_STRENGTH, SANDBOX_OS, SECRET_PROTECTION_STRENGTH, type CreatedSandbox, type EnvSource, type NativeSecret, type ProviderAdapter, type ProviderContext, type ProviderUsage, type ResolvedSpec, type SandboxSpec } from "./types.js";
 import { parseConfig, strategyNameFor, type RouterConfig } from "./config.js";
 import { defaultHome, FileLedger, MemoryLedger, newSandboxId, type HealthSample, type Ledger, type LedgerData, type MarkKind } from "./ledger.js";
 import { classify, NoProviderAvailableError, SandboxRouterError, type RouteAttempt } from "./errors.js";
@@ -27,7 +27,7 @@ import { autoBrokerEnv, normalizeSecrets, planSecrets, SECRET_PRESETS, SECRET_PR
 import { HttpBrokerClient, type BrokerClient, type GrantSecret } from "../broker/client.js";
 import { packageVersion } from "../version.js";
 import type { AppliedEnvironment, EnvironmentPlan, EnvironmentRecord, EnvironmentSpec, EnvironmentSummary, EnvironmentVersion, RepoSpec } from "./environments/types.js";
-import { contentVersion, FileEnvironmentStore, loadEnvironment, type EnvironmentStore } from "./environments/store.js";
+import { contentVersion, FileEnvironmentStore, isWritable, loadEnvironment, type EnvironmentStore, type WritableEnvironmentStore } from "./environments/store.js";
 import { mergeEnvironment } from "./environments/merge.js";
 import { environmentPlan } from "./environments/plan.js";
 import { networkPolicySchema, formatIssues } from "./environments/schema.js";
@@ -207,6 +207,21 @@ export interface EnvironmentsApi {
   /** `name`, `name@version`. Undefined when there is no such environment or version. */
   get(ref: string): Promise<EnvironmentVersion | undefined>;
   plan(environment: string | EnvironmentSpec, spec?: SandboxSpec): Promise<EnvironmentPlanReport>;
+  /**
+   * Saves a definition (stored form: scripts and files inline, secrets as references) as `name`'s
+   * new version, compare-and-set: `baseVersion` is the version the change was made from (`null`
+   * for a new one); a conflict error when it is no longer current. Unsupported when the store
+   * takes no writes.
+   */
+  save(name: string, spec: unknown, opts: { baseVersion: string | null }): Promise<EnvironmentVersion>;
+  /** Deletes `name` (with `baseVersion`, only while it is still that version). False when there was none. */
+  delete(name: string, opts?: { baseVersion?: string }): Promise<boolean>;
+  /** Saves a draft of `name` that no box can use until a person promotes it. */
+  propose(name: string, spec: unknown): Promise<EnvironmentVersion>;
+  /** The draft of `name`, if there is one. */
+  draft(name: string): Promise<EnvironmentVersion | undefined>;
+  /** Makes the draft `name`'s current version. */
+  promote(name: string): Promise<EnvironmentVersion>;
 }
 
 const DAY = 86_400_000;
@@ -236,6 +251,11 @@ export class SandboxRouter implements RouterApi {
   /** Named environments (`spec.environment`). */
   readonly environmentStore: EnvironmentStore;
   private readonly bringUpTransport: BringUpTransport;
+  /**
+   * Per sandbox on a provider that takes no variables at create: the variables, resolved, that the
+   * router adds to every command. In this process's memory only; the record keeps them unresolved.
+   */
+  private readonly execEnvs = new Map<string, Record<string, string>>();
 
   constructor(opts: RouterOptions = {}) {
     this.config = parseConfig(opts.config ?? {});
@@ -323,7 +343,17 @@ export class SandboxRouter implements RouterApi {
       list: () => this.environmentStore.list(),
       get: (ref) => this.environmentStore.get(ref),
       plan: (environment, spec = {}) => this.planEnvironment(environment, spec),
+      save: (name, spec, opts) => this.writableStore().save(name, spec, opts),
+      delete: (name, opts) => this.writableStore().remove(name, opts),
+      propose: (name, spec) => this.writableStore().saveDraft(name, spec),
+      draft: (name) => this.writableStore().getDraft(name),
+      promote: (name) => this.writableStore().promote(name),
     };
+  }
+
+  private writableStore(): WritableEnvironmentStore {
+    if (!isWritable(this.environmentStore)) throw new SandboxRouterError("unsupported", "this router's environments can't be written to");
+    return this.environmentStore;
   }
 
   private async planEnvironment(environment: string | EnvironmentSpec, spec: SandboxSpec): Promise<EnvironmentPlanReport> {
@@ -631,6 +661,9 @@ export class SandboxRouter implements RouterApi {
     const first = this.planWith(snapshot, resolved);
     const attempts: RouteAttempt[] = first.skipped.map((s) => ({ provider: s.provider, outcome: "skipped", detail: s.reason, ...until(s.until) }));
     const keep = this.config.routing.healthSamples;
+    // Providers that take no variables at create get them on every command instead; their records
+    // keep them as the request gave them (plain values and references, never what a reference read).
+    const unresolved = { env: { ...resolved.env }, ...(resolved.envFrom?.length ? { envFrom: resolved.envFrom } : {}) };
     // The caller's references and envFrom, resolved once for every candidate. Only the adapter
     // sees the values: the record keeps neither env.
     if (first.ordered.length && (hasSecretRefs(resolved.env) || resolved.envFrom?.length)) {
@@ -657,6 +690,7 @@ export class SandboxRouter implements RouterApi {
       const sp = this.secretPlan(resolved, adapter);
       const forProvider = this.resolveFor(resolved, adapter, id, sp);
       const envRecord = resolved.environment ? this.environmentRecord(resolved.environment, environmentPlan(resolved, adapter, { secretCaps: this.secretCaps() })) : undefined;
+      const execEnv = adapter.info.envAtCreate === false ? this.execEnvRecord(unresolved, bindings) : undefined;
 
       // Reserve under the lock: re-check this provider on fresh data so two callers can't both
       // take the last free slot or the last of a budget. A request planned as free never
@@ -689,6 +723,7 @@ export class SandboxRouter implements RouterApi {
           billing: entry.billing,
           timeoutSec: forProvider.timeoutSec,
           ...(envRecord ? { environment: envRecord } : {}),
+          ...(execEnv ? { execEnv } : {}),
         };
         return true;
       });
@@ -761,12 +796,22 @@ export class SandboxRouter implements RouterApi {
         problem = `recording it failed: ${err instanceof Error ? err.message : String(err)}`;
       }
       if (problem === undefined) {
+        // Everything the adapter was given as variables (resolved, brokered placeholders, the
+        // broker's base URLs), for every command this process runs in the box.
+        if (adapter.info.envAtCreate === false) this.execEnvs.set(id, { ...forProvider.env });
         let environment = envRecord;
         if (needsBringUp(resolved.environment)) {
           // Never hand over a half-set-up box: it is brought up here, or killed.
           const handle = new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts);
-          const up = await this.bringUpBox(handle, adapter, resolved.environment, archive, granted);
+          let up: Awaited<ReturnType<typeof this.bringUpBox>>;
+          try {
+            up = await this.bringUpBox(handle, adapter, resolved.environment, archive, granted);
+          } catch (err) {
+            this.execEnvs.delete(id);
+            throw err;
+          }
           if ("failed" in up) {
+            this.execEnvs.delete(id);
             attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: up.failed.slice(0, 300), until: this.now() });
             continue;
           }
@@ -782,6 +827,39 @@ export class SandboxRouter implements RouterApi {
       attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: error.slice(0, 300), until: this.now() });
     }
     throw new NoProviderAvailableError(attempts);
+  }
+
+  /**
+   * What the record of a box on a provider that takes no variables at create keeps of them: the
+   * request's variables and envFrom as given, plus brokered placeholders (not secret). Not the
+   * broker's base URLs: they carry the grant's token, so a box reached from another process has
+   * its brokered variables' placeholders but not the URLs that use them.
+   */
+  private execEnvRecord(unresolved: { env: Record<string, string>; envFrom?: EnvSource[] }, bindings: Binding[]): SandboxRecord["execEnv"] {
+    const env = { ...unresolved.env };
+    for (const b of bindings) env[b.name] = b.placeholder;
+    if (!Object.keys(env).length && !unresolved.envFrom?.length) return undefined;
+    return { env, ...(unresolved.envFrom ? { envFrom: unresolved.envFrom } : {}) };
+  }
+
+  /**
+   * The variables to add to every command in a box on a provider that takes none at create:
+   * this process's own copy when it made the box, else the record's, references read again (and
+   * checked against the allow list, as at create). Undefined for every other provider.
+   */
+  async execEnvFor(id: string, provider: string): Promise<Record<string, string> | undefined> {
+    if (this.adapters.get(provider)?.info.envAtCreate !== false) return undefined;
+    const mine = this.execEnvs.get(id);
+    if (mine) return mine;
+    const src = (await this.ledger.read()).sandboxes[id]?.execEnv;
+    if (!src) {
+      // Nothing to add (its create had no variables): don't read the ledger again for it.
+      this.execEnvs.set(id, {});
+      return undefined;
+    }
+    const env = hasSecretRefs(src.env) || src.envFrom?.length ? await this.secrets.callerEnv(src.env, src.envFrom) : src.env;
+    this.execEnvs.set(id, env);
+    return env;
   }
 
   /** What a box made from `applied` records at reservation, on the provider `plan` is for. */
@@ -1049,6 +1127,7 @@ export class SandboxRouter implements RouterApi {
 
   /** Records a kill: a running or paused sandbox becomes stopped ("killed"); any other stays as it is. */
   async recordKill(id: string): Promise<void> {
+    this.execEnvs.delete(id);
     const rec = await this.ledger.update((data) => {
       const rec = data.sandboxes[id];
       if (rec?.state === "running" || rec?.state === "paused") data.sandboxes[id] = transition(rec, { type: "stopped", reason: "killed" }, this.now());
@@ -1123,6 +1202,7 @@ export class SandboxRouter implements RouterApi {
    * provider's health, in the same write.
    */
   async markGone(id: string): Promise<void> {
+    this.execEnvs.delete(id);
     await this.ledger.update((data) => {
       const rec = data.sandboxes[id];
       if (!rec || rec.state === "creating" || rec.state === "stopped" || rec.state === "failed") return;

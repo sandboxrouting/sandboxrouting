@@ -17,6 +17,7 @@
 // as `failed`; the sweep sends that event for a bring-up that never finished (`bringUpOverdue`).
 
 import type { BringUpRecord, EnvironmentRecord } from "./environments/types.js";
+import type { EnvSource } from "./types.js";
 
 export type SandboxState = "creating" | "running" | "paused" | "stopped" | "failed";
 /** `expired` is never stored: a running sandbox past its deadline reads as expired. */
@@ -38,6 +39,13 @@ interface Base {
   billing?: string;
   /** The environment it was made from (set at reservation), and how its bring-up went. */
   environment?: EnvironmentRecord;
+  /**
+   * On a provider that takes no variables at create (`info.envAtCreate === false`): the create's
+   * variables, which the router adds to every command it runs in the box. Unresolved: plain values
+   * and `op://` references, never a value read from a reference, so another process re-reads them.
+   * Kept while the box is live; an ended record drops it.
+   */
+  execEnv?: { env: Record<string, string>; envFrom?: EnvSource[] };
 }
 
 export type SandboxRecord =
@@ -124,7 +132,11 @@ export function transition(rec: SandboxRecord, ev: SandboxEvent, now: number): S
     metadata: rec.metadata,
     ...(rec.billing === undefined ? {} : { billing: rec.billing }),
     ...(rec.environment === undefined ? {} : { environment: rec.environment }),
+    ...(rec.execEnv === undefined ? {} : { execEnv: rec.execEnv }),
   };
+  // An ended box runs nothing more: its variables go with it.
+  const ended: Base = { ...base };
+  delete ended.execEnv;
   const segments = rec.state === "creating" ? [] : rec.segments;
   const live = effectiveState(rec, now);
 
@@ -145,7 +157,7 @@ export function transition(rec: SandboxRecord, ev: SandboxEvent, now: number): S
       // A create the sweep gave up on (`lost`) that finished after all: keep its box's id.
       if (rec.state === "failed" && rec.providerSandboxId === undefined && ev.providerSandboxId !== undefined) return { ...rec, ...box };
       if (rec.state !== "creating") break;
-      return { ...base, state: "failed", ...box, segments: [], endedAt: iso(now), error: ev.error };
+      return { ...ended, state: "failed", ...box, segments: [], endedAt: iso(now), error: ev.error };
     }
     case "paused":
       if (live !== "running") break;
@@ -172,7 +184,7 @@ export function transition(rec: SandboxRecord, ev: SandboxEvent, now: number): S
       if (rec.state !== "running" && rec.state !== "paused") break;
       const end = endOf(rec, now);
       return {
-        ...base,
+        ...ended,
         state: "stopped",
         providerSandboxId: rec.providerSandboxId,
         segments: closeSegments(segments, end),
@@ -185,7 +197,7 @@ export function transition(rec: SandboxRecord, ev: SandboxEvent, now: number): S
       if (rec.state === "stopped" || rec.state === "failed") return rec;
       const end = endOf(rec, now);
       return {
-        ...base,
+        ...ended,
         state: "failed",
         providerSandboxId: rec.state === "creating" ? undefined : rec.providerSandboxId,
         segments: closeSegments(segments, end),
@@ -207,7 +219,7 @@ export function transition(rec: SandboxRecord, ev: SandboxEvent, now: number): S
       if (rec.state !== "running" && rec.state !== "paused") break;
       const end = endOf(rec, now);
       return {
-        ...base,
+        ...ended,
         environment: { ...env, bringUp },
         state: "failed",
         providerSandboxId: rec.providerSandboxId,

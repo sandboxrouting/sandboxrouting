@@ -1,7 +1,7 @@
 # Environments: one named sandbox setup, on every provider
 
-Status (2026-12-19): **phase 1 core built** (see [section 17](#17-status) and the user page
-[environments.md](environments.md)); surfaces, network enforcement and preparation are next. Decisions that need the owner are in
+Status (2026-12-19): **phase 1 built**, core and surfaces (see [section 17](#17-status) and the user
+page [environments.md](environments.md)); network enforcement and preparation are next. Decisions that need the owner are in
 [section 13](#13-decisions-to-make); each has a recommended default so work can start on phase 0 and
 phase 1 without them.
 
@@ -1135,12 +1135,12 @@ N providers" with a number we measured.
 | Phase | State |
 | --- | --- |
 | 0. Research | not started |
-| 1. Model and setup on create | core done; surfaces (CLI, REST routes, MCP tools) next |
+| 1. Model and setup on create | done: core, and every surface (CLI, REST routes, MCP tools, remote client, GitHub Action) |
 | 2. Network, provider-enforced | not started |
 | 3. Network through the router's proxy | not started (shares brokered secrets phase 4) |
 | 4. Preparation | not started |
 | 5. Hosted and dashboard | not started |
-| 6. The rest | not started |
+| 6. The rest | GitHub Action `environment` input, drafts with `propose_environment_change` and `sbr environment promote` done; the rest not started |
 | 7. Hardening | not started |
 
 Phase 1 core, as built (the recommended default of every decision in section 13; decision 6 ships as
@@ -1167,6 +1167,20 @@ Phase 1 core, as built (the recommended default of every decision in section 13;
 - SDK `router.environments.{list,get,plan}`, `Sandbox.environment`, the REST sandbox object's
   `environment` key (`docs/rest.md`, `test/rest-contract.test.ts`); jobs pin `name@<hash>` at submit;
   `router.move` keeps the old box's environment.
-- Not yet: surfaces (CLI `sbr environment …`, REST routes, MCP tools), presets data, network
-  enforcement (phases 2 and 3), preparation (phase 4), `git` clones with `auth`, archives from hosts
-  other than GitHub, env replay per exec for the adapters that take no env at create.
+- Surfaces, as built: CLI `sbr environment list|show|create|edit|diff|plan|delete|promote` (alias
+  `environments`; `src/cli-environment.ts`, room for `check` and `prepare` beside them) and
+  `--environment`/`-E` on `create`, `run`, `route` and `job`; local writes in the directory form
+  (`FileEnvironmentStore.save/writeSource/remove/saveDraft/promote`, compare-and-set, the setup
+  script in `<name>.setup.sh`); REST `GET /v1/environments[/{name}]`, `POST …/plan`, `PUT`/`DELETE`
+  behind `environments.restWrites` (405 otherwise, 409 `{current}` on a stale base), `/v1/route`
+  running `checkCallerSpec`; `connectRouter().environments.{list,get,plan,save,delete}`
+  (`RouterApi.environments`); MCP `list_environments`, `get_environment`, `plan_environment`,
+  `environment` on `create_sandbox`/`run_job` within `environments.mcp.mayUse` (no opting out of the
+  default), `propose_environment_change` behind `mayPropose`; `widenings()`/`diffEnvironments()`
+  (`diff.ts`) shown by edit, diff, promote and proposals; the Action's `environment` input.
+- Env replay: `ProviderInfo.envAtCreate: false` on agentbay, boxcompute, dedalus, exedev, freestyle,
+  morph, quave, saas-sandbox, together and vers; the router adds the create's variables to every
+  command there (resolved values in memory, `SandboxRecord.execEnv` unresolved, dropped when the
+  record ends), and the plan's `env` facet is `per-exec`.
+- Not yet: presets data, network enforcement (phases 2 and 3), preparation (phase 4), `git` clones
+  with `auth`, archives from hosts other than GitHub.

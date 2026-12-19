@@ -76,7 +76,11 @@ export function readRunInputs(env: Env): RunInputs {
     const l = listInput(env, name);
     return l.length ? l : undefined;
   };
+  const environment = input(env, "environment");
+  // The router checks the name; this catches a typo (or an object) before anything is created.
+  if (environment !== undefined && !/^[a-z0-9][a-z0-9-]{0,63}(@[0-9a-z]+)?$/.test(environment)) throw new Error(`input environment must be an environment's name (or name@version), not ${JSON.stringify(environment)}`);
   const spec: SandboxSpec = {
+    environment,
     image: input(env, "image"),
     template: pairs(env, "template"),
     cpu: num(env, "cpu"),

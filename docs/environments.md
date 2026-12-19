@@ -6,16 +6,43 @@ files are in it, and a setup script that runs before anyone uses it. A request n
 (`environment: "python-ci"`) instead of repeating twenty fields, and the router makes that box on
 whichever provider it routes to, or says exactly why a provider can't.
 
-> Status: the model, the merge rules, routing facets and setup on create are built (phase 1 of
-> [environments-plan.md](environments-plan.md)). Network limits (`limited`, `none`) are accepted
-> but not enforced yet, so they leave no provider; preparation (prepared artifacts) is not built.
-> The CLI, REST routes and MCP tools for environments come next; today they are used from the SDK,
-> and by name in `POST /v1/sandboxes` and `POST /v1/route`.
+> Status: the model, the merge rules, routing facets, setup on create and every surface (SDK, CLI,
+> REST, MCP, the GitHub Action, jobs) are built (phase 1 of
+> [environments-plan.md](environments-plan.md)). Network limits (`limited`, `none`) are accepted but
+> not enforced yet, so they leave no provider; preparation (prepared artifacts) is not built.
 
-**Four things called "environment".** Environment *variables* are `env` (`--env K=V`). A *1Password
-Environment* is a set of variables in 1Password (`envFrom: [{onepassword: {environment}}]`). Some
-providers have their own *environments* (Railway, Chalk). An **environment** here is this page's
-thing; it can pull a 1Password Environment's variables through its own `envFrom`.
+- [Four things called "environment"](#four-things-called-environment)
+- [Quick start](#quick-start)
+- [A definition](#a-definition)
+- [Where definitions live](#where-definitions-live)
+- [Merge rules](#merge-rules)
+- [Routing](#routing)
+- [Setup on create](#setup-on-create)
+- [Variables on providers that take none at create](#variables-on-providers-that-take-none-at-create)
+- [SDK](#sdk) · [CLI](#cli) · [REST](#rest) · [MCP](#mcp) · [GitHub Action](#github-action) · [Jobs](#jobs)
+- [Who may change what](#who-may-change-what)
+- [Troubleshooting: why a provider was skipped](#troubleshooting-why-a-provider-was-skipped)
+
+## Four things called "environment"
+
+Environment *variables* are `env` (`--env K=V`). A *1Password Environment* is a set of variables in
+1Password (`envFrom: [{onepassword: {environment}}]`, `--env-from`). Some providers have their own
+*environments* (Railway, Chalk, OpenReward). An **environment** here is this page's thing: the field
+is always `environment` (never `env`), the command `sbr environment`, the flag `--environment`
+(`-E`). It can pull a 1Password Environment's variables through its own `envFrom`.
+
+## Quick start
+
+```bash
+# environments/python-ci.json next to sandboxrouting.json, its setup script beside it
+sbr environment create python-ci --image python:3.12-slim --setup-file setup.sh
+sbr environment plan python-ci          # which providers can make it, and how
+sbr run -E python-ci -- pytest -q       # a box made from it, set up before the command runs
+```
+
+```ts
+const sbx = await router.create({ environment: "python-ci", cpu: 4 });
+```
 
 ## A definition
 
@@ -88,7 +115,37 @@ version) or `python-ci@3f2c9a1e7b4d` (exactly that one). Each version a box or j
 `$SBR_HOME/environments/versions/<hash>.json`, so it stays resolvable after the file changes.
 
 `environments.default` names an environment for requests that name none. It is unset by default; a
-request's `environment: ""` opts out.
+request's `environment: ""` opts out (an MCP client can't: see [MCP](#mcp)).
+
+**The directory form.** `sbr environment create` and `edit`, REST writes and promotions write
+`environments/<name>.json` with the setup script in `<name>.setup.sh` beside it, referenced as
+`{"file": "<name>.setup.sh"}`, so a review in git reads the script as a script:
+
+```text
+sandboxrouting.json
+environments/
+  python-ci.json          {"image": "python:3.12-slim", "setup": {"script": {"file": "python-ci.setup.sh"}}}
+  python-ci.setup.sh      pip install -r requirements.txt
+  python-ci.draft.json    a proposal (MCP propose_environment_change), ignored until promoted
+```
+
+Every write is a compare-and-set against the version the change was made from: `create` refuses a
+name that exists, `edit` refuses to save over a version someone else saved meanwhile (writes from
+one process are serialised; two processes saving the same name at the same instant can still race,
+and the last rename wins). A name defined in the config file is changed there, never by these
+commands.
+
+Config (`sandboxrouting.json`):
+
+```jsonc
+"environments": {
+  "default": "python-ci",              // applied to requests with no environment; unset by default
+  "dir": "./environments",             // default: next to the config file
+  "definitions": { "small": { "cpu": 1 } },
+  "mcp": { "mayUse": ["*"], "mayPropose": false },
+  "restWrites": false                  // let `sbr serve` take PUT/DELETE /v1/environments/{name}
+}
+```
 
 ## Merge rules
 
@@ -154,6 +211,29 @@ A failure never hands over a half-set-up box:
 A box whose bring-up never finished (the process doing it exited) is ended by the sweep after its
 time limit plus five minutes.
 
+## Variables on providers that take none at create
+
+Ten providers' create calls have nowhere to put variables (agentbay, boxcompute, dedalus, exedev,
+freestyle, morph, quave, saas-sandbox, together, vers; `info.envAtCreate: false`). For them the
+router adds the create's variables (`env`, `envFrom`, an environment's variables, brokered
+placeholders) to **every command** it runs in the box, the command's own `env` winning, so a command
+sees what it would see on any other provider; the plan's `env` facet says `per-exec`.
+
+- The values a reference resolved to stay in the memory of the process that made the box. The
+  box's record keeps the variables as the request gave them: plain values and `op://` references,
+  never a value read from one. A process that connects to the box later (another `sbr exec`, `sbr
+  serve`) reads the references again, against the same allow list. An ended record drops them. So
+  put a secret in `env` as a reference (or in `secrets`), not as a plain value.
+- The broker's base URLs for brokered secrets carry a grant token, so they are kept in memory only:
+  a box reached from another process has its placeholders but not those URLs.
+- Only commands the router runs see them. A process started in the box keeps the variables it was
+  started with; a shell opened at the provider's console has none.
+
+Why not a file in the box, as some adapters do for providers without create-time variables
+(`/tmp/.sbr-env`, `~/.zprofile`)? It would put resolved secret values on the box's disk (and in any
+snapshot of it), needs a shell that reads it, and isn't there for a command that doesn't source it.
+Per command, values only travel the way a command's own `env` does.
+
 ## SDK
 
 ```ts
@@ -170,4 +250,136 @@ await router.create({ environment: { name: "adhoc", setup: { script: "apt-get in
 
 // Jobs pin the version at submit: every box the job moves to is made from the same one.
 await router.jobs.submit({ sandbox: { environment: "python-ci" }, steps: [{ run: "pytest -q" }] });
+
+// Writes (compare-and-set: the version the change was made from, null for a new one).
+const v = await router.environments.save("web", { image: "node:22" }, { baseVersion: null });
+await router.environments.save("web", { image: "node:24" }, { baseVersion: v.version });
+await router.environments.delete("web");
+await router.environments.promote("web");   // a draft a person reviewed (see MCP)
 ```
+
+`connectRouter()` (a router behind REST) has the same `environments.list/get/plan/save/delete`, and
+`create({ environment: "name" })`; it takes names only.
+
+## CLI
+
+```text
+sbr environment list                     # alias: sbr environments
+sbr environment show <name>[@version] [--json]
+sbr environment create <name> [--from <file>] [--image <ref>] [--allow <host>]... [--preset <name>]... [--setup-file <f.sh>]
+sbr environment edit <name>              # $EDITOR on environments/<name>.json; checked, compare-and-set
+sbr environment diff <name>@<a> <name>@<b>
+sbr environment plan <name> [--explain] [spec flags]
+sbr environment delete <name>
+sbr environment promote <name>           # a draft becomes the definition
+sbr create --environment python-ci [spec flags]
+sbr run -E python-ci -- pytest -q
+sbr route --environment python-ci        # skip reasons include each provider's environment facets
+```
+
+- `create --from file` starts from a definition file (paths in it read relative to it); `--image`,
+  `--allow`, `--preset` (each makes the network `limited` to what is listed) and `--setup-file` go
+  over it. It prints the new `name@version`, and on stderr what the environment allows.
+- `edit` saves only a valid definition that nobody changed since you opened it, and prints what the
+  new version allows that the old one didn't (a host, a preset, a secret, a variable read from
+  1Password, a weaker isolation floor, …). A broken edit is kept in a temp file, named in the error.
+- `diff` lists every field that changed, then what the second version allows that the first didn't.
+- `plan --explain` is the compatibility matrix: every provider, every facet (start, network, setup,
+  repositories, variables), and its place in the order or why it is skipped.
+
+With `SBR_ROUTER_URL` set, every one of these but `promote` goes to that router over REST (writes
+only if it takes them), and `create`/`run -E` make boxes there.
+
+## REST
+
+Not part of the stable contract ([rest.md](rest.md)); listed at the top of `src/server/http.ts`.
+
+| Call | Answer |
+| --- | --- |
+| `GET /v1/environments` | 200 `[{name, version, hash, description?}]` |
+| `GET /v1/environments/{name}[?version=]` | 200 `{name, version, hash, spec}`; `{name}` may be `name@version`; 404 `{error}` when there is none |
+| `POST /v1/environments/{name}/plan` `{spec?}` | 200 `{name, version, hash, providers: [{provider, plan, skipped?}], route}`; `spec` merges over the environment as a create would |
+| `PUT /v1/environments/{name}` `{spec, baseVersion}` | 201 the new version. `baseVersion` is the version the change was made from (`null` or absent: a new one); 409 `{error, kind: "conflict", current}` when it isn't current any more |
+| `DELETE /v1/environments/{name}[?baseVersion=]` | 200 `{name, deleted: true}`; 404 when there is none; 409 when stale |
+
+`PUT` and `DELETE` answer 405 `{error, kind: "unsupported"}` (with `Allow: GET`) unless config
+`environments.restWrites` is true: on `sbr serve`, definitions are files by default. A written `spec`
+is the stored form: scripts and file contents inline, secrets as references; a file path or a
+secret's value is 400. `POST /v1/sandboxes`, `POST /v1/route`, `POST /v1/jobs` (`sandbox`) and
+`POST /v1/sandboxes/{id}/move` (`spec`) take `environment` as a name string; an object is 400.
+
+## MCP
+
+- `list_environments`: the environments this client may use, each with what is set up in a box made
+  from it and what its network allows.
+- `get_environment {name}`: the definition (plain variables shown; secrets as references).
+- `plan_environment {name, spec?}`: the order the router would try providers in, and each
+  provider's facets or skip reason.
+- `create_sandbox` and `run_job` (its `sandbox`) take `environment`. Their descriptions tell the
+  model the box is set up already and to stay within its network; a request the merge refuses says
+  that only a person can widen the environment.
+- `environments.mcp.mayUse` (globs, default `["*"]`) limits which environments a client may name or
+  see; others are refused with the list. A client can't opt out of `environments.default` with
+  `environment: ""`.
+- `propose_environment_change {name, spec}`, only with `environments.mcp.mayPropose: true`: saves
+  `environments/<name>.draft.json`, which no box can use, and answers with what it would widen. A
+  person reviews it (`sbr environment show`, `diff`) and runs `sbr environment promote <name>`.
+
+## GitHub Action
+
+```yaml
+- uses: sandboxrouting/action@v1
+  with:
+    environment: python-ci        # on the router the action talks to
+    run: pytest -q
+```
+
+The other inputs (`image`, `cpu`, `providers`, …) merge over the environment's defaults by the rules
+above. The action checks the name's shape before anything is created; the router checks the rest.
+The environment lives on the router the action talks to: a self-hosted `sbr serve` (`router-url`)
+today; the hosted router gets environments in phase 5 of the plan.
+
+## Jobs
+
+`sandbox.environment` in a `JobSpec` (SDK, `sbr job --environment`/`-E`, `POST /v1/jobs`,
+`run_job`) is pinned at submit to the exact version it names then (`name@<hash>`), so every box the
+job moves to is made from the same definition even if someone edits it meanwhile. The job's own
+`setup` runs after the environment's bring-up, on every box.
+
+## Who may change what
+
+| Action | Who |
+| --- | --- |
+| Use an environment in a create | anyone who can call the router; MCP clients only within `environments.mcp.mayUse` |
+| Read definitions and plans | the same |
+| Create, edit, delete, promote | whoever edits the files (git review is the approval); over REST only with `environments.restWrites` |
+| Propose a draft | an MCP client, only with `environments.mcp.mayPropose` |
+
+- **A request can only tighten.** Isolation, secret protection and network merge to the stronger of
+  the two; there is no flag to widen from a request. Widening is an edit to the definition.
+- **Widening is visible.** `edit`, `promote`, `diff`, `create` and `propose_environment_change`
+  print what the new version allows that the old one didn't.
+- **An agent can't widen its own box.** It can propose a draft (if allowed); only a person promotes it.
+- **Definitions hold references only.** A secret's value in a stored definition is refused, and so is
+  a file path in a definition sent over REST or MCP (it would read a file on the router's machine).
+- **Setup runs inside the box**, as root where the provider allows, with the box's own isolation;
+  never on the router's machine. Nothing from a repository the box checks out is ever run as setup
+  by itself.
+
+## Troubleshooting: why a provider was skipped
+
+`sbr route --environment <name>`, `sbr environment plan <name> --explain`, `POST /v1/route` and a
+failed create's attempts say why, prefixed `environment <name>: `.
+
+| Reason | What to do |
+| --- | --- |
+| `cannot run an arbitrary image (give a template for it instead)` | The provider has no `customImage`: add `template: {"<provider>": "<its template>"}`, or exclude it |
+| `network "limited": network policies are not enforced yet` (also `"none"`, or a `deny` list) | Network enforcement is not built yet; use `open` for now |
+| `setup may run 900s, over <p>'s 30s per command, and it can't keep a detached process` | Lower `setup.timeoutSec` under the provider's limit, or exclude it |
+| `repository <url>: the router fetches archives from GitHub only; use via "git"` | Set `via: "git"` for other hosts |
+| `repository <url>: a clone with auth needs the token in the box, which isn't supported yet` | Use `via: "archive"` (GitHub) for a private repository |
+| `repository <url> is cloned in the box, which network "none" can't reach` | Use `via: "archive"`, or allow the git host |
+| `environment "x" not found` (400, no provider tried) | The name or version doesn't exist here: `sbr environment list`; an old version needs its copy in `$SBR_HOME/environments/versions` |
+| `environment x: <field> is locked to …` / `… over maxTimeoutSec` / `network …` (400) | The request asked for more than the environment allows; a person edits the definition |
+| `environment x: <setup error> … (on <p>, sandbox <id>, now killed)` followed by the log's tail (400) | The setup script or readiness check failed; fix the script (no failover: the next provider would fail the same way) |
+| `<id> is still being set up` | The box is in bring-up; wait for the create to return |

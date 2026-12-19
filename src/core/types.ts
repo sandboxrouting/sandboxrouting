@@ -277,6 +277,12 @@ export interface ProviderInfo {
    * short `maxExecSec` can't run a long one (docs/runner-hosts.md has the audit).
    */
   detached?: boolean;
+  /**
+   * False when the provider takes no variables at create (its API has nowhere to put `spec.env`):
+   * the router then adds the create's variables to every command it runs in the box, so a command
+   * sees them as it would on any other provider. Default: the adapter passes `spec.env` at create.
+   */
+  envAtCreate?: false;
 }
 
 /** Usage the provider itself reports, when it has an API for it. */

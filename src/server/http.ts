@@ -34,6 +34,14 @@
 //   POST   /v1/jobs/{id}/cancel              the job after cancelling (one that already ended, as it ended)
 //   GET    /v1/jobs/{id}/workspace           latest workspace archive (application/gzip)
 //   POST   /v1/sweep                         reconcile with providers and jobs → {sandboxes, jobs}
+//   GET    /v1/environments                  [{name, version, hash, description?}]: every environment's current version
+//   GET    /v1/environments/{name}[?version=] {name, version, hash, spec}: the definition (references as references);
+//                                            {name} may also be name@version. 404 when there is no such one
+//   POST   /v1/environments/{name}/plan      {spec?} → {name, version, hash, providers: [{provider, plan, skipped?}], route}
+//   PUT    /v1/environments/{name}           {spec, baseVersion} → 201 the new version (compare-and-set: baseVersion is the
+//                                            version the change was made from, null for a new one; 409 {current} when stale)
+//   DELETE /v1/environments/{name}[?baseVersion=] → {name, deleted: true}; 404 when there is none, 409 when stale
+//                                            (PUT and DELETE only with config environments.restWrites; else 405)
 
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
@@ -194,6 +202,61 @@ async function conflictOr(res: ServerResponse, jobs: JobManagerApi, id: string, 
   send(res, 409, { error: err.message, kind: err.kind, job: await jobs.get(id) });
 }
 
+/** /v1/environments: reads and plans always; writes only when config `environments.restWrites` says so. */
+async function environments(router: SandboxRouter, req: IncomingMessage, res: ServerResponse, url: URL, method: string, ref: string | undefined, sub: string | undefined): Promise<void> {
+  const api = router.environments;
+  if (!ref) {
+    if (method === "GET") return send(res, 200, await api.list());
+    return send(res, 404, { error: "not found" });
+  }
+  if (sub === "plan" && method === "POST") {
+    const b = await json<{ spec?: SandboxSpec }>(req);
+    if (!b || typeof b !== "object" || Array.isArray(b)) return send(res, 400, { error: "the body is {spec?}" });
+    const spec = b.spec === undefined ? {} : callerSpec(b.spec);
+    if (spec.environment !== undefined) throw new SandboxRouterError("invalid", "spec.environment: the environment is the one in the path");
+    return send(res, 200, await api.plan(ref, spec));
+  }
+  if (sub) return send(res, 404, { error: "not found" });
+  if (method === "GET") {
+    const version = url.searchParams.get("version");
+    if (version !== null && ref.includes("@")) throw new SandboxRouterError("invalid", "give the version once: in the path (name@version) or as ?version=");
+    const full = version === null ? ref : `${ref}@${version}`;
+    const v = await api.get(full);
+    return v ? send(res, 200, v) : send(res, 404, { error: `environment ${JSON.stringify(full)} not found` });
+  }
+  if (method !== "PUT" && method !== "DELETE") return send(res, 404, { error: "not found" });
+  if (!router.config.environments.restWrites) {
+    return send(
+      res,
+      405,
+      { error: "this router doesn't take writes to environments over REST (config environments.restWrites is off): its definitions are files, edited with sbr environment create/edit/delete", kind: "unsupported" },
+      { allow: "GET" },
+    );
+  }
+  if (method === "DELETE") {
+    const base = url.searchParams.get("baseVersion") ?? undefined;
+    const deleted = await conflictBody(res, () => api.delete(ref, base === undefined ? {} : { baseVersion: base }));
+    if (deleted === undefined) return;
+    return deleted ? send(res, 200, { name: ref, deleted: true }) : send(res, 404, { error: `environment ${JSON.stringify(ref)} not found` });
+  }
+  const b = await json<{ spec?: unknown; baseVersion?: unknown }>(req);
+  if (!b || typeof b !== "object" || Array.isArray(b) || b.spec === undefined) return send(res, 400, { error: "the body is {spec, baseVersion}" });
+  if (b.baseVersion !== undefined && b.baseVersion !== null && typeof b.baseVersion !== "string") return send(res, 400, { error: "baseVersion is the version the change was made from, or null for a new environment" });
+  const saved = await conflictBody(res, () => api.save(ref, b.spec, { baseVersion: (b.baseVersion as string | null | undefined) ?? null }));
+  if (saved !== undefined) send(res, 201, saved);
+}
+
+/** Runs a compare-and-set write: a conflict answers 409 with the current version (undefined is returned); anything else goes to the error handler. */
+async function conflictBody<T>(res: ServerResponse, write: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await write();
+  } catch (raw) {
+    if (!(raw instanceof SandboxRouterError) || raw.kind !== "conflict") throw raw;
+    send(res, 409, { error: raw.message, kind: raw.kind, current: (raw as { current?: string | null }).current ?? null });
+    return undefined;
+  }
+}
+
 export interface HandleOptions {
   /**
    * Jobs keep driving after the request that started them returns, so they need a process that
@@ -240,7 +303,7 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
       return send(res, 200, await router.secrets.list({ ...(vault ? { vault } : {}), ...(item ? { item } : {}) }));
     }
     if (resource === "route" && method === "POST") {
-      const spec = await json<SandboxSpec>(req);
+      const spec = callerSpec(await json<SandboxSpec>(req));
       return send(res, 200, url.searchParams.get("compare") === "1" ? await router.planAll(spec) : await router.plan(spec));
     }
     if (resource === "sweep" && method === "POST") {
@@ -249,6 +312,8 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
       // This server lives on, so it can drive orphaned jobs itself.
       return send(res, 200, { sandboxes, jobs: await jobs().sweep({ resumeOrphans: true }) });
     }
+
+    if (resource === "environments") return await environments(router, req, res, url, method, id, sub);
 
     if (resource === "sandboxes") {
       if (!id) {

@@ -27,6 +27,67 @@ export interface EnvironmentStore {
   get(ref: string): Promise<EnvironmentVersion | undefined>;
 }
 
+/**
+ * A store definitions can be written to: compare-and-set saves, deletes, and drafts (proposals no
+ * box can use until a person promotes them). Writes take the stored form only (scripts and files
+ * inline, secrets as references): nothing a writer sends can make the router read a file.
+ */
+export interface WritableEnvironmentStore extends EnvironmentStore {
+  /**
+   * Saves `raw` as `name`'s new current version if its current version is still `baseVersion`
+   * (`null`: only if there is none). A `conflict` error otherwise, naming the current version.
+   */
+  save(name: string, raw: unknown, opts: { baseVersion: string | null }): Promise<EnvironmentVersion>;
+  /** Removes `name` (versions a box used stay resolvable); with `baseVersion`, only while it is still that version. False when there was none. */
+  remove(name: string, opts?: { baseVersion?: string }): Promise<boolean>;
+  /** Saves a draft of `name`, replacing any earlier one. No box can use it. */
+  saveDraft(name: string, raw: unknown): Promise<EnvironmentVersion>;
+  /** The draft of `name`, if there is one. */
+  getDraft(name: string): Promise<EnvironmentVersion | undefined>;
+  /** Makes the draft `name`'s current version, then removes the draft. */
+  promote(name: string): Promise<EnvironmentVersion>;
+}
+
+/** Whether a store takes writes. */
+export function isWritable(store: EnvironmentStore): store is WritableEnvironmentStore {
+  const s = store as Partial<WritableEnvironmentStore>;
+  return typeof s.save === "function" && typeof s.remove === "function" && typeof s.saveDraft === "function" && typeof s.getDraft === "function" && typeof s.promote === "function";
+}
+
+/** A definition a writer sent, as stored: checked, named `name`. Throws invalid. */
+export function parseWrite(name: string, raw: unknown, where = `environment ${name}`): EnvironmentSpec {
+  if (!ENVIRONMENT_NAME.test(name)) throw invalid(`"${name}" is not an environment name (a-z, 0-9 and '-', at most 64)`);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw invalid(`${where}: a definition is an object`);
+  const given = (raw as { name?: unknown }).name;
+  if (given !== undefined && given !== name) throw invalid(`${where}: its name is ${JSON.stringify(given)}, but it is saved as "${name}"`);
+  const parsed = environmentStoredSchema.safeParse({ ...raw, name });
+  if (!parsed.success) throw invalid(formatIssues(parsed.error, where));
+  return parsed.data as EnvironmentSpec;
+}
+
+const conflict = (name: string, current: string | undefined, base: string | null | undefined) =>
+  Object.assign(
+    new SandboxRouterError(
+      "conflict",
+      current === undefined
+        ? `environment ${name} doesn't exist (any more); save it as new (no baseVersion)`
+        : base === null || base === undefined
+          ? `environment ${name} already exists (version ${current}); pass baseVersion ${current} to replace it`
+          : `environment ${name} changed: it is at version ${current}, not ${base}; read it again and redo the change`,
+    ),
+    { current: current ?? null },
+  );
+
+/** Runs writes to one store one at a time in this process. */
+function serial() {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = tail.then(fn, fn);
+    tail = run.catch(() => undefined);
+    return run;
+  };
+}
+
 /** A reference split into its name and version, or undefined when it isn't one. */
 export function parseEnvironmentRef(ref: string): { name: string; version?: string } | undefined {
   const at = ref.indexOf("@");
@@ -115,14 +176,27 @@ export async function loadEnvironment(raw: unknown, o: { name?: string; baseDir:
   return stored.data as EnvironmentSpec;
 }
 
+/** Writes a file whole or not at all: a temp file beside it, then a rename. */
+async function atomicWrite(path: string, text: string): Promise<void> {
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmp, text, { mode: 0o644 });
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
 function summary(v: EnvironmentVersion): EnvironmentSummary {
   return { name: v.name, version: v.version, hash: v.hash, ...(v.spec.description === undefined ? {} : { description: v.spec.description }) };
 }
 
 /** Environments held in memory, every version kept: for tests and the SDK. */
-export class MemoryEnvironmentStore implements EnvironmentStore {
+export class MemoryEnvironmentStore implements WritableEnvironmentStore {
   private readonly current = new Map<string, EnvironmentVersion>();
   private readonly versions = new Map<string, EnvironmentVersion>();
+  private readonly drafts = new Map<string, EnvironmentVersion>();
 
   constructor(specs: EnvironmentSpec[] = []) {
     for (const s of specs) this.put(s);
@@ -152,6 +226,38 @@ export class MemoryEnvironmentStore implements EnvironmentStore {
     const v = r.version === undefined ? this.current.get(r.name) : this.versions.get(`${r.name}@${r.version}`);
     return v && structuredClone(v);
   }
+
+  async save(name: string, raw: unknown, opts: { baseVersion: string | null }): Promise<EnvironmentVersion> {
+    const spec = parseWrite(name, raw);
+    const cur = this.current.get(name)?.version;
+    if ((cur ?? null) !== opts.baseVersion) throw conflict(name, cur, opts.baseVersion);
+    return this.put(spec);
+  }
+
+  async remove(name: string, opts: { baseVersion?: string } = {}): Promise<boolean> {
+    const cur = this.current.get(name)?.version;
+    if (cur !== undefined && opts.baseVersion !== undefined && cur !== opts.baseVersion) throw conflict(name, cur, opts.baseVersion);
+    return this.delete(name);
+  }
+
+  async saveDraft(name: string, raw: unknown): Promise<EnvironmentVersion> {
+    const v = contentVersion(parseWrite(name, raw, `draft of environment ${name}`));
+    this.drafts.set(name, v);
+    return structuredClone(v);
+  }
+
+  async getDraft(name: string): Promise<EnvironmentVersion | undefined> {
+    const v = this.drafts.get(name);
+    return v && structuredClone(v);
+  }
+
+  async promote(name: string): Promise<EnvironmentVersion> {
+    const d = this.drafts.get(name);
+    if (!d) throw new SandboxRouterError("not_found", `environment ${name} has no draft to promote`);
+    const v = this.put(d.spec);
+    this.drafts.delete(name);
+    return v;
+  }
 }
 
 export interface FileEnvironmentStoreOptions {
@@ -169,14 +275,29 @@ export interface FileEnvironmentStoreOptions {
  * The local router's store: config definitions plus a directory of files, read on every call (no
  * cache, so an edit is seen at once), with each version used copied to `versionsDir`.
  */
-export class FileEnvironmentStore implements EnvironmentStore {
+export class FileEnvironmentStore implements WritableEnvironmentStore {
   /** Versions this process used, for when there is no versions directory (or it can't be written). */
   private readonly seen = new Map<string, EnvironmentVersion>();
+  /** Writes from this process, one at a time (two processes writing one name at once can still race; the last rename wins). */
+  private readonly writes = serial();
 
   constructor(private readonly o: FileEnvironmentStoreOptions = {}) {}
 
+  /** The directory of `<name>.json` files, when there is one. */
+  get dir(): string | undefined {
+    return this.o.dir;
+  }
+
+  /** Where `name` is defined: `config` (environments.definitions), the path of its file, or undefined. */
+  async where(name: string): Promise<string | undefined> {
+    if (Object.hasOwn(this.o.definitions ?? {}, name)) return "config";
+    return (await this.load({ from: true })).from.get(name);
+  }
+
   /** Every definition, loaded and checked. Throws an invalid-request error naming the first problem. */
-  async load(): Promise<Map<string, EnvironmentVersion>> {
+  async load(): Promise<Map<string, EnvironmentVersion>>;
+  async load(o: { from: true }): Promise<{ versions: Map<string, EnvironmentVersion>; from: Map<string, string> }>;
+  async load(o?: { from: true }): Promise<Map<string, EnvironmentVersion> | { versions: Map<string, EnvironmentVersion>; from: Map<string, string> }> {
     const out = new Map<string, EnvironmentVersion>();
     const from = new Map<string, string>();
     const configDir = this.o.configDir ?? process.cwd();
@@ -213,7 +334,142 @@ export class FileEnvironmentStore implements EnvironmentStore {
         from.set(name, path);
       }
     }
-    return out;
+    return o?.from ? { versions: out, from } : out;
+  }
+
+  // ---------------------------------------------------------------- writes (the directory form)
+
+  /** The directory writes go to; refuses a name defined in the config file, which is edited there. */
+  private async writable(name: string): Promise<string> {
+    if (!ENVIRONMENT_NAME.test(name)) throw invalid(`"${name}" is not an environment name (a-z, 0-9 and '-', at most 64)`);
+    const dir = this.o.dir;
+    if (!dir) throw new SandboxRouterError("unsupported", "this router has no environments directory to write definitions to");
+    if (Object.hasOwn(this.o.definitions ?? {}, name)) throw invalid(`environment ${name} is defined in the config file (environments.definitions); change it there`);
+    return dir;
+  }
+
+  /** `name`'s file as written (the directory form: a script may be `{file}`), and its current version. Undefined when it has none. */
+  async readSource(name: string): Promise<{ path: string; text: string; version: string } | undefined> {
+    const dir = await this.writable(name);
+    const path = join(dir, `${name}.json`);
+    let text: string;
+    try {
+      text = await readFile(path, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw err;
+    }
+    const cur = (await this.load()).get(name);
+    return { path, text, version: cur!.version };
+  }
+
+  /**
+   * Replaces `name`'s file with `text` (the directory form, as a person edits it: relative paths
+   * are read from the directory) if its current version is still `baseVersion` (`null`: only if
+   * there is none). Checked before anything is written. Returns the new current version.
+   */
+  writeSource(name: string, text: string, opts: { baseVersion: string | null }): Promise<EnvironmentVersion> {
+    return this.writes(async () => {
+      const dir = await this.writable(name);
+      const path = join(dir, `${name}.json`);
+      let raw: unknown;
+      try {
+        raw = JSON.parse(text);
+      } catch (err) {
+        throw invalid(`${path}: ${(err as Error).message}`);
+      }
+      const v = contentVersion(await loadEnvironment(raw, { name, baseDir: dir, where: path }));
+      const cur = (await this.load()).get(name)?.version;
+      if ((cur ?? null) !== opts.baseVersion) throw conflict(name, cur, opts.baseVersion);
+      await atomicWrite(path, text.endsWith("\n") ? text : `${text}\n`);
+      return v;
+    });
+  }
+
+  async save(name: string, raw: unknown, opts: { baseVersion: string | null }): Promise<EnvironmentVersion> {
+    const spec = parseWrite(name, raw);
+    return this.writes(async () => {
+      const dir = await this.writable(name);
+      const cur = (await this.load()).get(name)?.version;
+      if ((cur ?? null) !== opts.baseVersion) throw conflict(name, cur, opts.baseVersion);
+      await this.writeDefinition(dir, spec);
+      return contentVersion(spec);
+    });
+  }
+
+  /**
+   * Writes a stored definition in the directory form: a setup script goes to `<name>.setup.sh`
+   * beside it (so a review reads it as a script), referenced as `{file}`. The script first, then
+   * the definition, each renamed into place, so a reader never sees a definition without its script.
+   */
+  private async writeDefinition(dir: string, spec: EnvironmentSpec): Promise<void> {
+    await mkdir(dir, { recursive: true });
+    const { name, ...rest } = spec;
+    const out: Record<string, unknown> = { ...rest };
+    if (spec.setup?.script !== undefined) {
+      const script = `${name}.setup.sh`;
+      await atomicWrite(join(dir, script), spec.setup.script);
+      out["setup"] = { ...spec.setup, script: { file: script } };
+    }
+    await atomicWrite(join(dir, `${name}.json`), `${JSON.stringify(out, null, 2)}\n`);
+    // A version without a script leaves no stale one beside it (after the definition stopped naming it).
+    if (spec.setup?.script === undefined) await rm(join(dir, `${name}.setup.sh`), { force: true });
+  }
+
+  remove(name: string, opts: { baseVersion?: string } = {}): Promise<boolean> {
+    return this.writes(async () => {
+      const dir = await this.writable(name);
+      const cur = (await this.load()).get(name)?.version;
+      if (cur === undefined) return false;
+      if (opts.baseVersion !== undefined && cur !== opts.baseVersion) throw conflict(name, cur, opts.baseVersion);
+      const path = join(dir, `${name}.json`);
+      // The script file this store wrote for it goes too; one a person named themselves stays.
+      let script: string | undefined;
+      try {
+        const raw = JSON.parse(await readFile(path, "utf8")) as { setup?: { script?: unknown } };
+        if (raw.setup?.script && typeof raw.setup.script === "object" && (raw.setup.script as { file?: unknown }).file === `${name}.setup.sh`) script = join(dir, `${name}.setup.sh`);
+      } catch {
+        // unreadable: the definition goes anyway
+      }
+      await rm(path);
+      if (script) await rm(script, { force: true });
+      return true;
+    });
+  }
+
+  saveDraft(name: string, raw: unknown): Promise<EnvironmentVersion> {
+    const spec = parseWrite(name, raw, `draft of environment ${name}`);
+    return this.writes(async () => {
+      const dir = await this.writable(name);
+      await mkdir(dir, { recursive: true });
+      // Drafts keep the script inline: one file, which promote turns into the directory form.
+      await atomicWrite(join(dir, `${name}.draft.json`), `${JSON.stringify(spec, null, 2)}\n`);
+      return contentVersion(spec);
+    });
+  }
+
+  async getDraft(name: string): Promise<EnvironmentVersion | undefined> {
+    const dir = await this.writable(name);
+    const path = join(dir, `${name}.draft.json`);
+    let raw: unknown;
+    try {
+      raw = JSON.parse(await readFile(path, "utf8"));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw invalid(`${path}: ${(err as Error).message}`);
+    }
+    return contentVersion(parseWrite(name, raw, path));
+  }
+
+  promote(name: string): Promise<EnvironmentVersion> {
+    return this.writes(async () => {
+      const draft = await this.getDraft(name);
+      if (!draft) throw new SandboxRouterError("not_found", `environment ${name} has no draft to promote (${name}.draft.json)`);
+      const dir = await this.writable(name);
+      await this.writeDefinition(dir, draft.spec);
+      await rm(join(dir, `${name}.draft.json`), { force: true });
+      return draft;
+    });
   }
 
   async list(): Promise<EnvironmentSummary[]> {

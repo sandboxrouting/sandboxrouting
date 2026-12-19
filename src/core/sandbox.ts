@@ -99,9 +99,14 @@ export class Sandbox implements SandboxHandle {
     return s.maskResult(await this.raw(command, masked));
   }
 
-  /** Runs a command as given, output unmasked: the router's own file fallbacks. */
-  private raw(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
-    return this.call(async () => this.adapter.exec(this.providerSandboxId, command, opts, await this.ctx()));
+  /**
+   * Runs a command as given, output unmasked: the router's own file fallbacks. On a provider that
+   * takes no variables at create, the create's variables go with every command (the command's own win).
+   */
+  private async raw(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
+    const replay = await this.router.execEnvFor(this.id, this.provider);
+    const withEnv = replay && Object.keys(replay).length ? { ...opts, env: { ...replay, ...opts.env } } : opts;
+    return this.call(async () => this.adapter.exec(this.providerSandboxId, command, withEnv, await this.ctx()));
   }
 
   private async readBytes(path: string): Promise<Uint8Array> {

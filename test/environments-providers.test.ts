@@ -129,6 +129,8 @@ describe("docs/environments-providers.json", () => {
       const via = obj(r["envAtCreate"])["adapter"];
       if (via === "env-file") expect(src, r.id).toMatch(/ENV_FILE|zprofile/);
       if (via === "dropped") expect(src, r.id).not.toMatch(/spec\.env\b/);
+      // …and is declared so, so the router replays the variables on every command instead.
+      expect(adapter.info.envAtCreate === false, `${r.id} envAtCreate`).toBe(via === "dropped");
     }
   });
 

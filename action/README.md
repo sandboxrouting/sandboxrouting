@@ -49,6 +49,7 @@ What happens:
 | `run` | required | Shell script, run with `sh -e` in `working-directory` |
 | `router-key` | `$SBR_TOKEN` | Router key (`sbrk_…`); keep it in a secret |
 | `router-url` | `https://mcp.sandboxrouting.com` | Your own router if you self-host (`sbr serve`, or back's hosted router) |
+| `environment` | | A named environment on the router (`name` or `name@version`): its image, network policy, repositories and setup script are applied before the script runs, and the inputs below merge over its defaults ([environments](https://github.com/sandboxrouting/sandboxrouting/blob/main/docs/environments.md); a self-hosted `sbr serve` today) |
 | `image` | | OCI image; only providers that run any image are eligible (on the hosted router today: Daytona and Koyeb; more are coming) |
 | `template` | | `provider=name` lines: provider-native templates |
 | `cpu`, `memory`, `timeout` | router defaults | vCPUs, MiB, lifetime in seconds |

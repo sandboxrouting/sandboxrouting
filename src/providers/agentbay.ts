@@ -88,6 +88,8 @@ function shellPayload(text: string): { stdout: string; stderr: string; exitCode?
 export const agentbayProvider = defineProvider({
   info: {
     id: "agentbay",
+    // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+    envAtCreate: false,
     name: "Alibaba Cloud AgentBay",
     homepage: "https://www.alibabacloud.com/product/agentbay",
     env: ["AGENTBAY_API_KEY"],

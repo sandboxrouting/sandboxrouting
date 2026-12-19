@@ -41,9 +41,9 @@ class Captured {
   }
 }
 
-async function world(inputs: Record<string, string>) {
+async function world(inputs: Record<string, string>, config: object = {}) {
   const p = localShellProvider({ id: "shell" });
-  const router = new SandboxRouter({ providers: [p], ledger: new MemoryLedger(), env: {}, config: { serverToken: "sbrk_test_key", providers: { shell: { freeTier: { kind: "unlimited" } } } } });
+  const router = new SandboxRouter({ providers: [p], ledger: new MemoryLedger(), env: {}, config: { serverToken: "sbrk_test_key", providers: { shell: { freeTier: { kind: "unlimited" } } }, ...config } });
   const server: Server = createServer(router).listen(0, "127.0.0.1");
   await new Promise((ok) => server.once("listening", ok));
   cleanup.push(() => new Promise((ok) => server.close(ok)));
@@ -115,6 +115,27 @@ describe("sandboxrouting/action", () => {
     expect(await runStep({ env: w.env, stdout: w.stdout, stderr: w.stderr })).toBe(1);
     expect(w.stdout.text).toContain("::error::input min-isolation");
     expect(w.p.created).toEqual([]);
+  });
+
+  it("makes the box from the environment input: its setup has run before the script", async () => {
+    const config = { environments: { definitions: { ci: { setup: { script: 'echo prepared > "$HOME/marker"' }, metadata: { team: "ci" } } } } };
+    const w = await world({ run: 'echo "marker=$(cat "$HOME/marker")"', environment: "ci", workspace: "none" }, config);
+    expect(await runStep({ env: w.env, stdout: w.stdout, stderr: w.stderr })).toBe(0);
+    expect(w.stdout.text).toContain("marker=prepared");
+    const view = await w.router.get((await readCommandFile(w.env["GITHUB_OUTPUT"]!))["sandbox-id"]!);
+    expect(view?.environment).toMatch(/^ci@[0-9a-f]{12}$/);
+    expect(view?.metadata).toMatchObject({ team: "ci", "github.run_id": "123" });
+  });
+
+  it("refuses a malformed environment input before creating anything, and the router refuses an unknown one", async () => {
+    const bad = await world({ run: "true", environment: "Not A Name" });
+    expect(await runStep({ env: bad.env, stdout: bad.stdout, stderr: bad.stderr })).toBe(1);
+    expect(bad.stdout.text).toContain("::error::input environment");
+    expect(bad.p.created).toEqual([]);
+    const unknown = await world({ run: "true", environment: "nope", workspace: "none" });
+    expect(await runStep({ env: unknown.env, stdout: unknown.stdout, stderr: unknown.stderr })).toBe(1);
+    expect(unknown.stdout.text).toContain('environment "nope" not found');
+    expect(unknown.p.created).toEqual([]);
   });
 
   it("post kills a box the main step left behind (a cancelled job), and leaves a kept one", async () => {

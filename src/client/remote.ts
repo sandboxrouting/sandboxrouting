@@ -11,10 +11,11 @@
 // may not be safe.
 
 import { randomUUID } from "node:crypto";
-import type { RouterApi, SandboxHandle } from "../core/api.js";
+import type { RouterApi, RouterEnvironmentsApi, SandboxHandle } from "../core/api.js";
+import type { EnvironmentSummary, EnvironmentVersion } from "../core/environments/types.js";
 import { NoProviderAvailableError, SandboxRouterError, type ErrorKind, type RouteAttempt } from "../core/errors.js";
 import type { Plan } from "../core/policy.js";
-import type { CreateOptions, ProviderStatus, SandboxView, StrategyInfo } from "../core/router.js";
+import type { CreateOptions, EnvironmentPlanReport, ProviderStatus, SandboxView, StrategyInfo } from "../core/router.js";
 import type { ExecOptions, ExecResult, FileInfo, SandboxSpec } from "../core/types.js";
 import { packageVersion } from "../version.js";
 import { authFromEnv, type Auth } from "./auth.js";
@@ -214,6 +215,41 @@ export class RemoteRouter implements RouterApi {
     // Not retried: a second move would copy from a box the first one already killed.
     const view = await this.json<SandboxView & { route?: RouteAttempt[] }>({ method: "POST", path: `/sandboxes/${encodeURIComponent(id)}/move`, body: opts, retry: "never" });
     return this.handle(view, view.route ?? [], false);
+  }
+
+  /**
+   * Named environments on the server: definitions, versions and per-provider plans. Writes need
+   * the server to take them (config `environments.restWrites`); a create names one with
+   * `create({ environment: "name" })`.
+   */
+  get environments(): RouterEnvironmentsApi {
+    const path = (name: string) => `/environments/${encodeURIComponent(name)}`;
+    return {
+      list: () => this.json<EnvironmentSummary[]>({ method: "GET", path: "/environments", retry: "safe" }),
+      get: async (ref) => {
+        const at = ref.indexOf("@");
+        const name = at < 0 ? ref : ref.slice(0, at);
+        const query = at < 0 ? "" : `?version=${encodeURIComponent(ref.slice(at + 1))}`;
+        try {
+          return await this.json<EnvironmentVersion>({ method: "GET", path: `${path(name)}${query}`, retry: "safe" });
+        } catch (err) {
+          if (err instanceof SandboxRouterError && err.kind === "not_found") return undefined;
+          throw err;
+        }
+      },
+      plan: (name, spec) => this.json<EnvironmentPlanReport>({ method: "POST", path: `${path(name)}/plan`, body: spec === undefined ? {} : { spec }, retry: "safe" }),
+      // Not retried: a retry of a save that landed would answer 409 against its own version.
+      save: (name, spec, opts) => this.json<EnvironmentVersion>({ method: "PUT", path: path(name), body: { spec, baseVersion: opts.baseVersion }, retry: "never" }),
+      delete: async (name, opts = {}) => {
+        try {
+          await this.request({ method: "DELETE", path: `${path(name)}${opts.baseVersion ? `?baseVersion=${encodeURIComponent(opts.baseVersion)}` : ""}`, retry: "safe" });
+          return true;
+        } catch (err) {
+          if (err instanceof SandboxRouterError && err.kind === "not_found") return false;
+          throw err;
+        }
+      },
+    };
   }
 
   /** Reconciles the server's ledger with its providers. */

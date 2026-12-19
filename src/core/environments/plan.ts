@@ -73,7 +73,8 @@ export function environmentPlan(spec: ResolvedSpec, adapter: ProviderAdapter, ct
     else if (vias[i] === "git" && network.mode === "none") problems.push(`repository ${r.url} is cloned in the box, which network "none" can't reach`);
   }
 
-  const plan: EnvironmentPlan = { start, network, setup, repos: reposFacet, env: { via: "create" } };
+  // A provider whose create takes no variables gets them from the router on every command.
+  const plan: EnvironmentPlan = { start, network, setup, repos: reposFacet, env: { via: info.envAtCreate === false ? "per-exec" : "create" } };
   if (problems.length) plan.problem = `${label}${problems[0]}`;
   return plan;
 }

@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { closeAll, fixture, memberSession, type Fixture } from "./helpers.js";
 import { PostgresEnvironmentStore, globMatch } from "../src/environments.js";
 import { specChanges, widening } from "../src/environment-diff.js";
-import { environmentHash, type EnvironmentSpec } from "../src/router.js";
+import { ENVIRONMENT_KEY, environmentHash, type EnvironmentSpec } from "../src/router.js";
+import { ENVIRONMENT_KEY as ROUTER_ENVIRONMENT_KEY } from "../src/hosted-router/from-router.js";
 import type { ApiError, CreatedKey, EnvironmentDeleted, EnvironmentEventsView, EnvironmentSaved, EnvironmentVersionsView, EnvironmentView, EnvironmentsView, KeysView } from "../src/api.js";
 
 afterEach(closeAll);
@@ -28,6 +29,10 @@ async function routerKey(f: Fixture, environments?: string[]) {
   expect(made.status).toBe(201);
   return made.body;
 }
+
+it("names the environment metadata key as the router does", () => {
+  expect(ENVIRONMENT_KEY).toBe(ROUTER_ENVIRONMENT_KEY);
+});
 
 describe("saving: compare-and-set on the current version", () => {
   it("creates at version 1 with the router's hash, refuses a stale base with how it stands, and counts on", async () => {

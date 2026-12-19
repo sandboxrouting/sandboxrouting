@@ -1139,7 +1139,7 @@ N providers" with a number we measured.
 | 2. Network, provider-enforced | not started |
 | 3. Network through the router's proxy | not started (shares brokered secrets phase 4) |
 | 4. Preparation | not started |
-| 5. Hosted and dashboard | not started |
+| 5. Hosted and dashboard | built (see below); build rows and the ledger mapping wait for phase 4 |
 | 6. The rest | not started |
 | 7. Hardening | not started |
 
@@ -1170,3 +1170,29 @@ Phase 1 core, as built (the recommended default of every decision in section 13;
 - Not yet: surfaces (CLI `sbr environment …`, REST routes, MCP tools), presets data, network
   enforcement (phases 2 and 3), preparation (phase 4), `git` clones with `auth`, archives from hosts
   other than GitHub, env replay per exec for the adapters that take no env at create.
+
+Phase 5, as built:
+
+- back migration 7: `environments` (one row per account and name: scope `account`/`member`, owner,
+  state, current version), `environment_versions` (immutable, `spec` jsonb, hash, `draft`/`published`;
+  a CHECK refuses any `secrets.*.value`), `environment_builds` (schema only, with the lease shape of
+  section 9.2; mapping it to the router's ledger is integration work for phase 4), `environment_events`
+  (the audit log, written in the same transaction), and `api_keys.environments`: the globs a router key
+  may create from (default `*`).
+- `back/src/environments.ts`: list, get (`name`, `name@n`, `name@<hash12>`), compare-and-set saves
+  under the account lock (409 with the current version), delete (versions kept), drafts and promote,
+  scopes, the router's zod schema and hash. `PostgresEnvironmentStore` is the hosted router's
+  `RouterOptions.environments`, read per call (published versions only, within the key's globs).
+  Hosted config refuses `environments.definitions`, `dir` and `restWrites`.
+- back REST: `GET /v1/environments[/:name[/versions|/events]]` (admin, router), `PUT`, `DELETE`,
+  `POST …/promote` (admin, permission `environments.manage`), `POST …/plan` (the account's router);
+  `?environment=` on `/v1/sandboxes` and `/v1/jobs`; `/v1/keys` takes and shows `environments`.
+- Hosted MCP: the router's own tools, plus `propose_environment_change` (saves a draft) when
+  `environments.mcp.mayPropose`.
+- Dashboard: Environments list, editor (every section, per-field errors, a save dialog with the diff
+  and what the save widens, 409 with what changed meanwhile), Compatibility (per provider and facet),
+  History (versions, diffs, drafts with Promote, activity); an Environment column and filter on
+  Sandboxes and Jobs; router keys' allow list on API keys.
+- Not yet: a 1Password item picker in the editor (references are typed), build history in the
+  dashboard (phase 4). Self-hosted routers that report must list `sandboxrouting.environment` in
+  `report.metadataKeys` for the Environment column to fill in.

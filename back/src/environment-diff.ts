@@ -1,7 +1,8 @@
 // What changed between two versions of an environment, and what the newer one allows that the
-// older one didn't (docs/environments-plan.md, section 11: widening is visible). Pure and without
-// imports, so the dashboard's save dialog shows the same summary back writes to environment_events
-// (the dashboard imports this file through the @sandboxrouting/back package).
+// older one didn't (docs/environments-plan.md, section 11: widening is visible). Pure, so the
+// dashboard's editor runs the same code back writes to environment_events: it imports this file
+// through the @sandboxrouting/back package (`@sandboxrouting/back/environment-diff`). It imports
+// nothing, so the browser bundle gets this file alone.
 //
 // Specs here are plain JSON as stored (EnvironmentSpec); fields this file doesn't know are diffed
 // but never called a widening.

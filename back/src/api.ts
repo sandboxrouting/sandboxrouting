@@ -338,6 +338,30 @@ export interface EnvironmentSaved {
   widens: string[];
 }
 
+/**
+ * POST /v1/environments/:name/plan: per provider, how each facet of the environment would be
+ * honoured, the first that rules it out (`plan.problem`), and why routing skips it (`skipped`), as
+ * `router.environments.plan` answers on the account's own router. `route` is the ranked plan.
+ */
+export interface EnvironmentPlanView {
+  name: string;
+  version: string;
+  hash: string;
+  providers: {
+    provider: string;
+    plan: {
+      start: { via: "prepared" | "template" | "image" | "default"; ref?: string };
+      network: { mode: "none" | "limited" | "open"; enforcement: "provider" | "router" | "advisory" | "none"; via?: string };
+      setup: { via: "prepared" | "on-create" | "none"; detached: boolean };
+      repos: { via: "archive" | "git" | "none" };
+      env: { via: "create" | "per-exec" };
+      problem?: string;
+    };
+    skipped?: string;
+  }[];
+  route: unknown;
+}
+
 /** DELETE /v1/environments/:name: its versions stay, for boxes and jobs made from them. */
 export interface EnvironmentDeleted {
   name: string;

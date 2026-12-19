@@ -275,6 +275,11 @@ export interface EnvironmentPlanContext {
   declared?: Record<string, DeclaredNetwork>;
   /** The router's network presets (`SandboxRouter.networkPresets`), for comparing policies that name them. Default the built-in table. */
   presets?: Record<string, NetworkPreset>;
+  /**
+   * By provider id: enforcements its latest network check failed for, still in force (checks.ts
+   * `networkCheckFailures`, from the ledger on read). The facet doesn't use a provider for them.
+   */
+  networkChecks?: Record<string, { enforcement: "provider" | "router"; at: string; row: string }[]>;
 }
 
 /** Where boxes reach the router's forward proxy: what a lock to it allows. */

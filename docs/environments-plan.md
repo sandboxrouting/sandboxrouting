@@ -939,10 +939,11 @@ configured):
 | Variables present, brokered placeholders present, injected values only where asked | as planned |
 | `ready` | passes; times reported |
 
-Results become marks with a `checked` date, like the runner-host audit's rows: a provider that fails
+Results are recorded with a `checked` date, like the runner-host audit's rows: a provider that fails
 a security check is downgraded for that facet (its network enforcement becomes `none`) until a check
 passes again, and `sbr route` says why. The hosted router runs the check on a schedule for its 10
-catalog providers. `--json` gives the rows for `docs/environments-providers.md`.
+catalog providers. `--json` gives the rows for `docs/environments-providers.md`. (As built: records
+in their own ledger section rather than marks, see section 17, "Scheduled checks".)
 
 ## 13. Decisions to make
 
@@ -1140,7 +1141,7 @@ N providers" with a number we measured.
 | 3. Network through the router's proxy | built: the broker's forward proxy and CA, the router's lock-and-grant path, seven more B adapters (mocked wire), real Docker e2e; hosted stays gateway-only (Cloud Run); live cloud runs not yet done |
 | 4. Preparation | built: docker for real, the other adapters against mocked wire or SDK; live cloud builds not yet run |
 | 5. Hosted and dashboard | built (see below); build rows and the ledger mapping came with phase 6 |
-| 6. The rest | built (see below): promote over REST, hosted builds, MCP build tools and `check_environment`, live network switching, the OCI image tier, repository import; scheduled checks on the hosted catalog not started |
+| 6. The rest | built (see below): promote over REST, hosted builds, MCP build tools and `check_environment`, live network switching, the OCI image tier, repository import, recorded and scheduled checks (local and hosted) |
 | 7. Hardening | not started |
 
 Phase 1 core, as built (the recommended default of every decision in section 13; decision 6 ships as
@@ -1357,5 +1358,60 @@ Phase 6, as built:
 - Tests: `test/environments-switch-network.test.ts` (fake providers and real Docker),
   `test/environments-image.test.ts` (real Docker, a local image), `test/environments-drafts-builds.test.ts`,
   `back/test/hosted-builds.test.ts` (PGlite, fake adapters), `dashboard/test/environment-import.test.ts`.
-- Not yet: scheduled checks on the hosted catalog; pushing to a registry tested only by its code
-  path (no registry in the test environment); live network switching tested on docker only.
+- Not yet: pushing to a registry tested only by its code path (no registry in the test environment);
+  live network switching tested on docker only.
+
+Scheduled checks, as built (closing section 12's last paragraph):
+
+- Where results live: `LedgerData.environmentChecks`, keyed `<provider>/<facet>/<environment>`, one
+  `CheckRecord` each (`checks.ts`): `checkedAt`, `result` pass/fail/skip, the failing rows (check,
+  target, expect, detail cut to 300 characters; at most 10; never a value: the check reports only
+  "present", "a different value" or "not a placeholder"), the environment's version and hash, and
+  for `network` the enforcement and mode the box had. Facets: `start` (every run, also a box that
+  wasn't made or was refused), `network` (blocked, bypass, iptables, none, setup), `reach` (allow)
+  and `secrets` (placeholders). Not a mark: a mark is a refusal in force until its `until`; a check
+  result has no end of its own (whether it counts depends on config `maxAgeDays` and the next run),
+  so storing an `until` would store a verdict config could make stale. A record is replaced only by
+  a newer one; records older than 180 days (or twice `maxAgeDays`) go at the next write. The hosted
+  ledger keeps them in its JSON (no migration).
+- The downgrade, derived on read (`networkCheckFailures` → `EnvironmentPlanContext.networkChecks`,
+  filled in `routing/candidates.ts`, `planEnvironment` and `switchNetwork`): per enforcement
+  (`provider`, `router`), the provider's latest pass-or-fail network record across environments; a
+  fail within `environments.checks.maxAgeDays` (default 30) rules that enforcement out in
+  `networkFacet`. A failed `provider` check also rules out a lock to the router's proxy (unless
+  declared `egress-to-proxy`); a failed `router` check rules out the proxy paths (Docker's own proxy
+  included). `limited`/`none` skip with "its last network check failed on <date>: <row>"; `open` and
+  `advisory` are unaffected. `environments.plan` gives each provider's `lastCheck` (`checkedAt`,
+  `environment`, `network`, `downgraded`); `sbr environment plan --explain` and `sbr route -E <name>
+  --explain` show a CHECKED column. `reach` and `secrets` are recorded only: the secret-protection
+  plan (`secrets/bindings.ts`) doesn't read them yet.
+- The check's boxes (`BoxPurpose.check`, `router.createForCheck`): planned with recorded results left
+  out (`PolicyInput.ignoreChecks`), so a downgraded provider can be checked again; labelled
+  `sandboxrouting.purpose=check`; one live check box per provider, guarded in the reservation write
+  (a second gets "a check is already running on <p>"); no lazy build; a 30-minute life unless the
+  environment or request says otherwise; killed on every path. `check` records each provider's
+  result as it finishes (`record: false`, CLI `--no-record`, doesn't).
+- Scheduling: config `environments.checks.schedule: [{environment, providers?, everyHours}]`;
+  `router.environments.runScheduledChecks({budgetMs, maxProviders, check?})`: due when the
+  environment's newest record on the provider is older than `everyHours` (or there is none),
+  re-checked on fresh data before each run; providers default to the plan with recorded results left
+  out; most overdue first, one at a time; none starts past the budget or the cap (`deferred`); an
+  unknown environment is an `errors` entry. `sbr serve` calls it every 10 minutes (budget 10 minutes)
+  when a schedule is configured. A version change doesn't make a check due by itself.
+- Hosted: `POST /internal/checks` (the sweep token): active accounts whose stored config has a
+  schedule, `checksPerAccount` (default 2) each, none past `checkBudgetMs` (default 20 minutes);
+  `{accounts, ran, passed, failed, deferred, errors}`. Cloud Scheduler job beside the sweep's
+  (README, hosted router); the compose `sweep` profile calls it hourly. `checkHostedConfig` takes
+  `environments.checks` but refuses `everyHours` < 6, providers outside the catalog and more than 10
+  entries.
+- Surfaces: SDK `environments.checks()`/`runScheduledChecks()`; CLI `sbr environment checks
+  [--provider]`; REST `GET /v1/environments/checks[?provider=&environment=]` (not stable, also on the
+  hosted router); the dashboard's Compatibility tab has a read-only **Last check** column from the
+  plan back already serves (no new back route).
+- Tests: `test/environments-checks.test.ts` (records, the downgrade and its expiry and upgrade, the
+  facet per enforcement, the one-box guard, kills, scheduling due-ness and budget, REST, hosted
+  config), `test/environments-checks-docker.test.ts` (a scheduled run on real Docker),
+  `back/test/hosted-checks.test.ts` (PGlite, fake adapters: a leaky provider downgraded for that
+  account only), `dashboard/test/environment-checks.test.ts`.
+- Not yet: the secret-protection downgrade from a failed `secrets` facet; checks over a remote
+  router (`SBR_ROUTER_URL`) from the CLI; live scheduled runs on the hosted catalog's providers.

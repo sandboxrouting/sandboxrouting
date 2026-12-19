@@ -11,6 +11,7 @@ import { pullPaths, pushDir } from "./client/transfer.js";
 import { withRunMetadata } from "./client/github.js";
 import { ENVIRONMENT_HELP, environmentCommand } from "./cli-environment.js";
 import { strategyNameFor } from "./core/config.js";
+import { rowText } from "./core/environments/checks.js";
 import { NoProviderAvailableError, SandboxRouterError, classify } from "./core/errors.js";
 import { checkJobSpec } from "./core/jobs/state.js";
 import type { JobManagerApi, JobRunOptions, JobSpec, JobView, RunnerEvent, StepSpec } from "./core/jobs/types.js";
@@ -25,6 +26,8 @@ Usage:
   sbr strategies                     routing strategies; * marks the configured one
   sbr route [spec flags]             which provider a new sandbox would go to, and why
   sbr route --compare [spec flags]   the plan under every strategy
+  sbr route -E <name> --explain      every facet of every provider for an environment, and each
+                                     provider's last recorded check
   sbr create [spec flags]            create a sandbox; prints its id
   sbr run [spec flags] -- <command>  create, run one command, kill (exit code passes through)
   sbr exec <id> [--env K=V] -- <cmd> run a command in a sandbox
@@ -61,10 +64,14 @@ Usage:
                                      detached process that lives --hold s (default 90), outbound
                                      HTTPS (default https://example.com), files, a 6 h 15 min life.
                                      docs/runner-hosts.md
-  sbr environment check <ref> [--provider <id>]... [--json]
+  sbr environment check <ref> [--provider <id>]... [--json] [--no-record]
                                      make a box from the environment on each provider and probe it:
                                      allowed destinations reachable, others blocked (also after root
-                                     flushes the firewall), variables present. docs/environments.md
+                                     flushes the firewall), variables present. docs/environments.md.
+                                     Recorded: a failed network check downgrades the provider in
+                                     routing until a check passes (--no-record: don't record)
+  sbr environment checks [--provider <id>] [--json]
+                                     the latest recorded check per provider and facet
   sbr sweep                          reconcile with providers (close what's gone) and reap boxes
                                      left behind by jobs
   sbr reset <provider>               clear quota/rate-limit/auth marks on a provider
@@ -160,6 +167,7 @@ const { values, positionals } = parseOrExit(() => parseArgs({
     "proxy-url": { type: "string" },
     "ca-dir": { type: "string" },
     "no-forward-proxy": { type: "boolean" },
+    "no-record": { type: "boolean" },
     needs: { type: "string", multiple: true },
     strategy: { type: "string" },
     "min-isolation": { type: "string" },
@@ -312,6 +320,7 @@ async function main(router: RouterApi): Promise<number> {
   // Preparation, ahead of the environment command's other subcommands.
   if (cmd === "environment" && (a1 === "prepare" || a1 === "builds")) return environmentBuilds(localOnly(router, `environment ${a1}`), a1, need(a2, "environment"));
   if (cmd === "environment" && a1 === "check") return environmentCheck(localOnly(router, "environment check"), need(a2, "environment"));
+  if (cmd === "environment" && a1 === "checks") return environmentChecks(localOnly(router, "environment checks"));
   switch (cmd) {
     case "providers": {
       const status = await router.status({ refreshUsage: values.refresh });
@@ -337,6 +346,11 @@ async function main(router: RouterApi): Promise<number> {
     }
     case "route": {
       const s = spec();
+      // With an environment, --explain is the environment's plan: every facet of every provider, and its last check.
+      if (values.explain && typeof s.environment === "string" && s.environment) {
+        const rest: Record<string, unknown> = Object.fromEntries(Object.entries(s).filter(([k, v]) => v !== undefined && k !== "environment" && k !== "metadata"));
+        return environmentCommand(router, ["plan", s.environment], { json: values.json, explain: true }, { out, err: (line) => console.error(line) }, () => rest);
+      }
       if (values.compare) {
         // Planning once under the request's own strategy also refuses one that doesn't exist.
         const mine = (await router.plan(s)).strategy;
@@ -603,6 +617,23 @@ async function main(router: RouterApi): Promise<number> {
           .finally(() => (building = false));
       }, 30_000);
       builds.unref();
+      // Scheduled checks (config environments.checks.schedule): due ones every 10 minutes, one
+      // pass at a time, none starting after 10 minutes into a pass.
+      if (local.config.environments.checks.schedule.length) {
+        let checking = false;
+        const checks = setInterval(() => {
+          if (checking) return;
+          checking = true;
+          void local.environments
+            .runScheduledChecks({ budgetMs: 10 * 60_000 })
+            .then((r) => {
+              if (r.ran.length || r.errors.length) console.error(`[sbr] scheduled checks: ${r.passed} passed, ${r.failed} failed, ${r.deferred} deferred${r.errors.length ? `; ${r.errors.map((e) => `${e.environment}: ${e.error}`).join("; ")}` : ""}`);
+            })
+            .catch((e) => console.error(`[sbr] scheduled checks: ${(e as Error).message}`))
+            .finally(() => (checking = false));
+        }, 10 * 60_000);
+        checks.unref();
+      }
       await new Promise(() => undefined);
       return 0;
     }
@@ -645,7 +676,7 @@ async function main(router: RouterApi): Promise<number> {
 // ------------------------------------------------------------------ environment check
 
 async function environmentCheck(router: SandboxRouter, ref: string): Promise<number> {
-  const report = await router.environments.check(ref, { providers: values.provider });
+  const report = await router.environments.check(ref, { providers: values.provider, record: !values["no-record"] });
   if (values.json) return out(report), report.failed ? 1 : 0;
   out(`environment ${report.name}@${report.version}: ${report.passed} passed, ${report.failed} failed`);
   for (const p of report.providers) {
@@ -654,6 +685,24 @@ async function environmentCheck(router: SandboxRouter, ref: string): Promise<num
     if (p.rows.length) out(table([["CHECK", "TARGET", "EXPECT", "RESULT", "DETAIL"], ...p.rows.map((r) => [r.check, r.target ?? "", r.expect, r.result, r.detail ?? ""])]));
   }
   return report.failed || report.providers.some((p) => p.status === "failed") ? 1 : 0;
+}
+
+async function environmentChecks(router: SandboxRouter): Promise<number> {
+  const provider = values.provider?.[0];
+  const list = await router.environments.checks(provider ? { provider } : {});
+  if (values.json) return out(list), 0;
+  if (!list.length) return out(`no recorded checks${provider ? ` on ${provider}` : ""} (run sbr environment check <name>)`), 0;
+  const maxAgeDays = router.config.environments.checks.maxAgeDays;
+  const now = router.now();
+  const rows = [["PROVIDER", "FACET", "RESULT", "CHECKED", "ENVIRONMENT", "NOTE"]];
+  for (const r of list) {
+    const old = now - Date.parse(r.checkedAt) > maxAgeDays * 86_400_000;
+    const what = r.facet === "network" && r.enforcement ? `${r.mode ?? ""} (${r.enforcement})` : "";
+    const note = [what, r.reason ?? "", r.failed?.[0] ? rowText(r.failed[0]) : "", old ? `older than ${maxAgeDays} days: ignored` : ""].filter(Boolean).join(" · ");
+    rows.push([r.provider, r.facet, r.result, at(r.checkedAt), `${r.environment}@${r.version}`, note]);
+  }
+  out(table(rows));
+  return 0;
 }
 
 // ------------------------------------------------------------------ jobs

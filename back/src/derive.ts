@@ -208,6 +208,7 @@ export function ledgerFor(p: WireProvider, recs: SandboxRecord[], marks: Provide
     health: { [p.id]: health },
     jobs: {},
     environmentBuilds: {},
+    environmentChecks: {},
   };
 }
 

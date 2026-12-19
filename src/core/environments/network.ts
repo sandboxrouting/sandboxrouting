@@ -9,11 +9,15 @@
 //   advisory  proxy variables only; only when the policy says `minEnforcement: "advisory"`
 //
 // `none` needs the provider's deny-all (or an operator's declaration). `open` needs nothing, except
-// a deny list, which needs the provider's. Pure.
+// a deny list, which needs the provider's. A provider whose latest network check failed for an
+// enforcement (`EnvironmentPlanContext.networkChecks`, derived from the ledger on read) isn't used
+// for it: a failed `provider` check rules out its own egress control, and with it a lock to the
+// router's proxy (the same control); a failed `router` check rules out the proxy paths. Pure.
 
 import type { ProviderAdapter } from "../types.js";
 import { compileNetwork, sameNetwork } from "./compile.js";
 import { egressProblem } from "./egress.js";
+import { failureText } from "./checks.js";
 import { narrows } from "./merge.js";
 import { NETWORK_ENFORCEMENT_STRENGTH, type CompiledNetwork, type EnvironmentPlanContext, type NetworkEnforcement, type NetworkPlan, type NetworkPolicy, type ProxyEndpoint } from "./types.js";
 
@@ -159,14 +163,22 @@ function facetFor(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, c
   const min = policy.minEnforcement ?? DEFAULT_MIN_ENFORCEMENT;
   const declared = ctx.declared?.[id];
   const label = `network "${mode}"`;
+  const failures = ctx.networkChecks?.[id] ?? [];
+  const failedFor = (e: NetworkEnforcement) => failures.find((f) => f.enforcement === e);
 
   if (declared === "none") {
+    const f = failedFor("provider");
+    if (f && n.mode === "none") return { problem: `${label}: ${failureText(f)}` };
     if (n.mode === "none") return { plan: { mode, enforcement: "provider", via: `declared (providers.${id}.network.declared)` }, path: "native" };
     return { problem: `${label}: ${id} is declared with no egress at all (providers.${id}.network.declared), which would break it` };
   }
 
   const native = proxyOnly ? { problem: `${id} can't carry both the setup and the runtime network itself` } : nativePlan(n, adapter);
   if (!("problem" in native)) {
+    // Its own control (or Docker's proxy) failed its last check: no fallback either, the router's
+    // proxy would rely on the same control (or is the same enforcement).
+    const f = failedFor(native.enforcement);
+    if (f) return { problem: `${label}: ${failureText(f)}` };
     if (n.mode === "limited" && NETWORK_ENFORCEMENT_STRENGTH[native.enforcement] < NETWORK_ENFORCEMENT_STRENGTH[min]) {
       return { problem: `${label}: ${id} enforces it through ${native.via} (${native.enforcement}), weaker than minEnforcement "${min}"` };
     }
@@ -188,6 +200,9 @@ function facetFor(policy: NetworkPolicy | undefined, adapter: ProviderAdapter, c
     } else canLock = couldLock(adapter);
   } else if (!canLock) canLock = couldLock(adapter);
   if (proxy.available && canLock && NETWORK_ENFORCEMENT_STRENGTH.router >= NETWORK_ENFORCEMENT_STRENGTH[min]) {
+    // A lock to the proxy is the provider's own egress control (unless an operator set it up).
+    const f = failedFor("router") ?? (declared === "egress-to-proxy" ? undefined : failedFor("provider"));
+    if (f) return { problem: `${label}: ${failureText(f)}` };
     return { plan: { mode, enforcement: "router", via: declared === "egress-to-proxy" ? "the router's proxy (declared)" : "the router's proxy" }, path: "proxy", ...(lock ? { lock } : {}) };
   }
   if (proxy.available && min === "advisory" && n.mode === "limited") return { plan: { mode, enforcement: "advisory", via: "proxy variables only" }, path: "advisory" };

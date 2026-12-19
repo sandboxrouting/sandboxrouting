@@ -29,6 +29,8 @@ export {
   type EnvironmentsApi,
   type EnvironmentPlanReport,
   type PrepareReport,
+  type ScheduledChecksOptions,
+  type ScheduledChecksReport,
   PURPOSE_KEY,
 } from "./core/router.js";
 export type * from "./core/environments/types.js";
@@ -55,6 +57,20 @@ export { compileNetwork, entryText, sameNetwork, METADATA_ENDPOINTS } from "./co
 export { egressProblem, locksEgress } from "./core/environments/egress.js";
 export { NETWORK_PRESETS, expandPresets, presetTable, type NetworkPreset } from "./core/environments/presets.js";
 export { checkEnvironment, type CheckOptions, type CheckRow, type CheckResult, type ProviderCheck, type EnvironmentCheckReport } from "./core/environments/check.js";
+export {
+  checkDue,
+  checkKey,
+  checkRecords,
+  latestChecks,
+  networkCheckFailures,
+  recordCheck,
+  type CheckFacet,
+  type CheckRecord,
+  type CheckScheduleEntry,
+  type FailedRow,
+  type LastCheck,
+  type NetworkCheckFailure,
+} from "./core/environments/checks.js";
 export { environmentSourceSchema, environmentStoredSchema, networkPolicySchema, ENVIRONMENT_NAME } from "./core/environments/schema.js";
 export { parseNetworkEntry, covers, type NetworkEntry } from "./core/environments/entries.js";
 export { BringUpError, fetchRepoArchive, type BringUpTransport, type BringUpOutcome, type BringUpNetwork } from "./core/environments/bringup.js";

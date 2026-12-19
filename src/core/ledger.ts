@@ -12,6 +12,7 @@ import type { ErrorKind } from "./errors.js";
 import type { JobRecord } from "./jobs/types.js";
 import { validateJob } from "./jobs/state.js";
 import { validateBuild, type BuildRecord } from "./environments/builds.js";
+import type { CheckRecord } from "./environments/checks.js";
 
 export type MarkKind = "quota" | "rate_limit" | "auth";
 
@@ -73,9 +74,15 @@ export interface LedgerData {
    * Lifecycle in environments/builds.ts.
    */
   environmentBuilds: Record<string, BuildRecord>;
+  /**
+   * What `sbr environment check` found, by `<provider>/<facet>/<environment>`: the latest run's
+   * record each. Routing derives downgrades and schedules derive due checks from them on read
+   * (environments/checks.ts).
+   */
+  environmentChecks: Record<string, CheckRecord>;
 }
 
-export const emptyLedger = (): LedgerData => ({ version: 1, sandboxes: {}, marks: [], archivedUsd: {}, health: {}, jobs: {}, environmentBuilds: {} });
+export const emptyLedger = (): LedgerData => ({ version: 1, sandboxes: {}, marks: [], archivedUsd: {}, health: {}, jobs: {}, environmentBuilds: {}, environmentChecks: {} });
 
 export interface Ledger {
   read(): Promise<LedgerData>;
@@ -133,6 +140,7 @@ export class FileLedger implements Ledger {
     data.health ??= {};
     data.jobs ??= {};
     data.environmentBuilds ??= {};
+    data.environmentChecks ??= {};
     for (const rec of Object.values(data.sandboxes)) {
       const problem = validateRecord(rec);
       if (problem) throw new Error(`${this.path}: sandbox ${rec.id}: ${problem}`);

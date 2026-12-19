@@ -28,6 +28,7 @@ import { environmentPlan, needsEnvironmentPlan } from "../environments/plan.js";
 import { networkLeavesBox } from "../environments/network.js";
 import { locksEgress } from "../environments/egress.js";
 import { measuredSetupMs, preparedBuild } from "../environments/builds.js";
+import { checkContext } from "../environments/checks.js";
 import type { Billing, Candidate, PolicyInput, Skip } from "./types.js";
 
 const HOUR = 3_600_000;
@@ -165,7 +166,9 @@ function assess(input: PolicyInput, adapter: ProviderAdapter, budget: Budget | u
     prepared = build !== undefined;
     // The environment's facets (start, network, setup, repos), on the merged spec.
     const caps = input.environmentCaps ?? (input.secretCaps ? { secretCaps: input.secretCaps } : {});
-    const ep = environmentPlan(spec, adapter, { ...caps, ...(build?.ref ? { prepared: build.ref } : {}) });
+    // A failed network check (still within environments.checks.maxAgeDays) rules out the enforcement it failed for.
+    const checks = input.ignoreChecks ? undefined : checkContext(data, id, now, config.environments.checks.maxAgeDays);
+    const ep = environmentPlan(spec, adapter, { ...caps, ...checks, ...(build?.ref ? { prepared: build.ref } : {}) });
     if (ep.problem) return { reason: ep.problem };
     setupMs = prepared || spec.environment?.setup?.script === undefined ? 0 : measuredSetupMs(data, spec.environment.name, id);
   }

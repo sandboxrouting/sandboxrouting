@@ -358,6 +358,11 @@ export interface EnvironmentPlanView {
       problem?: string;
     };
     skipped?: string;
+    /**
+     * The provider's latest recorded `sbr environment check` (any environment): when, its network
+     * result, and, while a failed network check downgrades it in routing, why.
+     */
+    lastCheck?: { checkedAt: string; environment: string; network?: "pass" | "fail" | "skip"; downgraded?: string };
   }[];
   route: unknown;
 }

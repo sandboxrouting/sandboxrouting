@@ -73,8 +73,8 @@ describe("sbr environment, local", () => {
     expect(plan.code).toBe(1);
     expect(plan.stdout).toContain(`environment ${v1} · strategy free-first`);
     expect(plan.stdout).toContain("no provider can make this environment");
-    expect(explain.stdout).toMatch(/PROVIDER\s+START\s+NETWORK\s+SETUP\s+REPOS\s+ENV\s+VERDICT/);
-    expect(explain.stdout).toMatch(/\nexedev\s+.*per-exec\s+skip: /);
+    expect(explain.stdout).toMatch(/PROVIDER\s+START\s+NETWORK\s+SETUP\s+REPOS\s+ENV\s+CHECKED\s+VERDICT/);
+    expect(explain.stdout).toMatch(/\nexedev\s+.*per-exec\s+never\s+skip: /);
 
     // $EDITOR edits the file; the edit is checked, saved, and what it widens is printed.
     const editor = { ...process.env, EDITOR: `sed -i 's/api.openai.com/api.anthropic.com/'` };
@@ -127,6 +127,13 @@ describe("sbr environment, local", () => {
     expect(known.stdout).toContain("no provider can take this request");
     expect((await sbr("create", "-E", "nope")).stderr).toContain('environment "nope" not found');
     expect((await sbr("environment", "frobnicate")).code).toBe(2);
+  });
+
+  it("route --explain and environment checks: each provider's last check (none recorded here)", async () => {
+    const [routeExplain, checks] = await Promise.all([sbr("route", "-E", "from-config", "--explain"), sbr("environment", "checks")]);
+    expect(routeExplain.stdout).toMatch(/PROVIDER\s+START\s+NETWORK\s+SETUP\s+REPOS\s+ENV\s+CHECKED\s+VERDICT/);
+    expect(routeExplain.stdout).toMatch(/\nexedev\s+.*never\s+skip: /);
+    expect(checks.stdout.trim()).toBe("no recorded checks (run sbr environment check <name>)");
   });
 });
 

@@ -48,6 +48,9 @@
 //   POST   /v1/environments/{name}/promote   {draft?} → 200 {name, version, hash, spec, was, widens}: the draft made current
 //                                            (draft: its hash, the one reviewed; 409 {current} when replaced since)
 //                                            (PUT, DELETE and promote only with config environments.restWrites; else 405)
+//   GET    /v1/environments/checks[?provider=&environment=]
+//                                            the latest recorded `sbr environment check` result per provider and
+//                                            facet (not stable yet; shadows GET of an environment named "checks")
 //   GET    /v1/environments/{ref}/builds     the environment's prepared builds (not stable yet)
 //   POST   /v1/environments/{ref}/prepare    {providers?, wait?} → 202 and the report (builds queued); wait: 200
 //                                            once they have run (not stable yet)
@@ -340,6 +343,12 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
       return send(res, 200, { sandboxes, jobs: await jobs().sweep({ resumeOrphans: true }) });
     }
 
+    // Recorded check results (docs/environments.md, "Checking it"): not part of the stable contract yet.
+    if (resource === "environments" && id === "checks" && !sub && method === "GET") {
+      const provider = url.searchParams.get("provider");
+      const environment = url.searchParams.get("environment");
+      return send(res, 200, await router.environments.checks({ ...(provider ? { provider } : {}), ...(environment ? { environment } : {}) }));
+    }
     // Preparation (docs/environments.md): not part of the stable contract yet.
     if (resource === "environments" && id && !subsub && (sub === "builds" || sub === "prepare")) {
       if (sub === "builds" && method === "GET") return send(res, 200, await router.environments.builds(id));

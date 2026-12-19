@@ -15,6 +15,7 @@ import { diffEnvironments, widenings, type FieldChange } from "./core/environmen
 import { FileEnvironmentStore, loadEnvironment } from "./core/environments/store.js";
 import { importFromRepo } from "./core/environments/import.js";
 import type { EnvironmentPlan, EnvironmentSpec } from "./core/environments/types.js";
+import type { LastCheck } from "./core/environments/checks.js";
 
 export const ENVIRONMENT_HELP = `Environments (docs/environments.md), alias sbr environments:
   sbr environment list               every environment and its current version
@@ -33,7 +34,8 @@ export const ENVIRONMENT_HELP = `Environments (docs/environments.md), alias sbr 
                                      what changed between two versions (or two environments)
   sbr environment plan <name> [--explain] [spec flags]
                                      which providers can make it, and how; --explain: every facet
-                                     of every provider (same as sbr route --environment)
+                                     of every provider and its last check (same as
+                                     sbr route --environment <name> --explain)
   sbr environment delete <name>      remove its definition (boxes made from it keep their version)
   sbr environment promote <name>     make a proposed draft (<name>.draft.json, from an MCP client's
                                      propose_environment_change) its definition; shows what it widens
@@ -79,6 +81,12 @@ function defaultEditor(path: string): number {
   // A shell, so EDITOR="code --wait" works.
   const r = spawnSync(`${editor} '${path.replace(/'/g, `'\\''`)}'`, { shell: true, stdio: "inherit" });
   return r.status ?? 1;
+}
+
+/** A provider's last recorded check, for the CHECKED column: its date, the network facet's result, and a downgrade. */
+function checkedText(c: LastCheck | undefined): string {
+  if (!c) return "never";
+  return `${c.checkedAt.slice(0, 10)}${c.network ? ` network ${c.network}` : ""}${c.downgraded ? " (downgraded)" : ""}`;
 }
 
 function table(rows: string[][]): string {
@@ -149,12 +157,12 @@ export async function environmentCommand(router: RouterApi, args: string[], flag
       if (flags.json) return io.out(r), 0;
       io.out(`environment ${r.name}@${r.version} · strategy ${r.route.strategy}`);
       if (flags.explain) {
-        const rows = [["PROVIDER", "START", "NETWORK", "SETUP", "REPOS", "ENV", "VERDICT"]];
+        const rows = [["PROVIDER", "START", "NETWORK", "SETUP", "REPOS", "ENV", "CHECKED", "VERDICT"]];
         const order = new Map(r.route.ordered.map((e, i) => [e.provider, i + 1]));
         const sorted = [...r.providers].sort((x, y) => (order.get(x.provider) ?? 1e9) - (order.get(y.provider) ?? 1e9) || x.provider.localeCompare(y.provider));
         for (const p of sorted) {
           const n = order.get(p.provider);
-          rows.push([p.provider, ...facets(p.plan), n !== undefined ? `#${n}` : `skip: ${p.skipped ?? p.plan.problem ?? "?"}`]);
+          rows.push([p.provider, ...facets(p.plan), checkedText(p.lastCheck), n !== undefined ? `#${n}` : `skip: ${p.skipped ?? p.plan.problem ?? "?"}`]);
         }
         io.out(table(rows));
       } else {

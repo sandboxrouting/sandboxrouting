@@ -133,6 +133,8 @@ var RemoteRouter = class {
   attempts;
   retryDelayMs;
   env;
+  /** Sandboxes whose `warnings` this process has already said as a process warning. */
+  warned = /* @__PURE__ */ new Set();
   constructor(opts = {}) {
     const env = opts.env ?? process.env;
     const url = opts.url ?? env["SBR_ROUTER_URL"];
@@ -223,7 +225,15 @@ var RemoteRouter = class {
     const view = await this.get(id);
     if (!view) throw new SandboxRouterError("not_found", `no sandbox ${id}`);
     if (!view.providerSandboxId) throw new SandboxRouterError(view.state === "creating" ? "invalid" : "not_found", `${id} ${view.state === "creating" ? "is still being created" : `never started (${view.state})`}`);
-    return this.handle(view, [], false);
+    const sbx = this.handle(view, [], false);
+    if (Array.isArray(view.warnings)) {
+      sbx.warnings.push(...view.warnings.filter((w) => typeof w === "string"));
+      if (sbx.warnings.length && !this.warned.has(view.id)) {
+        this.warned.add(view.id);
+        for (const w of sbx.warnings) process.emitWarning(`sandboxrouting: ${view.id}: ${w}`);
+      }
+    }
+    return sbx;
   }
   async get(id) {
     try {
@@ -293,7 +303,21 @@ var RemoteRouter = class {
         }
       },
       // Not retried: a retry of a promote that landed would find no draft (404).
-      promote: (name, opts = {}) => this.json({ method: "POST", path: `${path(name)}/promote`, body: opts.draft === void 0 ? {} : { draft: opts.draft }, retry: "never" })
+      promote: (name, opts = {}) => this.json({ method: "POST", path: `${path(name)}/promote`, body: opts.draft === void 0 ? {} : { draft: opts.draft }, retry: "never" }),
+      // Not retried: each try makes a box per provider, and the server refuses a second check box on a provider while one lives.
+      check: (ref, opts = {}) => this.json({
+        method: "POST",
+        path: `${path(ref)}/check`,
+        body: { ...opts.providers?.length ? { providers: opts.providers } : {}, ...opts.record === false ? { record: false } : {} },
+        retry: "never"
+      }),
+      checks: (opts = {}) => {
+        const q = new URLSearchParams();
+        if (opts.provider) q.set("provider", opts.provider);
+        if (opts.environment) q.set("environment", opts.environment);
+        const query = q.toString();
+        return this.json({ method: "GET", path: `/environments/checks${query ? `?${query}` : ""}`, retry: "safe" });
+      }
     };
   }
   /** Reconciles the server's ledger with its providers. */
@@ -329,6 +353,8 @@ var RemoteSandbox = class {
   reused;
   commands;
   files;
+  /** What the server's `connect` found wrong with the box (the sandbox object's `warnings`); empty otherwise. */
+  warnings = [];
   get base() {
     return `/sandboxes/${encodeURIComponent(this.id)}`;
   }

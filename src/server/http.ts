@@ -54,6 +54,13 @@
 //   GET    /v1/environments/{ref}/builds     the environment's prepared builds (not stable yet)
 //   POST   /v1/environments/{ref}/prepare    {providers?, wait?} → 202 and the report (builds queued); wait: 200
 //                                            once they have run (not stable yet)
+//   POST   /v1/environments/{ref}/check      {providers?, record?} → 200 the check's report (`sbr environment check`):
+//                                            a box per provider, probed, killed, each result recorded unless
+//                                            record: false. Only with config environments.restWrites, else 405
+//                                            (it makes boxes and writes results routing reads); not stable yet
+//
+// An answer about one sandbox the server reached (GET /v1/sandboxes/{id}, timeout, pause, resume)
+// carries `warnings` when `connect` found something wrong that doesn't stop the box working.
 
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
@@ -172,6 +179,11 @@ function metadataFilter(params: URLSearchParams): Record<string, string> | "none
     filter.set(key, value);
   }
   return filter.size ? Object.fromEntries(filter) : undefined;
+}
+
+/** A sandbox object with `warnings` when there are any (docs/rest.md: optional, never empty). */
+function withWarnings<T extends object>(view: T | undefined, warnings: string[]): T | undefined {
+  return view && warnings.length ? { ...view, warnings } : view;
 }
 
 /** The Idempotency-Key header, if the request sent one. */
@@ -360,6 +372,19 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
         return send(res, wait ? 200 : 202, report);
       }
     }
+    // Checking (docs/environments.md, "Checking it"): not part of the stable contract yet.
+    if (resource === "environments" && id && sub === "check" && !subsub && method === "POST") {
+      // It makes a box per provider and records results routing reads: as a write, a person's call.
+      if (!router.config.environments.restWrites) {
+        return send(res, 405, { error: "this router doesn't run environment checks over REST (config environments.restWrites is off): run sbr environment check on the router's own machine, or turn environments.restWrites on in its config", kind: "unsupported" });
+      }
+      const b = await json<{ providers?: unknown; record?: unknown }>(req);
+      if (!b || typeof b !== "object" || Array.isArray(b)) return send(res, 400, { error: "the body is {providers?, record?}" });
+      if (b.providers !== undefined && !(Array.isArray(b.providers) && b.providers.every((x) => typeof x === "string"))) return send(res, 400, { error: "providers must be a list of provider ids" });
+      if (b.record !== undefined && typeof b.record !== "boolean") return send(res, 400, { error: "record is true or false" });
+      await checkCallerVersion(router, id);
+      return send(res, 200, await router.environments.check(id, { ...(b.providers ? { providers: b.providers as string[] } : {}), ...(b.record === false ? { record: false } : {}) }));
+    }
     if (resource === "environments") return await environments(router, req, res, url, method, id, sub);
 
     if (resource === "sandboxes") {
@@ -388,7 +413,7 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
       } else {
         if (!sub && method === "GET") {
           const view = await router.get(id);
-          return view ? send(res, 200, view) : send(res, 404, { error: `no sandbox ${id}` });
+          return view ? send(res, 200, withWarnings(view, await router.sandboxWarnings(id))) : send(res, 404, { error: `no sandbox ${id}` });
         }
         if (!sub && method === "DELETE") {
           await router.kill(id);
@@ -439,15 +464,15 @@ export async function handleRequest(router: SandboxRouter, req: IncomingMessage,
         if (sub === "url" && method === "GET") return send(res, 200, { url: await sbx.getUrl(Number(url.searchParams.get("port"))) });
         if (sub === "timeout" && method === "POST") {
           await sbx.setTimeout((await json<{ timeoutSec: number }>(req)).timeoutSec);
-          return send(res, 200, await sbx.info());
+          return send(res, 200, withWarnings(await sbx.info(), sbx.warnings));
         }
         if (sub === "pause" && method === "POST") {
           await sbx.pause();
-          return send(res, 200, await sbx.info());
+          return send(res, 200, withWarnings(await sbx.info(), sbx.warnings));
         }
         if (sub === "resume" && method === "POST") {
           await sbx.resume();
-          return send(res, 200, await sbx.info());
+          return send(res, 200, withWarnings(await sbx.info(), sbx.warnings));
         }
       }
     }

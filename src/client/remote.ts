@@ -13,6 +13,7 @@
 import { randomUUID } from "node:crypto";
 import type { RouterApi, RouterEnvironmentsApi, SandboxHandle } from "../core/api.js";
 import type { BoxNetwork, EnvironmentSummary, EnvironmentVersion, NetworkPolicy } from "../core/environments/types.js";
+import type { CheckView, EnvironmentCheckReport } from "../core/environments/checks.js";
 import { NoProviderAvailableError, SandboxRouterError, type ErrorKind, type RouteAttempt } from "../core/errors.js";
 import type { Plan } from "../core/policy.js";
 import type { CreateOptions, EnvironmentPlanReport, ProviderStatus, SandboxView, StrategyInfo } from "../core/router.js";
@@ -82,6 +83,8 @@ export class RemoteRouter implements RouterApi {
   private readonly attempts: number;
   private readonly retryDelayMs: number;
   private readonly env: Record<string, string | undefined>;
+  /** Sandboxes whose `warnings` this process has already said as a process warning. */
+  private readonly warned = new Set<string>();
 
   constructor(opts: ConnectOptions = {}) {
     const env = opts.env ?? process.env;
@@ -192,7 +195,17 @@ export class RemoteRouter implements RouterApi {
     const view = await this.get(id);
     if (!view) throw new SandboxRouterError("not_found", `no sandbox ${id}`);
     if (!view.providerSandboxId) throw new SandboxRouterError(view.state === "creating" ? "invalid" : "not_found", `${id} ${view.state === "creating" ? "is still being created" : `never started (${view.state})`}`);
-    return this.handle(view, [], false);
+    const sbx = this.handle(view, [], false);
+    // What the server's connect found, said as a local connect says it: in the handle, and once
+    // per sandbox as a process warning.
+    if (Array.isArray(view.warnings)) {
+      sbx.warnings.push(...view.warnings.filter((w): w is string => typeof w === "string"));
+      if (sbx.warnings.length && !this.warned.has(view.id)) {
+        this.warned.add(view.id);
+        for (const w of sbx.warnings) process.emitWarning(`sandboxrouting: ${view.id}: ${w}`);
+      }
+    }
+    return sbx;
   }
 
   async get(id: string): Promise<SandboxView | undefined> {
@@ -273,6 +286,21 @@ export class RemoteRouter implements RouterApi {
       },
       // Not retried: a retry of a promote that landed would find no draft (404).
       promote: (name, opts = {}) => this.json<EnvironmentVersion>({ method: "POST", path: `${path(name)}/promote`, body: opts.draft === undefined ? {} : { draft: opts.draft }, retry: "never" }),
+      // Not retried: each try makes a box per provider, and the server refuses a second check box on a provider while one lives.
+      check: (ref, opts = {}) =>
+        this.json<EnvironmentCheckReport>({
+          method: "POST",
+          path: `${path(ref)}/check`,
+          body: { ...(opts.providers?.length ? { providers: opts.providers } : {}), ...(opts.record === false ? { record: false } : {}) },
+          retry: "never",
+        }),
+      checks: (opts = {}) => {
+        const q = new URLSearchParams();
+        if (opts.provider) q.set("provider", opts.provider);
+        if (opts.environment) q.set("environment", opts.environment);
+        const query = q.toString();
+        return this.json<CheckView[]>({ method: "GET", path: `/environments/checks${query ? `?${query}` : ""}`, retry: "safe" });
+      },
     };
   }
 
@@ -293,6 +321,8 @@ type StreamLine = { t: "out" | "err"; d: string } | { t: "hb" } | { t: "exit"; c
 export class RemoteSandbox implements SandboxHandle {
   readonly commands: SandboxHandle["commands"];
   readonly files: SandboxHandle["files"];
+  /** What the server's `connect` found wrong with the box (the sandbox object's `warnings`); empty otherwise. */
+  readonly warnings: string[] = [];
 
   constructor(
     private readonly router: RemoteRouter,

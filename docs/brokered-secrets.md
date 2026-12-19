@@ -206,8 +206,11 @@ a credential back), commands still run, without those variables: a request throu
 (the proxy isn't set, or the base URL is the SDK's default and the placeholder gets a 401), and the
 key never leaks. `connect` says so in `Sandbox.warnings` (naming the variables and why), the
 process prints one warning per box, and `router.grantProblem(id)` gives the reason. A broker that
-couldn't be reached is asked again after 30 seconds; a refusal stands. REST and MCP callers don't
-get the warning in the response (the sandbox object is a stable contract); the server logs it.
+couldn't be reached is asked again after 30 seconds; a refusal stands. A REST caller gets the same
+text in the sandbox object's optional `warnings` (on `GET /v1/sandboxes/{id}`, `timeout`, `pause` and
+`resume`; [rest.md](rest.md), present only when there is one), and `connectRouter().connect(id)`
+puts it in the handle's `warnings` and prints one process warning, as a local `connect` does; the
+hosted router answers the same. MCP callers don't get it yet; the server logs it.
 
 ## On the hosted router
 

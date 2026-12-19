@@ -8,6 +8,8 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -18,6 +20,8 @@ import {
   MemoryEnvironmentStore,
   MemoryLedger,
   SandboxRouter,
+  connectRouter,
+  createServer,
   defineProvider,
   generateCa,
   type BrokerClient,
@@ -59,8 +63,10 @@ function perExecProvider(): Recorder {
 
 const brokers: Broker[] = [];
 const dirs: string[] = [];
+const servers: Server[] = [];
 afterEach(async () => {
   for (const b of brokers.splice(0)) await b.close();
+  for (const s of servers.splice(0)) await new Promise((r) => s.close(r));
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
@@ -215,5 +221,48 @@ describe("two routers on one ledger: B reconnects to the box A made", () => {
     const c = routerWith(p, ledger, older as BrokerClient);
     vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
     expect((await c.connect(made.id)).warnings[0]).toMatch(/\(OPENAI_BASE_URL\): this router's broker can't read a grant's credential back$/);
+  });
+});
+
+describe("over REST: a caller of the server that reconnects hears what its connect found", () => {
+  it("broker down, then the grant revoked: GET one, timeout and connectRouter's connect carry the warning; the CLI's process warning once", async () => {
+    const { broker } = await proxyBroker();
+    const ledger = new MemoryLedger();
+    const p = Object.assign(perExecProvider(), { setTimeout: async () => undefined });
+    const made = await routerWith(p, ledger, new LocalBrokerClient(broker)).create({ network: NETWORK, secrets: OPENAI });
+    const plain = await routerWith(p, ledger, new LocalBrokerClient(broker)).create({});
+    const warn = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+
+    // The server is another process: it reaches the broker over HTTP, and here it can't.
+    const serve = async (client: BrokerClient) => {
+      const server = createServer(routerWith(p, ledger, client)).listen(0, "127.0.0.1");
+      servers.push(server);
+      await new Promise((ok) => server.once("listening", ok));
+      return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    };
+    const down = await serve(new HttpBrokerClient({ url: "http://127.0.0.1:1", token: ADMIN }));
+    const one = (await (await fetch(`${down}/v1/sandboxes/${made.id}`)).json()) as { warnings?: string[] };
+    expect(one.warnings).toEqual([expect.stringMatching(/^commands run without the variables that carry its broker grant \(OPENAI_BASE_URL, HTTPS_PROXY, HTTP_PROXY, https_proxy, http_proxy\): broker at http:\/\/127\.0\.0\.1:1: /)]);
+    const timeout = (await (await fetch(`${down}/v1/sandboxes/${made.id}/timeout`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ timeoutSec: 600 }) })).json()) as { warnings?: string[] };
+    expect(timeout.warnings).toEqual(one.warnings);
+    // A box with nothing to say: no key.
+    expect(Object.keys((await (await fetch(`${down}/v1/sandboxes/${plain.id}`)).json()) as object)).not.toContain("warnings");
+
+    // The SDK's remote router: the handle's warnings, and one process warning per box, as a local connect.
+    const remote = await connectRouter({ url: down, env: {} });
+    warn.mockClear();
+    const sbx = await remote.connect(made.id);
+    expect(sbx.warnings).toEqual(one.warnings);
+    expect((await remote.connect(plain.id)).warnings).toEqual([]);
+    await remote.connect(made.id);
+    expect(warn.mock.calls.map((c) => String(c[0]))).toEqual([`sandboxrouting: ${made.id}: ${one.warnings![0]}`]);
+    // Commands still run, without the grant's variables.
+    await sbx.commands.run("probe");
+    expect(p.runs.at(-1)!["HTTPS_PROXY"]).toBeUndefined();
+
+    // Revoked: a server that reaches the broker is refused, and says so.
+    broker.revoke(made.id);
+    const later = await connectRouter({ url: await serve(httpClient(broker)), env: {} });
+    expect((await later.connect(made.id)).warnings).toEqual([expect.stringMatching(/: no grant .*: revoked, or never made$/)]);
   });
 });

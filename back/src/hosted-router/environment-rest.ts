@@ -12,12 +12,23 @@
 //   GET    /v1/environments/{name}/draft     the newest draft {name, version, hash, spec}; 404 when none
 //   POST   /v1/environments/{name}/promote   {draft?: "<version or hash>"} → {name, version, hash, spec, was, widens}
 //   POST   /v1/environments/{ref}/prepare    {providers?} → 202: builds queued, which the sweep runs
+//   POST   /v1/environments/{ref}/check      {providers?, record?} → 200 the check's report: a box per provider
+//                                            (at most HOSTED_MAX_CHECK_PROVIDERS, the hosted catalog's), probed,
+//                                            killed, each result recorded in the account's ledger unless record: false
 //
 // Versions are back's counters, as strings ("7"), as the account router's store names them.
 // Writes, drafts and prepare take an admin key (or a sign-in) with environments.manage; a router
 // key only uses environments (and reads their builds, which the router's handler answers).
 // Prepare never runs a build inside the request: `wait: true` is refused, since a build can take
 // as long as its setup does, and the hosted router's sweep runs queued builds within its budget.
+//
+// A check runs inside the request (its report is the answer), so it is capped instead: at most
+// HOSTED_MAX_CHECK_PROVIDERS providers per call (src/hosted/checks.ts: Cloud Run's request timeout),
+// one live check box per provider (the router's own guard, across requests). Who may: an admin key
+// with environments.manage, as for prepare (a person; it makes boxes on the account's keys and its
+// results change routing); a router key only when the account's config lets its clients check
+// (environments.mcp.mayCheck), the rule the MCP tool check_environment already follows for any key,
+// so a client gets the same power over REST as over MCP, no more.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Db } from "../db.js";
@@ -25,13 +36,18 @@ import { underAccountLock } from "../keys.js";
 import type { Principal, ResolvedPlugins } from "../plugins.js";
 import { checkSpec, deleteEnvironment, getEnvironment, latestDraft, promoteDraft, saveEnvironment, viewerFor, type WriteOutcome } from "../environments.js";
 import { COUNTER, ENVIRONMENT_NAME } from "../router.js";
-import type { PrepareReport } from "./from-router.js";
+import type { EnvironmentCheckReport, PrepareReport } from "./from-router.js";
 
 export interface EnvironmentRestDeps {
   db: Db;
   plugins: ResolvedPlugins;
   /** Queues the environment's builds on the caller's account router (never waits). */
   prepare: (p: Principal, ref: string, providers?: string[]) => Promise<PrepareReport>;
+  /**
+   * Runs a check on the caller's account router: refused (an `auth` error) for a router key unless
+   * the account's config says environments.mcp.mayCheck; providers capped (hostedCheckProviders).
+   */
+  check: (p: Principal, ref: string, opts: { providers?: string[]; record?: boolean }) => Promise<EnvironmentCheckReport>;
   send: (res: ServerResponse, status: number, payload: unknown, headers?: Record<string, string>) => void;
   readJson: (req: IncomingMessage) => Promise<unknown>;
 }
@@ -85,15 +101,52 @@ export async function handleEnvironmentWrite(deps: EnvironmentRestDeps, p: Princ
   }
   const sub = parts[3];
   const kind =
-    !sub && method === "PUT" ? "save" : !sub && method === "DELETE" ? "delete" : sub === "draft" && method === "GET" ? "draft" : sub === "promote" && method === "POST" ? "promote" : sub === "prepare" && method === "POST" ? "prepare" : undefined;
+    !sub && method === "PUT"
+      ? "save"
+      : !sub && method === "DELETE"
+        ? "delete"
+        : sub === "draft" && method === "GET"
+          ? "draft"
+          : sub === "promote" && method === "POST"
+            ? "promote"
+            : sub === "prepare" && method === "POST"
+              ? "prepare"
+              : sub === "check" && method === "POST"
+                ? "check"
+                : undefined;
   if (!kind) return false;
   const a = await answerWrite(deps, p, req, url, kind, ref);
   deps.send(res, a.status, a.body);
   return true;
 }
 
-async function answerWrite(deps: EnvironmentRestDeps, p: Principal, req: IncomingMessage, url: URL, kind: "save" | "delete" | "draft" | "promote" | "prepare", ref: string): Promise<Answer> {
+/** A router error (`kind`) as its REST answer; anything else is rethrown. */
+function kindAnswer(err: unknown): Answer {
+  const k = (err as { kind?: string }).kind;
+  if (k && k in STATUS_BY_KIND) return routerError(STATUS_BY_KIND[k]!, k, (err as Error).message);
+  throw err;
+}
+
+async function answerCheck(deps: EnvironmentRestDeps, p: Principal, req: IncomingMessage, ref: string): Promise<Answer> {
+  if (p.scope === "admin") {
+    const d = await deps.plugins.entitlements.check(p, "environments.manage", { db: deps.db });
+    if (!d.ok) return routerError(d.status, "auth", d.reason);
+  }
+  const b = (await deps.readJson(req)) ?? {};
+  if (typeof b !== "object" || Array.isArray(b)) return routerError(400, "invalid", "the body is {providers?, record?}");
+  const { providers, record } = b as { providers?: unknown; record?: unknown };
+  if (providers !== undefined && !(Array.isArray(providers) && providers.every((x) => typeof x === "string"))) return routerError(400, "invalid", "providers must be a list of provider ids");
+  if (record !== undefined && typeof record !== "boolean") return routerError(400, "invalid", "record is true or false");
+  try {
+    return { status: 200, body: await deps.check(p, ref, { ...(providers ? { providers: providers as string[] } : {}), ...(record === false ? { record: false } : {}) }) };
+  } catch (err) {
+    return kindAnswer(err);
+  }
+}
+
+async function answerWrite(deps: EnvironmentRestDeps, p: Principal, req: IncomingMessage, url: URL, kind: "save" | "delete" | "draft" | "promote" | "prepare" | "check", ref: string): Promise<Answer> {
   const { db, plugins } = deps;
+  if (kind === "check") return answerCheck(deps, p, req, ref);
   // Drafts are an editor's business: to a router key there is none.
   if (kind === "draft" && p.scope !== "admin") return routerError(404, "not_found", `environment ${ref} has no draft`);
   if (p.scope !== "admin") {
@@ -114,9 +167,7 @@ async function answerWrite(deps: EnvironmentRestDeps, p: Principal, req: Incomin
     try {
       return { status: 202, body: await deps.prepare(p, ref, providers as string[] | undefined) };
     } catch (err) {
-      const k = (err as { kind?: string }).kind;
-      if (k && k in STATUS_BY_KIND) return routerError(STATUS_BY_KIND[k]!, k, (err as Error).message);
-      throw err;
+      return kindAnswer(err);
     }
   }
 

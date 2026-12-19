@@ -19,7 +19,9 @@
 import { randomUUID } from "node:crypto";
 import { defineProvider, http, httpJson, HttpError, refusals } from "./util.js";
 import { grantCache, inline, pollMs, sleep } from "./rest-helpers.js";
+import { cidrs } from "./egress.js";
 import type { ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 const api = (ctx: ProviderContext) => String(ctx.env["OBLIEN_API_URL"] ?? "https://api.oblien.com").replace(/\/+$/, "");
 const gateway = (ctx: ProviderContext) => String(ctx.env["OBLIEN_RUNTIME_URL"] ?? "https://vm.oblien.com").replace(/\/+$/, "");
@@ -53,6 +55,18 @@ const vmOf = (r: { vm?: Vm } & Partial<Vm>): Vm => {
   const v = r.vm ?? (r as Vm);
   return { ...v, provisioning: r.provisioning ?? v.provisioning, ready: r.ready ?? v.ready };
 };
+/**
+ * The body of `PATCH /v1/vms/:id/network`: internet off, or on with an egress list of IPv4
+ * addresses and CIDRs (oblien.com/docs/api/network.md). LOW CONFIDENCE: the field names
+ * `allow_internet` and `egress` and the rule that a non-empty `egress` restricts outbound traffic
+ * to it come from the docs, not a live call; nobody has seen a VM report them back yet.
+ */
+export function oblienNetwork(n: CompiledNetwork): { allow_internet: boolean; egress?: string[] } {
+  if (n.mode === "none") return { allow_internet: false };
+  if (n.mode === "open") return { allow_internet: true, egress: [] };
+  return { allow_internet: true, egress: cidrs(n.allow, { v4: true }) };
+}
+
 const provisioning = (v: Vm) => v.provisioning?.state ?? v.provisioning?.status;
 const isReady = (v: Vm) => v.ready === true || provisioning(v) === "ready" || (!v.provisioning && v.info?.status === "running");
 
@@ -68,6 +82,20 @@ export const oblienProvider = defineProvider({
     // CPU billed as used; RAM reserved for every second the VM holds it.
     pricing: { vcpuSecondUsd: 0.03 / 3600, gibSecondUsd: 0.008 / 3600, billing: "active-cpu", defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://oblien.com/pricing" },
     surfaces: { rest: "https://api.oblien.com/v1 + vm.oblien.com", sdk: ["oblien (npm)"], cli: "oblien", mcp: "docs: oblien.com/docs/mcp" },
+    // Set by `PATCH /v1/vms/:id/network` once the VM exists: internet off, or an egress list of
+    // up to 50 IPv4 addresses and CIDRs (every port). Names aren't matched; DNS still resolves.
+    egress: {
+      control: "allowlist",
+      match: ["ip", "cidr4"],
+      maxEntries: 50,
+      setAt: "after-create",
+      // setNetwork can't read the policy back: the API only accepts it.
+      liveUpdate: "unconfirmed",
+      dnsWithAllowlist: "allowed",
+      enforced: "outside",
+      source: "https://oblien.com/docs/api/network.md",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -150,6 +178,11 @@ export const oblienProvider = defineProvider({
   async setTimeout(id, timeoutSec, ctx) {
     // Renews the temporary VM's TTL from now.
     await http(vmUrl(ctx, id, "/ping"), { headers: auth(ctx), body: { ttl_seconds: Math.max(1, Math.ceil(timeoutSec)) } });
+  },
+
+  async setNetwork(id, network, ctx) {
+    const want = oblienNetwork(network);
+    await httpJson(vmUrl(ctx, id, "/network"), { method: "PATCH", headers: auth(ctx), body: want });
   },
 
   async pause(id, ctx) {

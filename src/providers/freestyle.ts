@@ -8,6 +8,8 @@
 import { createHash } from "node:crypto";
 import { HttpError, defineProvider, dispatcherFor, toBuffer } from "./util.js";
 import { pollMs, sleep } from "./rest-helpers.js";
+import { addressText } from "../core/environments/compile.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 import type { ProviderContext } from "../core/types.js";
 
 /** Asks the API to finish the request server-side if it outlives this many seconds. */
@@ -169,12 +171,28 @@ interface ExecResult {
   statusCode?: number | null;
 }
 
+/** The create call's `firewall` for a compiled policy: allow rules only, default deny (none = no rules). */
+export function freestyleFirewall(n: CompiledNetwork): { rules: unknown[] } {
+  if (n.mode === "open") return { rules: [{ action: "allow", source: {}, destination: { public: true } }] };
+  if (n.mode === "none") return { rules: [] };
+  return {
+    rules: n.allow.flatMap((e) => {
+      const cidr = e.kind === "ipv4" ? `${addressText(e)}/32` : e.kind === "cidr4" ? e.text : undefined;
+      if (!cidr) return [];
+      const port = e.kind === "ipv4" ? e.port : undefined;
+      return [{ action: "allow", source: {}, destination: port === undefined ? { cidr } : { cidr, port, protocol: "tcp" } }];
+    }),
+  };
+}
+
 // Monthly allowance at list prices: 200 × $0.04032 + 400 × $0.0129 ≈ $13.22.
 const MONTHLY_USD = 200 * 0.04032 + 400 * 0.0129;
 
 export const freestyleProvider = defineProvider({
   info: {
     id: "freestyle",
+    // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+    envAtCreate: false,
     name: "Freestyle",
     homepage: "https://freestyle.sh",
     env: ["FREESTYLE_API_KEY"],
@@ -189,17 +207,21 @@ export const freestyleProvider = defineProvider({
     },
     pricing: { vcpuSecondUsd: 0.04032 / 3600, gibSecondUsd: 0.0129 / 3600, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://freestyle.sh/pricing" },
     surfaces: { rest: "https://api.freestyle.sh", sdk: ["freestyle (npm)"], cli: "freestyle" },
+    prepareVersion: "1",
+    // The firewall: allow rules by IPv4 CIDR (and TCP port), everything else denied.
+    egress: { control: "allowlist", match: ["ip", "cidr4", "port"], setAt: "create", enforced: "outside", source: "https://www.freestyle.sh/docs/vms/network/firewall", checked: "2026-12-19" },
   },
 
   async create(spec, ctx) {
     const vm = await call<{ id: string }>(ctx, "POST", "/v5/vms", {
       body: {
-        snapshotId: spec.nativeTemplate ?? null,
+        // A prepared environment boots from the snapshot of its build box.
+        snapshotId: spec.prepared?.ref ?? spec.nativeTemplate ?? null,
         metadata: spec.metadata,
         ttlSeconds: spec.timeoutSec,
         autoDeleteSeconds: 0, // ephemeral: gone once stopped
         // Freestyle VMs get no network unless asked; give outbound Internet like other providers.
-        firewall: (ctx.options["firewall"] as { rules: [] } | undefined) ?? {
+        firewall: (spec.compiledNetwork && freestyleFirewall(spec.compiledNetwork)) ?? (ctx.options["firewall"] as { rules: [] } | undefined) ?? {
           rules: [{ action: "allow", source: {}, destination: { public: true } }],
         },
       },
@@ -257,5 +279,29 @@ export const freestyleProvider = defineProvider({
   async listAlive(ctx) {
     const { vms } = await call<{ vms: { id: string; state: string }[] }>(ctx, "GET", "/v5/vms", { query: { limit: 1000 } });
     return vms.filter((v) => v.state !== "stopped").map((v) => v.id);
+  },
+
+  // Preparation: the SDK's `vm.snapshot({slug, displayName})` (POST /v5/vms/{id}/snapshot),
+  // memory and disk, private, bootable as soon as it resolves; the artifact's name is the slug.
+  async snapshotForReuse(id, name, ctx) {
+    const r = await call<{ snapshotId: string }>(ctx, "POST", `${vmPath(id)}/snapshot`, { body: { slug: name, displayName: name } });
+    return { ref: r.snapshotId };
+  },
+
+  async deletePrepared(ref, ctx) {
+    try {
+      await call(ctx, "DELETE", `/v5/snapshots/${encodeURIComponent(ref)}`);
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 404)) throw err;
+    }
+  },
+
+  async listPrepared(prefix, ctx) {
+    const out: { ref: string; name: string }[] = [];
+    for (let offset = 0; ; offset += 100) {
+      const r = await call<{ snapshots: { id: string; slug?: string | null }[]; totalCount?: number }>(ctx, "GET", "/v5/snapshots", { query: { limit: 100, offset } });
+      for (const snap of r.snapshots) if (snap.slug?.startsWith(prefix)) out.push({ ref: snap.id, name: snap.slug });
+      if (r.snapshots.length < 100 || offset + 100 >= (r.totalCount ?? 0)) return out;
+    }
   },
 });

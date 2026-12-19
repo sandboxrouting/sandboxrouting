@@ -16,6 +16,8 @@ import { SandboxRouterError } from "../core/errors.js";
 import { defineProvider, http, httpJson, HttpError } from "./util.js";
 import { grantCache, pollMs, sleep } from "./rest-helpers.js";
 import type { ProviderContext } from "../core/types.js";
+import { cidrs } from "./egress.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 const base = (ctx: ProviderContext) => String(ctx.env["GMI_SANDBOX_API_URL"] ?? "https://console.gmicloud.ai/api/v2").replace(/\/+$/, "");
 const auth = (ctx: ProviderContext) => ({ authorization: `Bearer ${ctx.env["GMI_SANDBOX_API_KEY"]}` });
@@ -75,6 +77,11 @@ async function data(ctx: ProviderContext, id: string, path: string, opts: Parame
 const VCPU_HOUR = 0.0425;
 const GIB_HOUR = 0.02125;
 
+/** The create fields: egress control on, with the allowed addresses and ranges (none: both lists empty). */
+export function gmiEgress(n: CompiledNetwork): { egress_control: true; egress: { allowed_hostnames: string[]; allowed_cidrs: string[] } } {
+  return { egress_control: true, egress: { allowed_hostnames: [], allowed_cidrs: n.mode === "limited" ? cidrs(n.allow, { v4: true }) : [] } };
+}
+
 export const gmiProvider = defineProvider({
   info: {
     id: "gmi",
@@ -92,6 +99,19 @@ export const gmiProvider = defineProvider({
     },
     pricing: { vcpuSecondUsd: VCPU_HOUR / 3600, gibSecondUsd: GIB_HOUR / 3600, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://www.gmicloud.ai/en/models/agentbox" },
     surfaces: { rest: "https://console.gmicloud.ai/api/v2 + https://{sandbox_key}.{domain}", sdk: ["gmi-agentbox-sdk (PyPI, Go)", "GMI Sandbox SDK (PyPI)"] },
+    // egress_control: true (only at create) with egress {allowed_hostnames, allowed_cidrs}: empty
+    // lists mean no outbound at all. Only addresses and ranges are claimed: whether its hostname
+    // rules match by SNI or DNS, on which ports, and what its `*.` covers aren't documented, so a
+    // name goes through the router's proxy. LOW CONFIDENCE: from the GMI Sandbox SDK 1.3.0
+    // (gmi-sandbox-sdk on PyPI); the enforcement layer and DNS under the allowlist are undocumented.
+    egress: {
+      control: "allowlist",
+      match: ["ip", "cidr4"],
+      setAt: "create",
+      enforced: "outside",
+      source: "https://pypi.org/project/gmi-sandbox-sdk/1.3.0/",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -104,6 +124,7 @@ export const gmiProvider = defineProvider({
         timeout: Math.min(86_400, Math.max(1, Math.ceil(spec.timeoutSec))),
         env_vars: spec.env,
         metadata: spec.metadata,
+        ...(spec.compiledNetwork && spec.compiledNetwork.mode !== "open" ? gmiEgress(spec.compiledNetwork) : {}),
         ...(typeof ctx.options["product"] === "string" ? { product: ctx.options["product"] } : {}),
         ...(spec.region ? { idc_name: spec.region } : {}),
       },

@@ -224,10 +224,18 @@ export interface IngestResponse {
 
 const pick = <T>(v: T | undefined) => (v === undefined ? {} : v);
 
+/**
+ * Router-owned metadata always reported, whatever `report.metadataKeys` lists: the environment a
+ * box was made from (`name@version`, src/core/router.ts ENVIRONMENT_KEY), which the dashboard's
+ * Environment column and filter read. The router sets it itself and refuses it from callers (its
+ * `sandboxrouting.` namespace), so it is never a caller's data, and names a definition, not a secret.
+ */
+export const ALWAYS_REPORTED_METADATA = ["sandboxrouting.environment"] as const;
+
 /** A sandbox record as it may leave the machine. */
 export function toWireSandbox(rec: SandboxRecord, metadataKeys: readonly string[]): WireSandbox {
   const metadata: Record<string, string> = {};
-  for (const key of metadataKeys) {
+  for (const key of new Set([...ALWAYS_REPORTED_METADATA, ...metadataKeys])) {
     const value = rec.metadata[key];
     if (typeof value === "string") metadata[key.slice(0, 128)] = value.slice(0, 512);
   }

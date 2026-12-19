@@ -22,8 +22,8 @@ var __commonJS = (cb, mod) => function __require() {
   }
 };
 var __export = (target2, all2) => {
-  for (var name in all2)
-    __defProp(target2, name, { get: all2[name], enumerable: true });
+  for (var name2 in all2)
+    __defProp(target2, name2, { get: all2[name2], enumerable: true });
 };
 var __copyProps = (to, from, except, desc) => {
   if (from && typeof from === "object" || typeof from === "function") {
@@ -84,26 +84,26 @@ var init_util = __esm({
       }
       util2.assertNever = assertNever2;
       util2.arrayToEnum = (items) => {
-        const obj = {};
+        const obj2 = {};
         for (const item of items) {
-          obj[item] = item;
+          obj2[item] = item;
         }
-        return obj;
+        return obj2;
       };
-      util2.getValidEnumValues = (obj) => {
-        const validKeys = util2.objectKeys(obj).filter((k) => typeof obj[obj[k]] !== "number");
+      util2.getValidEnumValues = (obj2) => {
+        const validKeys = util2.objectKeys(obj2).filter((k) => typeof obj2[obj2[k]] !== "number");
         const filtered = {};
         for (const k of validKeys) {
-          filtered[k] = obj[k];
+          filtered[k] = obj2[k];
         }
         return util2.objectValues(filtered);
       };
-      util2.objectValues = (obj) => {
-        return util2.objectKeys(obj).map(function(e) {
-          return obj[e];
+      util2.objectValues = (obj2) => {
+        return util2.objectKeys(obj2).map(function(e) {
+          return obj2[e];
         });
       };
-      util2.objectKeys = typeof Object.keys === "function" ? (obj) => Object.keys(obj) : (object3) => {
+      util2.objectKeys = typeof Object.keys === "function" ? (obj2) => Object.keys(obj2) : (object3) => {
         const keys = [];
         for (const key4 in object3) {
           if (Object.prototype.hasOwnProperty.call(object3, key4)) {
@@ -229,8 +229,8 @@ var init_ZodError = __esm({
       "not_multiple_of",
       "not_finite"
     ]);
-    quotelessJson = (obj) => {
-      const json3 = JSON.stringify(obj, null, 2);
+    quotelessJson = (obj2) => {
+      const json3 = JSON.stringify(obj2, null, 2);
       return json3.replace(/"([^"]+)":/g, "$1:");
     };
     ZodError = class _ZodError extends Error {
@@ -1565,10 +1565,10 @@ var init_types2 = __esm({
           ...errorUtil.errToObj(message)
         });
       }
-      length(len, message) {
+      length(len2, message) {
         return this._addCheck({
           kind: "length",
-          value: len,
+          value: len2,
           ...errorUtil.errToObj(message)
         });
       }
@@ -2423,10 +2423,10 @@ var init_types2 = __esm({
           maxLength: { value: maxLength, message: errorUtil.toString(message) }
         });
       }
-      length(len, message) {
+      length(len2, message) {
         return new _ZodArray({
           ...this._def,
-          exactLength: { value: len, message: errorUtil.toString(message) }
+          exactLength: { value: len2, message: errorUtil.toString(message) }
         });
       }
       nonempty(message) {
@@ -4180,6 +4180,14 @@ function effectiveState(rec, now) {
   if (rec.state === "running" && ms(rec.expiresAt) <= now) return "expired";
   return rec.state;
 }
+function inBringUp(rec) {
+  return rec.environment?.bringUp?.state === "pending" && (rec.state === "running" || rec.state === "paused");
+}
+function bringUpOverdue(rec, now) {
+  if (rec.state !== "running" || !inBringUp(rec)) return false;
+  const since = ms(rec.segments[0]?.start ?? rec.createdAt);
+  return now - since > (rec.environment.bringUp.timeoutSec + BRING_UP_MARGIN_SEC) * 1e3;
+}
 function isLive(rec, now) {
   const s2 = effectiveState(rec, now);
   return s2 === "creating" || s2 === "running";
@@ -4199,8 +4207,12 @@ function transition(rec, ev, now) {
     memoryMiB: rec.memoryMiB,
     createdAt: rec.createdAt,
     metadata: rec.metadata,
-    ...rec.billing === void 0 ? {} : { billing: rec.billing }
+    ...rec.billing === void 0 ? {} : { billing: rec.billing },
+    ...rec.environment === void 0 ? {} : { environment: rec.environment },
+    ...rec.execEnv === void 0 ? {} : { execEnv: rec.execEnv }
   };
+  const ended = { ...base74 };
+  delete ended.execEnv;
   const segments2 = rec.state === "creating" ? [] : rec.segments;
   const live = effectiveState(rec, now);
   switch (ev.type) {
@@ -4213,13 +4225,18 @@ function transition(rec, ev, now) {
         state: "running",
         providerSandboxId: ev.providerSandboxId,
         expiresAt: iso(now + ev.timeoutSec * 1e3),
-        segments: [{ start: iso(now) }]
+        segments: [{ start: iso(now) }],
+        ...ev.grantEnv ? { execEnv: { ...base74.execEnv ?? { env: {} }, grant: ev.grantEnv } } : {}
       };
+    case "made":
+      if (rec.state !== "creating") break;
+      return { ...rec, providerSandboxId: ev.providerSandboxId };
     case "createFailed": {
-      const box47 = ev.providerSandboxId === void 0 ? {} : { providerSandboxId: ev.providerSandboxId };
+      const psid = ev.providerSandboxId ?? (rec.state === "creating" ? rec.providerSandboxId : void 0);
+      const box47 = psid === void 0 ? {} : { providerSandboxId: psid };
       if (rec.state === "failed" && rec.providerSandboxId === void 0 && ev.providerSandboxId !== void 0) return { ...rec, ...box47 };
       if (rec.state !== "creating") break;
-      return { ...base74, state: "failed", ...box47, segments: [], endedAt: iso(now), error: ev.error };
+      return { ...ended, state: "failed", ...box47, segments: [], endedAt: iso(now), error: ev.error };
     }
     case "paused":
       if (live !== "running") break;
@@ -4246,7 +4263,7 @@ function transition(rec, ev, now) {
       if (rec.state !== "running" && rec.state !== "paused") break;
       const end = endOf(rec, now);
       return {
-        ...base74,
+        ...ended,
         state: "stopped",
         providerSandboxId: rec.providerSandboxId,
         segments: closeSegments(segments2, end),
@@ -4259,9 +4276,35 @@ function transition(rec, ev, now) {
       if (rec.state === "stopped" || rec.state === "failed") return rec;
       const end = endOf(rec, now);
       return {
-        ...base74,
+        ...ended,
         state: "failed",
-        providerSandboxId: rec.state === "creating" ? void 0 : rec.providerSandboxId,
+        ...rec.providerSandboxId === void 0 ? {} : { providerSandboxId: rec.providerSandboxId },
+        segments: closeSegments(segments2, end),
+        endedAt: iso(end),
+        error: ev.error
+      };
+    }
+    case "bringUpDone": {
+      if (!inBringUp(rec)) break;
+      const bringUp2 = { ...rec.environment.bringUp, state: "done", ...pickBringUp(ev) };
+      return { ...rec, environment: { ...rec.environment, bringUp: bringUp2 } };
+    }
+    case "networkSwitched": {
+      if (live !== "running" || !rec.environment || inBringUp(rec)) break;
+      return { ...rec, environment: { ...rec.environment, network: { ...ev.network, switchedAt: new Date(now).toISOString() } } };
+    }
+    case "bringUpFailed": {
+      const env = rec.environment;
+      if (env?.bringUp?.state !== "pending") break;
+      const bringUp2 = { ...env.bringUp, state: "failed", error: ev.error, ...pickBringUp(ev) };
+      if (rec.state === "stopped" || rec.state === "failed") return { ...rec, environment: { ...env, bringUp: bringUp2 } };
+      if (rec.state !== "running" && rec.state !== "paused") break;
+      const end = endOf(rec, now);
+      return {
+        ...ended,
+        environment: { ...env, bringUp: bringUp2 },
+        state: "failed",
+        providerSandboxId: rec.providerSandboxId,
         segments: closeSegments(segments2, end),
         endedAt: iso(end),
         error: ev.error
@@ -4269,6 +4312,14 @@ function transition(rec, ev, now) {
     }
   }
   throw new InvalidTransitionError(rec.state, ev.type);
+}
+function pickBringUp(ev) {
+  return {
+    ...ev.setupMs === void 0 ? {} : { setupMs: ev.setupMs },
+    ...ev.readyMs === void 0 ? {} : { readyMs: ev.readyMs },
+    ...ev.logTail === void 0 ? {} : { logTail: ev.logTail },
+    ...ev.asRoot === void 0 ? {} : { asRoot: ev.asRoot }
+  };
 }
 function validateRecord(rec) {
   if (rec.state === "creating") return void 0;
@@ -4280,7 +4331,7 @@ function validateRecord(rec) {
     return `${rec.state} sandbox needs providerSandboxId`;
   return void 0;
 }
-var InvalidTransitionError, iso, ms;
+var InvalidTransitionError, iso, ms, BRING_UP_MARGIN_SEC;
 var init_state = __esm({
   "../src/core/state.ts"() {
     "use strict";
@@ -4290,8 +4341,9 @@ var init_state = __esm({
         this.name = "InvalidTransitionError";
       }
     };
-    iso = (ms4) => new Date(ms4).toISOString();
+    iso = (ms5) => new Date(ms5).toISOString();
     ms = (s2) => Date.parse(s2);
+    BRING_UP_MARGIN_SEC = 300;
   }
 });
 
@@ -4427,24 +4479,24 @@ function authorize(rec, ev, now, actor) {
   }
 }
 function move(rec, ev, now) {
-  const invalid2 = (why) => new InvalidJobTransitionError(rec.state, ev.type, why);
-  const steps = rec.spec.steps.length;
+  const invalid5 = (why) => new InvalidJobTransitionError(rec.state, ev.type, why);
+  const steps2 = rec.spec.steps.length;
   switch (ev.type) {
     case "claim": {
-      if (ms2(ev.lease.until) <= now) throw invalid2("the new lease is already over");
+      if (ms2(ev.lease.until) <= now) throw invalid5("the new lease is already over");
       if (rec.state === "queued") return { ...rec, state: "placing", lease: ev.lease };
       if (isActive(rec)) {
         if (!lapsed(rec, now)) throw new ConflictError(`job ${rec.id} is owned by ${rec.lease.owner} until ${rec.lease.until}`);
         return { ...rec, lease: ev.lease };
       }
-      throw invalid2();
+      throw invalid5();
     }
     case "renew":
-      if (!isActive(rec)) throw invalid2();
-      if (ms2(ev.until) <= now) throw invalid2("a lease can only be renewed into the future");
+      if (!isActive(rec)) throw invalid5();
+      if (ms2(ev.until) <= now) throw invalid5("a lease can only be renewed into the future");
       return { ...rec, lease: { ...rec.lease, until: ev.until } };
     case "placed":
-      if (rec.state !== "placing") throw invalid2();
+      if (rec.state !== "placing") throw invalid5();
       return {
         ...rec,
         state: "preparing",
@@ -4452,18 +4504,18 @@ function move(rec, ev, now) {
         placements: [...rec.placements, { ...ev.box }]
       };
     case "prepared": {
-      if (rec.state !== "preparing") throw invalid2();
+      if (rec.state !== "preparing") throw invalid5();
       const from = (rec.checkpoint?.step ?? -1) + 1;
-      if (ev.cursor !== from) throw invalid2(`steps continue after the checkpoint, at ${from}, not ${ev.cursor}`);
-      if (ev.cursor > rec.cursor) throw invalid2(`cannot skip ahead from step ${rec.cursor} to ${ev.cursor}`);
+      if (ev.cursor !== from) throw invalid5(`steps continue after the checkpoint, at ${from}, not ${ev.cursor}`);
+      if (ev.cursor > rec.cursor) throw invalid5(`cannot skip ahead from step ${rec.cursor} to ${ev.cursor}`);
       const attempts = { ...rec.attempts };
       for (let i = ev.cursor; i < rec.cursor; i++) delete attempts[String(i)];
       return { ...rec, state: "running", cursor: ev.cursor, results: rec.results.slice(0, ev.cursor), attempts, inFlight: void 0 };
     }
     case "stepStarted": {
-      if (rec.state !== "running" || rec.inFlight) throw invalid2(rec.state === "running" ? `step ${rec.inFlight.step} is in flight` : void 0);
-      if (ev.step !== rec.cursor) throw invalid2(`the next step is ${rec.cursor}, not ${ev.step}`);
-      if (ev.step >= steps) throw invalid2("every step already ran");
+      if (rec.state !== "running" || rec.inFlight) throw invalid5(rec.state === "running" ? `step ${rec.inFlight.step} is in flight` : void 0);
+      if (ev.step !== rec.cursor) throw invalid5(`the next step is ${rec.cursor}, not ${ev.step}`);
+      if (ev.step >= steps2) throw invalid5("every step already ran");
       const key4 = String(ev.step);
       const prior = rec.attempts[key4] ?? { total: 0, exitFailures: 0 };
       const attempt = prior.total + 1;
@@ -4474,9 +4526,9 @@ function move(rec, ev, now) {
       };
     }
     case "stepSucceeded": {
-      if (rec.state !== "running" || !rec.inFlight) throw invalid2("no step is in flight");
-      if (ev.result.step !== rec.inFlight.step) throw invalid2(`step ${rec.inFlight.step} is in flight, not ${ev.result.step}`);
-      if (ev.checkpoint && ev.checkpoint.step !== ev.result.step) throw invalid2("the checkpoint must be of the step that succeeded");
+      if (rec.state !== "running" || !rec.inFlight) throw invalid5("no step is in flight");
+      if (ev.result.step !== rec.inFlight.step) throw invalid5(`step ${rec.inFlight.step} is in flight, not ${ev.result.step}`);
+      if (ev.checkpoint && ev.checkpoint.step !== ev.result.step) throw invalid5("the checkpoint must be of the step that succeeded");
       return {
         ...rec,
         cursor: rec.cursor + 1,
@@ -4486,7 +4538,7 @@ function move(rec, ev, now) {
       };
     }
     case "stepRetry": {
-      if (rec.state !== "running" || !rec.inFlight) throw invalid2("no step is in flight");
+      if (rec.state !== "running" || !rec.inFlight) throw invalid5("no step is in flight");
       const key4 = String(rec.inFlight.step);
       const prior = rec.attempts[key4] ?? { total: 1, exitFailures: 0 };
       return {
@@ -4496,12 +4548,12 @@ function move(rec, ev, now) {
       };
     }
     case "checkpointed":
-      if (rec.state !== "running" || rec.inFlight) throw invalid2(rec.state === "running" ? "a step is in flight" : void 0);
-      if (rec.cursor === 0) throw invalid2("no step has run yet, so there is nothing to checkpoint");
-      if (ev.checkpoint.step !== rec.cursor - 1) throw invalid2(`a checkpoint now holds step ${rec.cursor - 1}, not ${ev.checkpoint.step}`);
+      if (rec.state !== "running" || rec.inFlight) throw invalid5(rec.state === "running" ? "a step is in flight" : void 0);
+      if (rec.cursor === 0) throw invalid5("no step has run yet, so there is nothing to checkpoint");
+      if (ev.checkpoint.step !== rec.cursor - 1) throw invalid5(`a checkpoint now holds step ${rec.cursor - 1}, not ${ev.checkpoint.step}`);
       return { ...rec, checkpoint: ev.checkpoint };
     case "migrate":
-      if (rec.state !== "preparing" && rec.state !== "running") throw invalid2();
+      if (rec.state !== "preparing" && rec.state !== "running") throw invalid5();
       return {
         ...base(rec),
         state: "migrating",
@@ -4512,7 +4564,7 @@ function move(rec, ev, now) {
         memoryMiB: ev.memoryMiB ?? rec.memoryMiB
       };
     case "left":
-      if (rec.state !== "migrating") throw invalid2();
+      if (rec.state !== "migrating") throw invalid5();
       return {
         ...base(rec),
         state: "placing",
@@ -4521,11 +4573,11 @@ function move(rec, ev, now) {
         migrations: rec.migrations + 1
       };
     case "succeed":
-      if (rec.state !== "running" || rec.inFlight) throw invalid2(rec.state === "running" ? "a step is in flight" : void 0);
-      if (rec.cursor !== steps) throw invalid2(`${steps - rec.cursor} step(s) left`);
+      if (rec.state !== "running" || rec.inFlight) throw invalid5(rec.state === "running" ? "a step is in flight" : void 0);
+      if (rec.cursor !== steps2) throw invalid5(`${steps2 - rec.cursor} step(s) left`);
       return { ...base(rec), state: "succeeded", endedAt: iso2(now), placements: close(rec.placements, rec.box.sandboxId, "finished", now) };
     case "fail": {
-      if (isTerminal(rec)) throw invalid2();
+      if (isTerminal(rec)) throw invalid5();
       const box47 = currentBox(rec);
       return {
         ...base(rec),
@@ -4537,7 +4589,7 @@ function move(rec, ev, now) {
       };
     }
     case "cancel": {
-      if (isTerminal(rec)) throw invalid2();
+      if (isTerminal(rec)) throw invalid5();
       const box47 = currentBox(rec);
       return {
         ...base(rec),
@@ -4594,8 +4646,8 @@ function describe(rec, ev) {
 }
 function validateJob(rec) {
   if (!rec.spec || !Array.isArray(rec.spec.steps)) return "spec.steps is missing";
-  const steps = rec.spec.steps.length;
-  if (!Number.isInteger(rec.cursor) || rec.cursor < 0 || rec.cursor > steps) return `cursor ${rec.cursor} is outside 0..${steps}`;
+  const steps2 = rec.spec.steps.length;
+  if (!Number.isInteger(rec.cursor) || rec.cursor < 0 || rec.cursor > steps2) return `cursor ${rec.cursor} is outside 0..${steps2}`;
   if (rec.results.length !== rec.cursor) return `${rec.results.length} results for cursor ${rec.cursor}`;
   if (rec.results.some((r, i) => r.step !== i)) return "results are out of order";
   if (rec.checkpoint && (rec.checkpoint.step < 0 || rec.checkpoint.step > rec.cursor - 1)) {
@@ -4621,16 +4673,16 @@ function checkJobSpec(spec2) {
   if (s2.sandbox !== void 0 && (typeof s2.sandbox !== "object" || s2.sandbox === null || Array.isArray(s2.sandbox))) {
     return 'sandbox must be a request object, e.g. { "providers": ["e2b"] }';
   }
-  const stepProblem = (list, what) => {
-    for (const [i, step3] of list.entries()) {
+  const stepProblem = (list2, what) => {
+    for (const [i, step3] of list2.entries()) {
       if (!step3 || typeof step3.run !== "string" || !step3.run.trim()) return `${what}[${i}].run must be a command`;
       if (step3.timeoutSec !== void 0 && !(Number.isFinite(step3.timeoutSec) && step3.timeoutSec > 0)) return `${what}[${i}].timeoutSec must be positive`;
       if (step3.retries !== void 0 && !(Number.isInteger(step3.retries) && step3.retries >= 0)) return `${what}[${i}].retries must be a whole number`;
     }
     return void 0;
   };
-  const steps = stepProblem(s2.steps, "steps");
-  if (steps) return steps;
+  const steps2 = stepProblem(s2.steps, "steps");
+  if (steps2) return steps2;
   if (s2.setup !== void 0) {
     if (!Array.isArray(s2.setup)) return "setup must be a list";
     const setup = stepProblem(s2.setup, "setup");
@@ -4656,25 +4708,988 @@ var init_state2 = __esm({
       }
     };
     HISTORY_CAP = 200;
-    iso2 = (ms4) => new Date(ms4).toISOString();
+    iso2 = (ms5) => new Date(ms5).toISOString();
     ms2 = (s2) => Date.parse(s2);
     lapsed = (rec, now) => ms2(rec.lease.until) <= now;
   }
 });
 
+// ../src/core/environments/entries.ts
+function hostname(s2) {
+  if (s2.length > 253 || !s2.includes(".")) return void 0;
+  const labels2 = s2.split(".");
+  return labels2.every((l) => LABEL.test(l)) && !/^\d+$/.test(labels2[labels2.length - 1]) ? s2 : void 0;
+}
+function port(s2) {
+  if (s2 === void 0) return void 0;
+  if (!/^\d{1,5}$/.test(s2)) return null;
+  const n = Number(s2);
+  return n >= 1 && n <= 65535 ? n : null;
+}
+function parseIpv4(s2) {
+  const parts = s2.split(".");
+  if (parts.length !== 4) return void 0;
+  let out2 = 0;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p) || p.length > 1 && p.startsWith("0")) return void 0;
+    const n = Number(p);
+    if (n > 255) return void 0;
+    out2 = out2 * 256 + n;
+  }
+  return out2;
+}
+function parseIpv6(s2) {
+  if (!/^[0-9a-fA-F:.]+$/.test(s2) || s2.split("::").length > 2) return void 0;
+  let groups;
+  const v4 = s2.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
+  let tail3 = [];
+  let head = s2;
+  if (v4) {
+    const n = parseIpv4(v4[2]);
+    if (n === void 0) return void 0;
+    tail3 = [Math.floor(n / 65536), n % 65536];
+    head = v4[1].endsWith("::") ? v4[1] : v4[1].slice(0, -1);
+  }
+  if (head.includes("::")) {
+    const [a, b] = head.split("::");
+    const left = a ? a.split(":") : [];
+    const right = b ? b.split(":") : [];
+    const fill = 8 - tail3.length - left.length - right.length;
+    if (fill < 1) return void 0;
+    groups = [...left, ...Array(fill).fill("0"), ...right];
+  } else {
+    groups = head ? head.split(":") : [];
+    if (groups.length + tail3.length !== 8) return void 0;
+  }
+  let out2 = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return void 0;
+    out2 = out2 << 16n | BigInt(parseInt(g, 16));
+  }
+  for (const t of tail3) out2 = out2 << 16n | BigInt(t);
+  return out2;
+}
+function parseNetworkEntry(raw) {
+  const s2 = raw.trim().toLowerCase();
+  if (!s2) return "an empty destination";
+  if (s2 === "*" || s2 === "*.*") return `"${raw}": allowing everything is mode "open", not an entry`;
+  if (s2.includes("://") || s2.includes("/") && !/^[0-9a-f:.]+\/\d+$/.test(s2)) return `"${raw}": no schemes or paths, only a host, an address or a CIDR`;
+  const cidr = s2.match(/^([0-9a-f:.]+)\/(\d{1,3})$/);
+  if (cidr) {
+    const bits2 = Number(cidr[2]);
+    const v42 = parseIpv4(cidr[1]);
+    if (v42 !== void 0) {
+      if (bits2 > 32) return `"${raw}": an IPv4 prefix is at most /32`;
+      const mask = bits2 === 0 ? 0 : 4294967295 << 32 - bits2 >>> 0;
+      return { kind: "cidr4", addr: (v42 & mask) >>> 0, bits: bits2 };
+    }
+    const v6 = parseIpv6(cidr[1]);
+    if (v6 !== void 0) {
+      if (bits2 > 128) return `"${raw}": an IPv6 prefix is at most /128`;
+      const mask = bits2 === 0 ? 0n : (1n << BigInt(bits2)) - 1n << BigInt(128 - bits2);
+      return { kind: "cidr6", addr: v6 & mask, bits: bits2 };
+    }
+    return `"${raw}" is not a CIDR`;
+  }
+  const bracket = s2.match(/^\[([0-9a-f:.]+)\](?::(\d+))?$/);
+  if (bracket) {
+    const v6 = parseIpv6(bracket[1]);
+    const p2 = port(bracket[2]);
+    if (v6 === void 0 || p2 === null) return `"${raw}" is not an IPv6 address`;
+    return p2 === void 0 ? { kind: "ipv6", addr: v6 } : { kind: "ipv6", addr: v6, port: p2 };
+  }
+  if ((s2.match(/:/g) ?? []).length >= 2) {
+    const v6 = parseIpv6(s2);
+    return v6 === void 0 ? `"${raw}" is not an IPv6 address` : { kind: "ipv6", addr: v6 };
+  }
+  const [name2, portText, extra] = s2.split(":");
+  if (extra !== void 0) return `"${raw}" is not a destination`;
+  const p = port(portText);
+  if (p === null) return `"${raw}": the port must be 1 to 65535`;
+  const withPort = (e) => p === void 0 ? e : { ...e, port: p };
+  const v4 = parseIpv4(name2);
+  if (v4 !== void 0) return withPort({ kind: "ipv4", addr: v4 });
+  if (name2.startsWith("*.")) {
+    const suffix = hostname(name2.slice(2));
+    return suffix ? withPort({ kind: "wildcard", suffix }) : `"${raw}" is not a host pattern (*.example.com)`;
+  }
+  if (name2.includes("*")) return `"${raw}": a wildcard is only allowed as the first label (*.example.com)`;
+  const host = hostname(name2);
+  return host ? withPort({ kind: "host", host }) : `"${raw}" is not a host name, an address or a CIDR`;
+}
+function inCidr4(addr, net2, bits2) {
+  const mask = bits2 === 0 ? 0 : 4294967295 << 32 - bits2 >>> 0;
+  return (addr & mask) >>> 0 === net2;
+}
+function inCidr6(addr, net2, bits2) {
+  const mask = bits2 === 0 ? 0n : (1n << BigInt(bits2)) - 1n << BigInt(128 - bits2);
+  return (addr & mask) === net2;
+}
+function covers(outer, inner) {
+  switch (inner.kind) {
+    case "host":
+      if (outer.kind === "host") return outer.host === inner.host && portsCovered(inner, outer);
+      if (outer.kind === "wildcard") return under(inner.host, outer.suffix) && portsCovered(inner, outer);
+      return false;
+    case "wildcard":
+      if (outer.kind === "wildcard") return (inner.suffix === outer.suffix || under(inner.suffix, outer.suffix)) && portsCovered(inner, outer);
+      return false;
+    case "ipv4":
+      if (outer.kind === "ipv4") return outer.addr === inner.addr && portsCovered(inner, outer);
+      if (outer.kind === "cidr4") return inCidr4(inner.addr, outer.addr, outer.bits);
+      return false;
+    case "cidr4":
+      if (outer.kind === "cidr4") return outer.bits <= inner.bits && inCidr4(inner.addr, outer.addr, outer.bits);
+      return false;
+    case "ipv6":
+      if (outer.kind === "ipv6") return outer.addr === inner.addr && portsCovered(inner, outer);
+      if (outer.kind === "cidr6") return inCidr6(inner.addr, outer.addr, outer.bits);
+      return false;
+    case "cidr6":
+      if (outer.kind === "cidr6") return outer.bits <= inner.bits && inCidr6(inner.addr, outer.addr, outer.bits);
+      return false;
+  }
+}
+function coveredBy(outers, inner) {
+  return outers.some((o) => covers(o, inner));
+}
+function parseNetworkEntries(list2) {
+  return (list2 ?? []).map((raw) => {
+    const e = parseNetworkEntry(raw);
+    if (typeof e === "string") throw new Error(e);
+    return e;
+  });
+}
+var LABEL, DEFAULT_PORTS, portsOf, portsCovered, under;
+var init_entries = __esm({
+  "../src/core/environments/entries.ts"() {
+    "use strict";
+    LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+    DEFAULT_PORTS = [80, 443];
+    portsOf = (e) => e.port === void 0 ? DEFAULT_PORTS : [e.port];
+    portsCovered = (inner, outer) => portsOf(inner).every((p) => portsOf(outer).includes(p));
+    under = (name2, suffix) => name2.endsWith(`.${suffix}`);
+  }
+});
+
+// ../src/core/environments/types.ts
+var LOCKABLE_FIELDS, NETWORK_MODE_WIDTH, NETWORK_ENFORCEMENT_STRENGTH;
+var init_types4 = __esm({
+  "../src/core/environments/types.ts"() {
+    "use strict";
+    LOCKABLE_FIELDS = ["image", "template", "cpu", "memoryMiB", "env", "providers", "strategy", "region"];
+    NETWORK_MODE_WIDTH = { none: 0, limited: 1, open: 2 };
+    NETWORK_ENFORCEMENT_STRENGTH = { advisory: 0, router: 1, provider: 2 };
+  }
+});
+
+// ../src/core/environments/schema.ts
+function setupSchema(script) {
+  return external_exports.object({
+    script: script.optional(),
+    asRoot: external_exports.boolean().optional(),
+    cwd: boxPath.optional(),
+    timeoutSec: external_exports.number().int().positive().max(86400).optional(),
+    ready: readySchema.optional(),
+    network: networkPolicySchema.optional(),
+    cacheable: external_exports.boolean().optional()
+  }).strict();
+}
+function bodySchema(form) {
+  return external_exports.object({
+    name: environmentNameSchema.optional(),
+    description: external_exports.string().max(2e3).optional(),
+    image: external_exports.string().min(1).optional(),
+    template: external_exports.record(external_exports.string().min(1)).optional(),
+    os: external_exports.enum(["linux", "macos"]).optional(),
+    cpu: external_exports.number().positive().optional(),
+    memoryMiB: external_exports.number().int().positive().optional(),
+    timeoutSec: external_exports.number().int().positive().optional(),
+    maxTimeoutSec: external_exports.number().int().positive().optional(),
+    execTimeoutSec: external_exports.number().positive().optional(),
+    env: external_exports.record(external_exports.string()).optional(),
+    envFrom: external_exports.array(external_exports.object({ onepassword: external_exports.object({ environment: external_exports.string().min(1) }).strict() }).strict()).optional(),
+    secrets: external_exports.record(bindingSchema).optional(),
+    minSecretProtection: external_exports.enum(PROTECTIONS).optional(),
+    network: networkPolicySchema.optional(),
+    repos: external_exports.array(repoSchema).max(50).optional(),
+    files: external_exports.record(boxPath, form.source ? storedFile : storedFileOnly).optional(),
+    setup: setupSchema(form.source ? external_exports.union([external_exports.string(), external_exports.object({ file: external_exports.string().min(1) }).strict()]) : external_exports.string()).optional(),
+    minIsolation: external_exports.enum(ISOLATIONS).optional(),
+    needs: external_exports.array(external_exports.enum(CAPABILITIES)).optional(),
+    providers: external_exports.array(external_exports.string().min(1)).optional(),
+    exclude: external_exports.array(external_exports.string().min(1)).optional(),
+    prefer: external_exports.array(external_exports.string().min(1)).optional(),
+    avoid: external_exports.array(external_exports.string().min(1)).optional(),
+    region: external_exports.string().min(1).optional(),
+    strategy: external_exports.string().min(1).optional(),
+    metadata: external_exports.record(external_exports.string()).optional(),
+    locked: external_exports.array(external_exports.enum(LOCKABLE_FIELDS)).optional()
+  }).strict().superRefine((e, ctx) => {
+    const issue2 = (path, message) => ctx.addIssue({ code: external_exports.ZodIssueCode.custom, path, message });
+    if (e.timeoutSec !== void 0 && e.maxTimeoutSec !== void 0 && e.timeoutSec > e.maxTimeoutSec) {
+      issue2(["timeoutSec"], `timeoutSec ${e.timeoutSec} is over maxTimeoutSec ${e.maxTimeoutSec}`);
+    }
+    for (const [k, b] of Object.entries(e.secrets ?? {})) {
+      if (b.value !== void 0 && !form.values) issue2(["secrets", k], `give a reference (ref: "op://\u2026"), not a value: definitions hold references only`);
+      if (e.env && Object.hasOwn(e.env, k)) issue2(["secrets", k], `${k} is in both env and secrets; give it once`);
+    }
+    for (const k of Object.keys(e.metadata ?? {})) {
+      if (k.startsWith(ROUTER_PREFIX)) issue2(["metadata", k], `metadata key ${JSON.stringify(k)} is in the router's own namespace (${ROUTER_PREFIX}*)`);
+    }
+    for (const [i, r] of (e.repos ?? []).entries()) {
+      if (r.auth && !Object.hasOwn(e.secrets ?? {}, r.auth.secret)) issue2(["repos", i, "auth", "secret"], `"${r.auth.secret}" is not a binding in this environment's secrets`);
+    }
+    const paths = (e.repos ?? []).map((r) => r.path ?? repoName(r.url));
+    const dup = paths.find((p, i) => paths.indexOf(p) !== i);
+    if (dup !== void 0) issue2(["repos"], `two repositories go to ${dup}; give one a path`);
+  });
+}
+function repoName(url6) {
+  const last = url6.replace(/\/+$/, "").split("/").pop() ?? "repo";
+  return last.replace(/\.git$/, "") || "repo";
+}
+function formatIssues(err, prefix) {
+  return err.issues.map((i) => `${[prefix, ...i.path].filter((p) => p !== "").join(".")}: ${i.message}`).join("; ");
+}
+function parseStoredEnvironment(raw, where) {
+  const r = environmentStoredSchema.safeParse(raw);
+  if (!r.success) throw new Error(formatIssues(r.error, where));
+  if (!r.data.name) throw new Error(`${where}: a stored environment needs its name`);
+  return r.data;
+}
+var ENVIRONMENT_NAME, environmentNameSchema, CAPABILITIES, ISOLATIONS, PROTECTIONS, ROUTER_PREFIX, destination, networkPolicySchema, bindingSchema, boxPath, repoSchema, mode, storedFile, storedFileOnly, readySchema, environmentSourceSchema, environmentStoredSchema, environmentInlineSchema;
+var init_schema = __esm({
+  "../src/core/environments/schema.ts"() {
+    "use strict";
+    init_zod();
+    init_entries();
+    init_types4();
+    ENVIRONMENT_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
+    environmentNameSchema = external_exports.string().regex(ENVIRONMENT_NAME, "an environment name is 1 to 64 of a-z, 0-9 and '-', starting with a letter or digit");
+    CAPABILITIES = ["ports", "pause", "customImage", "gpu", "snapshot", "fileList", "extendTimeout"];
+    ISOLATIONS = ["container", "gvisor", "microvm", "vm"];
+    PROTECTIONS = ["injected", "brokered", "sealed", "native"];
+    ROUTER_PREFIX = "sandboxrouting.";
+    destination = external_exports.string().superRefine((s2, ctx) => {
+      const e = parseNetworkEntry(s2);
+      if (typeof e === "string") ctx.addIssue({ code: external_exports.ZodIssueCode.custom, message: e });
+    });
+    networkPolicySchema = external_exports.object({
+      mode: external_exports.enum(["none", "limited", "open"]),
+      allow: external_exports.array(destination).max(1e3).optional(),
+      presets: external_exports.array(external_exports.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/, "a preset name is a-z, 0-9 and '-'")).max(100).optional(),
+      deny: external_exports.array(destination).max(1e3).optional(),
+      minEnforcement: external_exports.enum(["provider", "router", "advisory"]).optional(),
+      dns: external_exports.boolean().optional()
+    }).strict().superRefine((n, ctx) => {
+      if (n.mode !== "limited" && (n.allow?.length || n.presets?.length)) {
+        ctx.addIssue({ code: external_exports.ZodIssueCode.custom, message: `allow and presets only mean something with mode "limited" (this is "${n.mode}")` });
+      }
+    });
+    bindingSchema = external_exports.object({
+      ref: external_exports.string().min(1).optional(),
+      value: external_exports.string().optional(),
+      preset: external_exports.string().min(1).optional(),
+      hosts: external_exports.array(external_exports.string().min(1)).optional(),
+      header: external_exports.string().min(1).optional(),
+      format: external_exports.string().min(1).optional(),
+      placeholder: external_exports.string().min(1).optional(),
+      baseUrlEnv: external_exports.string().min(1).optional(),
+      baseUrlPath: external_exports.string().optional()
+    }).strict();
+    boxPath = external_exports.string().min(1).max(4096).refine((p) => !p.includes("\0"), "a path may not contain NUL");
+    repoSchema = external_exports.object({
+      url: external_exports.string().url().refine((u) => u.startsWith("https://"), "a repository URL is https://\u2026").refine((u) => {
+        try {
+          const url6 = new URL(u);
+          return !url6.username && !url6.password;
+        } catch {
+          return false;
+        }
+      }, "no credentials in a repository URL: name a binding in secrets with auth.secret"),
+      ref: external_exports.string().min(1).max(255).regex(/^[A-Za-z0-9._/-]+$/, "a ref is a branch, tag or commit id").refine((r) => !r.startsWith("-") && !r.includes(".."), "not a ref").optional(),
+      path: boxPath.refine((p) => !p.split("/").includes(".."), "a repository path may not contain ..").optional(),
+      depth: external_exports.number().int().nonnegative().optional(),
+      auth: external_exports.object({ secret: external_exports.string().min(1) }).strict().optional(),
+      via: external_exports.enum(["archive", "git"]).optional(),
+      bake: external_exports.boolean().optional()
+    }).strict();
+    mode = external_exports.number().int().min(0).max(4095).optional();
+    storedFile = external_exports.union([
+      external_exports.object({ content: external_exports.string(), encoding: external_exports.enum(["utf8", "base64"]).optional(), mode }).strict(),
+      external_exports.object({ path: external_exports.string().min(1), mode }).strict()
+    ]);
+    storedFileOnly = external_exports.object({ content: external_exports.string(), encoding: external_exports.enum(["utf8", "base64"]).optional(), mode }).strict();
+    readySchema = external_exports.object({
+      command: external_exports.string().min(1),
+      timeoutSec: external_exports.number().positive().max(86400).optional(),
+      intervalSec: external_exports.number().positive().max(3600).optional()
+    }).strict();
+    environmentSourceSchema = bodySchema({ source: true, values: false });
+    environmentStoredSchema = bodySchema({ source: false, values: false });
+    environmentInlineSchema = bodySchema({ source: true, values: true });
+  }
+});
+
+// ../src/core/environments/store.ts
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve, sep } from "node:path";
+function checkReviewedDraft(name2, draft, reviewed) {
+  if (reviewed === void 0 || !draft || draft.version === reviewed) return;
+  throw Object.assign(new SandboxRouterError("conflict", `the draft of ${name2} is now ${draft.version}, not ${reviewed} (it was replaced after you reviewed it); review it again`), { current: draft.version });
+}
+function isWritable(store) {
+  const s2 = store;
+  return typeof s2.save === "function" && typeof s2.remove === "function" && typeof s2.saveDraft === "function" && typeof s2.getDraft === "function" && typeof s2.promote === "function";
+}
+function parseWrite(name2, raw, where = `environment ${name2}`) {
+  if (!ENVIRONMENT_NAME.test(name2)) throw invalid(`"${name2}" is not an environment name (a-z, 0-9 and '-', at most 64)`);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw invalid(`${where}: a definition is an object`);
+  const given = raw.name;
+  if (given !== void 0 && given !== name2) throw invalid(`${where}: its name is ${JSON.stringify(given)}, but it is saved as "${name2}"`);
+  const parsed = environmentStoredSchema.safeParse({ ...raw, name: name2 });
+  if (!parsed.success) throw invalid(formatIssues(parsed.error, where));
+  return parsed.data;
+}
+function serial() {
+  let tail3 = Promise.resolve();
+  return (fn) => {
+    const run8 = tail3.then(fn, fn);
+    tail3 = run8.catch(() => void 0);
+    return run8;
+  };
+}
+function parseEnvironmentRef(ref2) {
+  const at3 = ref2.indexOf("@");
+  const name2 = at3 < 0 ? ref2 : ref2.slice(0, at3);
+  const version2 = at3 < 0 ? void 0 : ref2.slice(at3 + 1);
+  if (!ENVIRONMENT_NAME.test(name2)) return void 0;
+  if (version2 === void 0) return { name: name2 };
+  return HASH.test(version2) || COUNTER.test(version2) ? { name: name2, version: version2 } : void 0;
+}
+function canonicalJson(v) {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map((x) => x === void 0 ? "null" : canonicalJson(x)).join(",")}]`;
+  const entries = Object.entries(v).filter(([, x]) => x !== void 0).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return `{${entries.map(([k, x]) => `${JSON.stringify(k)}:${canonicalJson(x)}`).join(",")}}`;
+}
+function environmentHash(spec2) {
+  return createHash("sha256").update(canonicalJson(spec2)).digest("hex").slice(0, 12);
+}
+function contentVersion(spec2) {
+  const hash2 = environmentHash(spec2);
+  return { name: spec2.name, version: hash2, hash: hash2, spec: spec2 };
+}
+async function readRelative(baseDir, path, where, root) {
+  const full = resolve(baseDir, path);
+  try {
+    if (root !== void 0) {
+      const [real, realRoot] = await Promise.all([realpath(full), realpath(root)]);
+      if (real !== realRoot && !real.startsWith(realRoot.endsWith(sep) ? realRoot : realRoot + sep)) throw invalid(`${where}: ${path} is outside the repository`);
+    }
+    return await readFile(full);
+  } catch (err) {
+    if (err instanceof SandboxRouterError) throw err;
+    throw invalid(`${where}: reading ${full}: ${err.message}`);
+  }
+}
+async function loadEnvironment(raw, o) {
+  const parsed = (o.inline ? environmentInlineSchema : environmentSourceSchema).safeParse(raw);
+  if (!parsed.success) throw invalid(formatIssues(parsed.error, o.where));
+  const src = parsed.data;
+  const name2 = src.name ?? o.name;
+  if (!name2) throw invalid(`${o.where}: an environment needs a name`);
+  if (o.name !== void 0 && src.name !== void 0 && src.name !== o.name) {
+    throw invalid(`${o.where}: its name is "${src.name}", but it is defined as "${o.name}"`);
+  }
+  const out2 = { ...src, name: name2 };
+  const setup = src.setup;
+  if (setup && typeof setup.script === "object") {
+    const file2 = setup.script.file;
+    out2["setup"] = { ...setup, script: (await readRelative(o.baseDir, file2, `${o.where}.setup.script`, o.root)).toString("utf8") };
+  }
+  if (src.files) {
+    const files = {};
+    for (const [to, f] of Object.entries(src.files)) {
+      if ("content" in f) {
+        files[to] = f;
+        continue;
+      }
+      const bytes = await readRelative(o.baseDir, f.path, `${o.where}.files[${JSON.stringify(to)}]`, o.root);
+      const text5 = bytes.toString("utf8");
+      const asText = Buffer.from(text5, "utf8").equals(bytes);
+      files[to] = { content: asText ? text5 : bytes.toString("base64"), ...asText ? {} : { encoding: "base64" }, ...f.mode === void 0 ? {} : { mode: f.mode } };
+    }
+    out2["files"] = files;
+  }
+  if (o.inline) return out2;
+  const stored = environmentStoredSchema.safeParse(out2);
+  if (!stored.success) throw invalid(formatIssues(stored.error, o.where));
+  return stored.data;
+}
+async function atomicWrite(path, text5) {
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmp, text5, { mode: 420 });
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => void 0);
+    throw err;
+  }
+}
+function summary(v) {
+  return { name: v.name, version: v.version, hash: v.hash, ...v.spec.description === void 0 ? {} : { description: v.spec.description } };
+}
+var conflict, HASH, COUNTER, invalid, FileEnvironmentStore;
+var init_store = __esm({
+  "../src/core/environments/store.ts"() {
+    "use strict";
+    init_errors2();
+    init_schema();
+    conflict = (name2, current, base74) => Object.assign(
+      new SandboxRouterError(
+        "conflict",
+        current === void 0 ? `environment ${name2} doesn't exist (any more); save it as new (no baseVersion)` : base74 === null || base74 === void 0 ? `environment ${name2} already exists (version ${current}); pass baseVersion ${current} to replace it` : `environment ${name2} changed: it is at version ${current}, not ${base74}; read it again and redo the change`
+      ),
+      { current: current ?? null }
+    );
+    HASH = /^[0-9a-f]{12}$/;
+    COUNTER = /^[1-9][0-9]{0,8}$/;
+    invalid = (msg) => new SandboxRouterError("invalid", msg);
+    FileEnvironmentStore = class {
+      constructor(o = {}) {
+        this.o = o;
+      }
+      o;
+      /** Versions this process used, for when there is no versions directory (or it can't be written). */
+      seen = /* @__PURE__ */ new Map();
+      /** Writes from this process, one at a time (two processes writing one name at once can still race; the last rename wins). */
+      writes = serial();
+      /** The directory of `<name>.json` files, when there is one. */
+      get dir() {
+        return this.o.dir;
+      }
+      /** Where `name` is defined: `config` (environments.definitions), the path of its file, or undefined. */
+      async where(name2) {
+        if (Object.hasOwn(this.o.definitions ?? {}, name2)) return "config";
+        return (await this.load({ from: true })).from.get(name2);
+      }
+      async load(o) {
+        const out2 = /* @__PURE__ */ new Map();
+        const from = /* @__PURE__ */ new Map();
+        const configDir = this.o.configDir ?? process.cwd();
+        for (const [key4, raw] of Object.entries(this.o.definitions ?? {})) {
+          const where = `environments.definitions.${key4}`;
+          if (!ENVIRONMENT_NAME.test(key4)) throw invalid(`${where}: "${key4}" is not an environment name (a-z, 0-9 and '-', at most 64)`);
+          const spec2 = await loadEnvironment(raw, { name: key4, baseDir: configDir, where });
+          out2.set(key4, contentVersion(spec2));
+          from.set(key4, "config (environments.definitions)");
+        }
+        const dir = this.o.dir;
+        if (dir) {
+          let names;
+          try {
+            names = await readdir(dir);
+          } catch (err) {
+            if (err.code !== "ENOENT" && err.code !== "ENOTDIR") throw invalid(`reading ${dir}: ${err.message}`);
+            names = [];
+          }
+          for (const file2 of names.sort()) {
+            if (!file2.endsWith(".json") || file2.endsWith(".draft.json")) continue;
+            const name2 = basename(file2, ".json");
+            const path = join(dir, file2);
+            if (!ENVIRONMENT_NAME.test(name2)) throw invalid(`${path}: "${name2}" is not an environment name (a-z, 0-9 and '-', at most 64)`);
+            if (from.has(name2)) throw invalid(`environment "${name2}" is defined in both ${from.get(name2)} and ${path}; keep one`);
+            let raw;
+            try {
+              raw = JSON.parse(await readFile(path, "utf8"));
+            } catch (err) {
+              throw invalid(`${path}: ${err.message}`);
+            }
+            out2.set(name2, contentVersion(await loadEnvironment(raw, { name: name2, baseDir: dirname(path), where: path })));
+            from.set(name2, path);
+          }
+        }
+        return o?.from ? { versions: out2, from } : out2;
+      }
+      // ---------------------------------------------------------------- writes (the directory form)
+      /** The directory writes go to; refuses a name defined in the config file, which is edited there. */
+      async writable(name2) {
+        if (!ENVIRONMENT_NAME.test(name2)) throw invalid(`"${name2}" is not an environment name (a-z, 0-9 and '-', at most 64)`);
+        const dir = this.o.dir;
+        if (!dir) throw new SandboxRouterError("unsupported", "this router has no environments directory to write definitions to");
+        if (Object.hasOwn(this.o.definitions ?? {}, name2)) throw invalid(`environment ${name2} is defined in the config file (environments.definitions); change it there`);
+        return dir;
+      }
+      /** `name`'s file as written (the directory form: a script may be `{file}`), and its current version. Undefined when it has none. */
+      async readSource(name2) {
+        const dir = await this.writable(name2);
+        const path = join(dir, `${name2}.json`);
+        let text5;
+        try {
+          text5 = await readFile(path, "utf8");
+        } catch (err) {
+          if (err.code === "ENOENT") return void 0;
+          throw err;
+        }
+        const cur = (await this.load()).get(name2);
+        return { path, text: text5, version: cur.version };
+      }
+      /**
+       * Replaces `name`'s file with `text` (the directory form, as a person edits it: relative paths
+       * are read from the directory) if its current version is still `baseVersion` (`null`: only if
+       * there is none). Checked before anything is written. Returns the new current version.
+       */
+      writeSource(name2, text5, opts) {
+        return this.writes(async () => {
+          const dir = await this.writable(name2);
+          const path = join(dir, `${name2}.json`);
+          let raw;
+          try {
+            raw = JSON.parse(text5);
+          } catch (err) {
+            throw invalid(`${path}: ${err.message}`);
+          }
+          const v = contentVersion(await loadEnvironment(raw, { name: name2, baseDir: dir, where: path }));
+          const cur = (await this.load()).get(name2)?.version;
+          if ((cur ?? null) !== opts.baseVersion) throw conflict(name2, cur, opts.baseVersion);
+          await atomicWrite(path, text5.endsWith("\n") ? text5 : `${text5}
+`);
+          return v;
+        });
+      }
+      async save(name2, raw, opts) {
+        const spec2 = parseWrite(name2, raw);
+        return this.writes(async () => {
+          const dir = await this.writable(name2);
+          const cur = (await this.load()).get(name2)?.version;
+          if ((cur ?? null) !== opts.baseVersion) throw conflict(name2, cur, opts.baseVersion);
+          await this.writeDefinition(dir, spec2);
+          return contentVersion(spec2);
+        });
+      }
+      /**
+       * Writes a stored definition in the directory form: a setup script goes to `<name>.setup.sh`
+       * beside it (so a review reads it as a script), referenced as `{file}`. The script first, then
+       * the definition, each renamed into place, so a reader never sees a definition without its script.
+       */
+      async writeDefinition(dir, spec2) {
+        await mkdir(dir, { recursive: true });
+        const { name: name2, ...rest } = spec2;
+        const out2 = { ...rest };
+        if (spec2.setup?.script !== void 0) {
+          const script = `${name2}.setup.sh`;
+          await atomicWrite(join(dir, script), spec2.setup.script);
+          out2["setup"] = { ...spec2.setup, script: { file: script } };
+        }
+        await atomicWrite(join(dir, `${name2}.json`), `${JSON.stringify(out2, null, 2)}
+`);
+        if (spec2.setup?.script === void 0) await rm(join(dir, `${name2}.setup.sh`), { force: true });
+      }
+      remove(name2, opts = {}) {
+        return this.writes(async () => {
+          const dir = await this.writable(name2);
+          const cur = (await this.load()).get(name2)?.version;
+          if (cur === void 0) return false;
+          if (opts.baseVersion !== void 0 && cur !== opts.baseVersion) throw conflict(name2, cur, opts.baseVersion);
+          const path = join(dir, `${name2}.json`);
+          let script;
+          try {
+            const raw = JSON.parse(await readFile(path, "utf8"));
+            if (raw.setup?.script && typeof raw.setup.script === "object" && raw.setup.script.file === `${name2}.setup.sh`) script = join(dir, `${name2}.setup.sh`);
+          } catch {
+          }
+          await rm(path);
+          if (script) await rm(script, { force: true });
+          await rm(join(dir, `${name2}.draft.json`), { force: true });
+          return true;
+        });
+      }
+      saveDraft(name2, raw) {
+        const spec2 = parseWrite(name2, raw, `draft of environment ${name2}`);
+        return this.writes(async () => {
+          const dir = await this.writable(name2);
+          await mkdir(dir, { recursive: true });
+          await atomicWrite(join(dir, `${name2}.draft.json`), `${JSON.stringify(spec2, null, 2)}
+`);
+          return contentVersion(spec2);
+        });
+      }
+      async getDraft(name2) {
+        const dir = await this.writable(name2);
+        const path = join(dir, `${name2}.draft.json`);
+        let raw;
+        try {
+          raw = JSON.parse(await readFile(path, "utf8"));
+        } catch (err) {
+          if (err.code === "ENOENT") return void 0;
+          throw invalid(`${path}: ${err.message}`);
+        }
+        return contentVersion(parseWrite(name2, raw, path));
+      }
+      promote(name2, opts = {}) {
+        return this.writes(async () => {
+          const draft = await this.getDraft(name2);
+          if (!draft) throw new SandboxRouterError("not_found", `environment ${name2} has no draft to promote (${name2}.draft.json)`);
+          checkReviewedDraft(name2, draft, opts.draft);
+          const dir = await this.writable(name2);
+          await this.writeDefinition(dir, draft.spec);
+          await rm(join(dir, `${name2}.draft.json`), { force: true });
+          return draft;
+        });
+      }
+      async list() {
+        return [...(await this.load()).values()].map(summary).sort((a, b) => a.name.localeCompare(b.name));
+      }
+      async get(ref2) {
+        const r = parseEnvironmentRef(ref2);
+        if (!r) return void 0;
+        if (r.version !== void 0 && !HASH.test(r.version)) return void 0;
+        const cur = (await this.load()).get(r.name);
+        if (cur && (r.version === void 0 || r.version === cur.hash)) {
+          await this.keep(cur);
+          return cur;
+        }
+        if (r.version === void 0) return void 0;
+        const mem = this.seen.get(r.version);
+        if (mem?.name === r.name) return structuredClone(mem);
+        return this.readVersion(r.name, r.version);
+      }
+      /** Copies a version to the versions directory (once), so it stays resolvable after the definition changes. */
+      async keep(v) {
+        this.seen.set(v.hash, structuredClone(v));
+        const dir = this.o.versionsDir;
+        if (!dir) return;
+        const path = join(dir, `${v.hash}.json`);
+        try {
+          await readFile(path);
+          return;
+        } catch {
+        }
+        const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+        try {
+          await mkdir(dir, { recursive: true });
+          await writeFile(tmp, `${JSON.stringify(v.spec, null, 2)}
+`, { mode: 384 });
+          await rename(tmp, path);
+        } catch (err) {
+          await rm(tmp, { force: true }).catch(() => void 0);
+          process.emitWarning(`sandboxrouting: keeping environment ${v.name}@${v.hash} in ${dir} failed: ${err.message}`);
+        }
+      }
+      async readVersion(name2, hash2) {
+        const dir = this.o.versionsDir;
+        if (!dir) return void 0;
+        const path = join(dir, `${hash2}.json`);
+        let raw;
+        try {
+          raw = JSON.parse(await readFile(path, "utf8"));
+        } catch (err) {
+          if (err.code === "ENOENT") return void 0;
+          throw invalid(`${path}: ${err.message}`);
+        }
+        const spec2 = parseStoredEnvironment(raw, path);
+        const v = contentVersion(spec2);
+        if (v.name !== name2 || v.hash !== hash2) return void 0;
+        this.seen.set(hash2, v);
+        return v;
+      }
+    };
+  }
+});
+
+// ../src/core/environments/builds.ts
+import { createHash as createHash2 } from "node:crypto";
+function backoffMs(attempts) {
+  return Math.min(36e5, 6e4 * 4 ** Math.max(0, attempts - 1));
+}
+function transitionBuild(rec, ev, now) {
+  const at3 = iso3(now);
+  if (!rec) {
+    if (ev.type !== "queue") return void 0;
+    return { ...ev.build, state: "queued", attempts: 0, createdAt: at3, updatedAt: at3 };
+  }
+  const base74 = { ...rec, updatedAt: at3 };
+  switch (ev.type) {
+    case "queue": {
+      if (rec.state === "queued" || rec.state === "building" || rec.state === "ready" || rec.state === "retired") return rec;
+      if (rec.uncacheable && !ev.reset) return rec;
+      if (!ev.reset) return rec;
+      const out2 = { ...base74, ...ev.build, state: "queued", attempts: 0 };
+      delete out2.lastError;
+      delete out2.uncacheable;
+      delete out2.notBefore;
+      return out2;
+    }
+    case "claim": {
+      if (!claimable(rec, now, ev.maxAttempts)) return rec;
+      const out2 = { ...base74, state: "building", attempts: rec.attempts + 1, lease: { owner: ev.owner, until: iso3(now + ev.leaseSec * 1e3) } };
+      delete out2.notBefore;
+      delete out2.ref;
+      return out2;
+    }
+    case "snapshotted":
+      if (!holds(rec, ev.owner, now)) return rec;
+      return {
+        ...base74,
+        ref: ev.ref,
+        ...ev.expiresAt === void 0 ? {} : { expiresAt: ev.expiresAt },
+        ...ev.bytes === void 0 ? {} : { bytes: ev.bytes },
+        ...ev.sandboxId === void 0 ? {} : { sandboxId: ev.sandboxId }
+      };
+    case "built": {
+      if (!holds(rec, ev.owner, now)) return rec;
+      const out2 = {
+        ...base74,
+        state: "ready",
+        ref: ev.ref,
+        buildMs: ev.buildMs,
+        readyAt: at3,
+        ...ev.setupMs === void 0 ? {} : { setupMs: ev.setupMs },
+        ...ev.expiresAt === void 0 ? {} : { expiresAt: ev.expiresAt },
+        ...ev.bytes === void 0 ? {} : { bytes: ev.bytes }
+      };
+      delete out2.lease;
+      delete out2.lastError;
+      return out2;
+    }
+    case "failed": {
+      if (!holds(rec, ev.owner, now)) return rec;
+      const out2 = { ...base74, state: "failed", lastError: ev.error.slice(0, 2e3), notBefore: iso3(now + backoffMs(rec.attempts)) };
+      if (ev.uncacheable) out2.uncacheable = ev.uncacheable;
+      delete out2.lease;
+      delete out2.ref;
+      return out2;
+    }
+    case "leaseLapsed": {
+      if (rec.state !== "building" || !rec.lease || ms3(rec.lease.until) > now) return rec;
+      const error2 = `the router building it stopped (its lease ran out at ${rec.lease.until})`;
+      const out2 = rec.attempts >= ev.maxAttempts ? { ...base74, state: "failed", lastError: error2, notBefore: iso3(now + backoffMs(rec.attempts)) } : { ...base74, state: "queued", lastError: error2 };
+      delete out2.lease;
+      delete out2.ref;
+      return out2;
+    }
+    case "used":
+      return rec.state === "ready" ? { ...base74, usedAt: at3 } : rec;
+    case "retire":
+      if (rec.state === "building" || rec.state === "retired") return rec;
+      if (rec.ref === void 0) return void 0;
+      return { ...base74, state: "retired", retiredAt: at3, lastError: ev.reason };
+    case "deleted":
+      return rec.state === "retired" ? void 0 : rec;
+  }
+}
+function claimable(rec, now, maxAttempts) {
+  if (rec.state === "queued") return true;
+  if (rec.state !== "failed" || rec.uncacheable) return false;
+  return rec.attempts < maxAttempts && !(ms3(rec.notBefore) > now);
+}
+function buildStatus(rec, now, o) {
+  const view = (status2, why) => ({ ...rec, status: status2, usable: status2 === "ready", ...why ? { why } : {} });
+  switch (rec.state) {
+    case "ready":
+      if (ms3(rec.expiresAt) <= now) return view("stale", `the provider's artifact expired at ${rec.expiresAt}`);
+      if (o.prepareVersion !== rec.prepareVersion) return view("stale", `the adapter's prepare version is now ${o.prepareVersion ?? "none"} (built with ${rec.prepareVersion})`);
+      return view("ready");
+    case "failed":
+      if (rec.uncacheable) return view("failed", `not cacheable: ${rec.uncacheable}`);
+      if (rec.attempts < o.maxAttempts) return view("retrying", `attempt ${rec.attempts} of ${o.maxAttempts} failed; next after ${rec.notBefore}`);
+      return view("failed", `gave up after ${rec.attempts} attempts`);
+    default:
+      return view(rec.state);
+  }
+}
+function validateBuild(key4, b) {
+  if (!b || typeof b !== "object") return "not an object";
+  if (b.key !== key4) return `its key says ${String(b.key)}`;
+  if (!BUILD_STATES.includes(b.state)) return `unknown state ${String(b.state)}`;
+  if (typeof b.provider !== "string" || typeof b.environment !== "string" || typeof b.hash !== "string") return "missing environment, hash or provider";
+  if (b.state === "building" && !b.lease) return "building without a lease";
+  if ((b.state === "ready" || b.state === "retired") && typeof b.ref !== "string") return `${b.state} without a ref`;
+  return void 0;
+}
+function canPrepare(adapter) {
+  return Boolean(adapter.info.prepareVersion && (adapter.snapshotForReuse || adapter.buildPrepared));
+}
+function bakedRepo(repo) {
+  return repo.bake !== false && repo.ref !== void 0 && FULL_COMMIT.test(repo.ref);
+}
+function cacheable(applied) {
+  if (!applied || applied.setup?.cacheable === false) return false;
+  return applied.setup?.script !== void 0 || Boolean(applied.repos?.some(bakedRepo)) || Boolean(applied.files && Object.keys(applied.files).length);
+}
+function prepareHash(spec2, provider, prepareVersion) {
+  const applied = spec2.environment;
+  let byProvider = keyCache.get(applied);
+  if (!byProvider) keyCache.set(applied, byProvider = /* @__PURE__ */ new Map());
+  const memo = `${provider}
+${prepareVersion}
+${spec2.image ?? ""}
+${spec2.template?.[provider] ?? ""}`;
+  const hit = byProvider.get(memo);
+  if (hit) return hit;
+  const s2 = applied.setup;
+  const input = {
+    start: { image: spec2.image, template: spec2.template?.[provider], os: spec2.os },
+    setup: s2 ? { script: s2.script, asRoot: s2.asRoot, cwd: s2.cwd, network: s2.network ?? spec2.network } : void 0,
+    files: applied.files,
+    repos: (applied.repos ?? []).filter(bakedRepo).map((r) => ({ url: r.url, ref: r.ref, path: r.path, via: r.via, depth: r.depth })),
+    provider,
+    prepareVersion
+  };
+  const out2 = createHash2("sha256").update(canonicalJson(input)).digest("hex").slice(0, 12);
+  byProvider.set(memo, out2);
+  return out2;
+}
+function artifactName(environment, hash2, owner2, max = 63) {
+  const tail3 = owner2 ? `-${owner2}` : "";
+  const room = Math.max(1, max - 5 - hash2.length - tail3.length);
+  const env = environment.slice(0, room).replace(/-+$/, "") || "env";
+  return `sbr-${env}-${hash2}${tail3}`;
+}
+function plannedBuild(spec2, adapter) {
+  const applied = spec2.environment;
+  if (!applied || !cacheable(applied) || !canPrepare(adapter)) return void 0;
+  const provider = adapter.info.id;
+  const prepareVersion = adapter.info.prepareVersion;
+  const hash2 = prepareHash(spec2, provider, prepareVersion);
+  return {
+    key: buildKey(applied.name, hash2, provider),
+    environment: applied.name,
+    version: applied.version,
+    hash: hash2,
+    provider,
+    artifact: artifactName(applied.name, hash2),
+    via: adapter.snapshotForReuse ? "snapshot" : "recipe",
+    prepareVersion
+  };
+}
+function preparedBuild(data3, spec2, adapter, now) {
+  const planned = plannedBuild(spec2, adapter);
+  if (!planned) return void 0;
+  const rec = data3.environmentBuilds[planned.key];
+  if (!rec) return void 0;
+  return buildStatus(rec, now, { prepareVersion: adapter.info.prepareVersion, maxAttempts: 1 }).usable ? rec : void 0;
+}
+function measuredSetupMs(data3, environment, provider) {
+  const mine = [];
+  const all2 = [];
+  for (const rec of Object.values(data3.sandboxes)) {
+    const env = rec.environment;
+    const ms5 = env?.bringUp?.setupMs;
+    if (env?.name !== environment || ms5 === void 0 || env.start === "prepared" || env.bringUp?.state !== "done") continue;
+    const s2 = { at: rec.createdAt, ms: ms5 };
+    all2.push(s2);
+    if (rec.provider === provider) mine.push(s2);
+  }
+  const pick4 = (xs) => median(xs.sort((a, b) => a.at < b.at ? 1 : -1).slice(0, SETUP_SAMPLES).map((x) => x.ms));
+  return mine.length ? pick4(mine) : pick4(all2);
+}
+function searchNeedles(canary, secrets) {
+  const out2 = [{ needle: canary, what: "the build's marker" }];
+  const seen = /* @__PURE__ */ new Set([canary]);
+  for (const [name2, value] of Object.entries(secrets).sort(([a], [b]) => a.localeCompare(b))) {
+    if (value.length < MIN_SECRET_SEARCH_LENGTH) continue;
+    const bytes = Buffer.from(value, "utf8");
+    const b643 = bytes.subarray(0, bytes.length - bytes.length % 3).toString("base64");
+    for (const [needle, what] of [
+      [value, `the value of ${name2}`],
+      [b643, `the value of ${name2}, base64-encoded`]
+    ]) {
+      if (needle.length < MIN_SECRET_SEARCH_LENGTH || seen.has(needle)) continue;
+      seen.add(needle);
+      out2.push({ needle, what });
+    }
+  }
+  return out2;
+}
+function needleEnv(needles) {
+  const env = {};
+  needles.forEach(({ needle }, i) => {
+    const half = Math.floor(needle.length / 2);
+    env[`SBR_NEEDLE_${i}_A`] = needle.slice(0, half);
+    env[`SBR_NEEDLE_${i}_B`] = needle.slice(half);
+  });
+  return env;
+}
+function canarySearchScript(count = 1) {
+  const lines = [];
+  for (let i = 0; i < count; i++) lines.push(`n${i}="\${SBR_NEEDLE_${i}_A}\${SBR_NEEDLE_${i}_B}"`, `unset SBR_NEEDLE_${i}_A SBR_NEEDLE_${i}_B`);
+  lines.push(`[ \${#n0} -ge 16 ] || { echo "no marker"; exit 2; }`);
+  for (let i = 0; i < count; i++) {
+    lines.push(
+      `f=$(grep -rlsF -- "$n${i}" /etc "$HOME" /root /tmp/sbr-env 2>/dev/null | head -n 1)`,
+      `if [ -n "$f" ]; then echo "hit ${i} file $f"; exit 0; fi`,
+      `for e in /proc/[0-9]*/environ; do if tr '\\000' '\\n' < "$e" 2>/dev/null | grep -qF -- "$n${i}"; then echo "hit ${i} environment of $(dirname "$e")"; exit 0; fi; done`
+    );
+  }
+  lines.push("echo clean");
+  return lines.join("\n");
+}
+function recipeDockerfile(base74, applied) {
+  const lines = [`FROM ${base74}`];
+  const b643 = (s2) => Buffer.from(s2, "utf8").toString("base64");
+  for (const [to, f] of Object.entries(applied.files ?? {})) {
+    if (!("content" in f)) continue;
+    const content = f.encoding === "base64" ? f.content : b643(f.content);
+    const path = to.startsWith("/") ? to : `$HOME/${to}`;
+    const mode2 = f.mode === void 0 ? "" : ` && chmod ${f.mode.toString(8)} "${path}"`;
+    lines.push(`RUN mkdir -p "$(dirname "${path}")" && echo ${content} | base64 -d > "${path}"${mode2}`);
+  }
+  if (applied.setup?.script !== void 0) {
+    const cwd = applied.setup.cwd ? applied.setup.cwd.startsWith("/") ? applied.setup.cwd : `$HOME/${applied.setup.cwd}` : "$HOME";
+    lines.push(`RUN mkdir -p /tmp/sbr-env && echo ${b643(applied.setup.script)} | base64 -d > /tmp/sbr-env/setup.sh && cd "${cwd}" && if command -v bash >/dev/null; then bash -euo pipefail /tmp/sbr-env/setup.sh; else sh -eu /tmp/sbr-env/setup.sh; fi`);
+  }
+  return `${lines.join("\n")}
+`;
+}
+var BUILD_STATES, iso3, ms3, holds, FULL_COMMIT, keyCache, buildKey, ARTIFACT_PREFIX, SETUP_SAMPLES, median, CANARY_ENV, MIN_SECRET_SEARCH_LENGTH;
+var init_builds = __esm({
+  "../src/core/environments/builds.ts"() {
+    "use strict";
+    init_store();
+    BUILD_STATES = ["queued", "building", "ready", "failed", "retired"];
+    iso3 = (ms5) => new Date(ms5).toISOString();
+    ms3 = (s2) => s2 === void 0 ? Number.NaN : Date.parse(s2);
+    holds = (rec, owner2, now) => rec.state === "building" && rec.lease?.owner === owner2 && ms3(rec.lease.until) > now;
+    FULL_COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+    keyCache = /* @__PURE__ */ new WeakMap();
+    buildKey = (environment, hash2, provider) => `${environment}@${hash2}/${provider}`;
+    ARTIFACT_PREFIX = "sbr-";
+    SETUP_SAMPLES = 5;
+    median = (xs) => {
+      const s2 = [...xs].sort((a, b) => a - b);
+      return s2.length ? s2[Math.floor((s2.length - 1) / 2)] : void 0;
+    };
+    CANARY_ENV = "SBR_PREPARE_CANARY";
+    MIN_SECRET_SEARCH_LENGTH = 8;
+  }
+});
+
 // ../src/core/ledger.ts
-import { mkdir, readFile, rename, rm, stat, writeFile, open } from "node:fs/promises";
+var ledger_exports = {};
+__export(ledger_exports, {
+  FileLedger: () => FileLedger,
+  MemoryLedger: () => MemoryLedger,
+  defaultHome: () => defaultHome,
+  emptyLedger: () => emptyLedger,
+  newJobId: () => newJobId,
+  newSandboxId: () => newSandboxId
+});
+import { mkdir as mkdir2, readFile as readFile2, rename as rename2, rm as rm2, stat, writeFile as writeFile2, open } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import { randomBytes } from "node:crypto";
+import { dirname as dirname2, join as join2 } from "node:path";
+import { randomBytes as randomBytes2 } from "node:crypto";
 function defaultHome(env = process.env) {
-  return env["SBR_HOME"] ?? join(homedir(), ".sandboxrouting");
+  return env["SBR_HOME"] ?? join2(homedir(), ".sandboxrouting");
 }
 function newSandboxId() {
-  return `sbr_${randomBytes(9).toString("base64url")}`;
+  return `sbr_${randomBytes2(9).toString("base64url")}`;
 }
 function newJobId() {
-  return `job_${randomBytes(9).toString("base64url")}`;
+  return `job_${randomBytes2(9).toString("base64url")}`;
 }
 var emptyLedger, MemoryLedger, LOCK_STALE_MS, LOCK_WAIT_MS, FileLedger;
 var init_ledger = __esm({
@@ -4682,7 +5697,8 @@ var init_ledger = __esm({
     "use strict";
     init_state();
     init_state2();
-    emptyLedger = () => ({ version: 1, sandboxes: {}, marks: [], archivedUsd: {}, health: {}, jobs: {} });
+    init_builds();
+    emptyLedger = () => ({ version: 1, sandboxes: {}, marks: [], archivedUsd: {}, health: {}, jobs: {}, environmentBuilds: {}, environmentChecks: {} });
     MemoryLedger = class {
       data = emptyLedger();
       queue = Promise.resolve();
@@ -4705,14 +5721,14 @@ var init_ledger = __esm({
     FileLedger = class {
       path;
       lockPath;
-      constructor(path = join(defaultHome(), "ledger.json")) {
+      constructor(path = join2(defaultHome(), "ledger.json")) {
         this.path = path;
         this.lockPath = `${path}.lock`;
       }
       async read() {
         let raw;
         try {
-          raw = await readFile(this.path, "utf8");
+          raw = await readFile2(this.path, "utf8");
         } catch (err) {
           if (err.code === "ENOENT") return emptyLedger();
           throw err;
@@ -4722,6 +5738,8 @@ var init_ledger = __esm({
         data3.archivedUsd ??= {};
         data3.health ??= {};
         data3.jobs ??= {};
+        data3.environmentBuilds ??= {};
+        data3.environmentChecks ??= {};
         for (const rec of Object.values(data3.sandboxes)) {
           const problem = validateRecord(rec);
           if (problem) throw new Error(`${this.path}: sandbox ${rec.id}: ${problem}`);
@@ -4730,10 +5748,14 @@ var init_ledger = __esm({
           const problem = validateJob(job2);
           if (problem) throw new Error(`${this.path}: job ${job2.id}: ${problem}`);
         }
+        for (const [key4, build] of Object.entries(data3.environmentBuilds)) {
+          const problem = validateBuild(key4, build);
+          if (problem) throw new Error(`${this.path}: environment build ${key4}: ${problem}`);
+        }
         return data3;
       }
       async update(fn) {
-        await mkdir(dirname(this.path), { recursive: true });
+        await mkdir2(dirname2(this.path), { recursive: true });
         await this.lock();
         try {
           const data3 = await this.read();
@@ -4743,11 +5765,11 @@ var init_ledger = __esm({
           if (JSON.stringify(data3) !== before2) await this.writeWhole(after2);
           return out2;
         } finally {
-          await rm(this.lockPath, { force: true });
+          await rm2(this.lockPath, { force: true });
         }
       }
       async writeWhole(content) {
-        const tmp = `${this.path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+        const tmp = `${this.path}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
         try {
           const fh = await open(tmp, "w", 384);
           try {
@@ -4756,9 +5778,9 @@ var init_ledger = __esm({
           } finally {
             await fh.close();
           }
-          await rename(tmp, this.path);
+          await rename2(tmp, this.path);
         } catch (err) {
-          await rm(tmp, { force: true }).catch(() => void 0);
+          await rm2(tmp, { force: true }).catch(() => void 0);
           throw err;
         }
       }
@@ -4766,7 +5788,7 @@ var init_ledger = __esm({
         const started = Date.now();
         for (; ; ) {
           try {
-            await writeFile(this.lockPath, `${process.pid} ${(/* @__PURE__ */ new Date()).toISOString()}`, { flag: "wx" });
+            await writeFile2(this.lockPath, `${process.pid} ${(/* @__PURE__ */ new Date()).toISOString()}`, { flag: "wx" });
             return;
           } catch (err) {
             if (err.code !== "EEXIST") throw err;
@@ -4774,8 +5796,8 @@ var init_ledger = __esm({
           try {
             const st = await stat(this.lockPath);
             if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-              const stolen = `${this.lockPath}.stale.${randomBytes(4).toString("hex")}`;
-              await rename(this.lockPath, stolen).then(() => rm(stolen, { force: true }), () => void 0);
+              const stolen = `${this.lockPath}.stale.${randomBytes2(4).toString("hex")}`;
+              await rename2(this.lockPath, stolen).then(() => rm2(stolen, { force: true }), () => void 0);
               continue;
             }
           } catch {
@@ -4796,11 +5818,12 @@ __export(config_exports, {
   configSchema: () => configSchema,
   jobPolicySchema: () => jobPolicySchema,
   loadConfig: () => loadConfig,
+  loadConfigFile: () => loadConfigFile,
   parseConfig: () => parseConfig,
   strategyNameFor: () => strategyNameFor
 });
-import { readFile as readFile2 } from "node:fs/promises";
-import { join as join2 } from "node:path";
+import { readFile as readFile3 } from "node:fs/promises";
+import { join as join3, resolve as resolve2 } from "node:path";
 function strategyNameFor(config2, spec2) {
   return spec2?.strategy ?? config2.routing.strategy ?? config2.policy ?? DEFAULT_STRATEGY;
 }
@@ -4808,11 +5831,16 @@ function parseConfig(input) {
   return configSchema.parse(input ?? {});
 }
 async function loadConfig(env = process.env, cwd = process.cwd()) {
-  const candidates = env["SBR_CONFIG"] ? [env["SBR_CONFIG"]] : [join2(cwd, "sandboxrouting.json"), join2(defaultHome(env), "config.json")];
+  return (await loadConfigFile(env, cwd)).config;
+}
+async function loadConfigFile(env = process.env, cwd = process.cwd()) {
+  const candidates = env["SBR_CONFIG"] ? [env["SBR_CONFIG"]] : [join3(cwd, "sandboxrouting.json"), join3(defaultHome(env), "config.json")];
   let raw = {};
+  let found;
   for (const path of candidates) {
     try {
-      raw = JSON.parse(await readFile2(path, "utf8"));
+      raw = JSON.parse(await readFile3(path, "utf8"));
+      found = path;
       break;
     } catch (err) {
       if (err.code === "ENOENT" && !env["SBR_CONFIG"]) continue;
@@ -4828,14 +5856,15 @@ async function loadConfig(env = process.env, cwd = process.cwd()) {
     if (env["SBR_REPORT_TOKEN"]) report.token = env["SBR_REPORT_TOKEN"];
     if (env["SBR_REPORT"] === "0" || env["SBR_REPORT"] === "false") report.enabled = false;
   }
-  return config2;
+  return found === void 0 ? { config: config2 } : { config: config2, path: resolve2(cwd, found) };
 }
-var freeTierSchema, providerConfigSchema, secretPresetSchema, brokerSchema, routingSchema, jobPolicySchema, configSchema, DEFAULT_STRATEGY;
+var freeTierSchema, providerConfigSchema, secretPresetSchema, brokerSchema, routingSchema, jobPolicySchema, environmentsSchema, configSchema, DEFAULT_STRATEGY;
 var init_config = __esm({
   "../src/core/config.ts"() {
     "use strict";
     init_zod();
     init_ledger();
+    init_schema();
     freeTierSchema = external_exports.discriminatedUnion("kind", [
       external_exports.object({ kind: external_exports.literal("none") }),
       external_exports.object({ kind: external_exports.literal("one-time-credit"), usd: external_exports.number().nonnegative() }),
@@ -4872,7 +5901,13 @@ var init_config = __esm({
        * Brokered-secret protection override, e.g. `sealed` for a provider whose egress you locked
        * to the broker yourself (a VPC rule, a Kubernetes NetworkPolicy). See docs/brokered-secrets.md.
        */
-      secretProtection: external_exports.enum(["injected", "brokered", "sealed", "native"]).optional()
+      secretProtection: external_exports.enum(["injected", "brokered", "sealed", "native"]).optional(),
+      /**
+       * Egress the router can't set per box but an operator did (a template, an account or VPC
+       * policy): `none` (no egress at all) or `egress-to-proxy` (locked to the router's proxy,
+       * `secrets.broker.proxyUrl`). `sbr environment check` verifies it. See docs/environments.md, "Network".
+       */
+      network: external_exports.object({ declared: external_exports.enum(["none", "egress-to-proxy"]) }).strict().optional()
     }).strict();
     secretPresetSchema = external_exports.object({
       hosts: external_exports.array(external_exports.string().min(1)).min(1),
@@ -4900,7 +5935,16 @@ var init_config = __esm({
        */
       resolve: external_exports.enum(["broker", "router"]).default("broker"),
       /** More presets, or overrides of the built-in ones, by name. */
-      presets: external_exports.record(secretPresetSchema).default({})
+      presets: external_exports.record(secretPresetSchema).default({}),
+      /**
+       * The broker's forward proxy as sandboxes reach it: `https://broker.example.com:8443` (TLS to
+       * the proxy, the default `sbr broker` serves on its own port) or `http://…`. Set, a sandbox
+       * whose provider can lock its egress to one host may have an environment's network policy
+       * enforced by the proxy (docs/environments.md, "Network": `router`).
+       */
+      proxyUrl: external_exports.string().url().refine((u) => /^https?:\/\//.test(u), "proxyUrl is http:// or https://").optional(),
+      /** The proxy's static addresses, for providers whose allowlists take only IPs or CIDRs (Koyeb, Beam). */
+      proxyAddresses: external_exports.array(external_exports.string().ip()).optional()
     }).strict().default({});
     routingSchema = external_exports.object({
       /** Strategy name: free-first, cheapest, balanced, fastest, spread, or one you registered. */
@@ -4949,6 +5993,78 @@ var init_config = __esm({
       maxMemoryMiB: external_exports.number().int().positive().default(16384),
       maxCheckpointBytes: external_exports.number().int().positive().default(256 * 1024 * 1024)
     }).strict();
+    environmentsSchema = external_exports.object({
+      /** Applied to a request that names no environment. Unset by default; a request's `environment: ""` opts out. */
+      default: external_exports.string().min(1).optional(),
+      /** The directory of `<name>.json` definitions. Relative to the config file. Default `environments` next to it. */
+      dir: external_exports.string().min(1).optional(),
+      /** A few small definitions inline, by name. The same name here and in `dir` is an error. */
+      definitions: external_exports.record(environmentSourceSchema).superRefine((defs, ctx) => {
+        for (const k of Object.keys(defs)) {
+          if (!ENVIRONMENT_NAME.test(k)) ctx.addIssue({ code: external_exports.ZodIssueCode.custom, path: [k], message: `"${k}" is not an environment name (a-z, 0-9 and '-', at most 64)` });
+        }
+      }).default({}),
+      /** Attempts per prepared build before it stays failed. */
+      maxBuildAttempts: external_exports.number().int().positive().default(3),
+      /** Prepared artifacts kept per provider (the sweep retires the least recently used beyond it). */
+      maxPreparedPerProvider: external_exports.number().int().positive().default(20),
+      /** A prepared build of a superseded version is retired this long after it was last used. */
+      retireAfterSec: external_exports.number().int().nonnegative().default(86400),
+      /** More network presets, or overrides of the built-in ones, by name. */
+      networkPresets: external_exports.record(external_exports.object({ hosts: external_exports.array(external_exports.string().min(1)).min(1) }).strict()).default({}),
+      mcp: external_exports.object({
+        /** Environments an MCP client may name (globs). Default any. */
+        mayUse: external_exports.array(external_exports.string().min(1)).default(["*"]),
+        /** Let an MCP client save a draft version for a person to promote. */
+        mayPropose: external_exports.boolean().default(false),
+        /** Let an MCP client run `check_environment`, which creates a box per provider. Off by default. */
+        mayCheck: external_exports.boolean().default(false)
+      }).strict().default({}),
+      /**
+       * `sbr environment check` results (docs/environments.md, "Checking it"): how long a recorded
+       * result counts for routing, and checks to run on a schedule (`sbr serve`, the hosted router's
+       * POST /internal/checks, or `router.environments.runScheduledChecks()`).
+       */
+      checks: external_exports.object({
+        /** A recorded result older than this is ignored: a failed network check stops downgrading its provider. */
+        maxAgeDays: external_exports.number().positive().default(30),
+        schedule: external_exports.array(
+          external_exports.object({
+            /** The environment to check (`name`; the current version at each run). */
+            environment: external_exports.string().min(1),
+            /** Providers to check it on. Default: every provider routing would use for it (a downgraded one included). */
+            providers: external_exports.array(external_exports.string().min(1)).min(1).optional(),
+            /** Due once the environment's latest check on a provider is this old. */
+            everyHours: external_exports.number().positive()
+          }).strict()
+        ).default([])
+      }).strict().default({}),
+      /** Let `sbr serve` take writes to definitions over REST. Off: definitions are files. */
+      restWrites: external_exports.boolean().default(false),
+      /**
+       * Let REST and MCP callers name an environment's earlier version (`name@version`). Off: they
+       * get only the current one, so narrowing an environment can't be undone by asking for the old
+       * hash. The SDK and the CLI (a person's surfaces) always may; jobs and moves keep the version
+       * they pinned whatever this says.
+       */
+      allowOldVersions: external_exports.boolean().default(false),
+      /**
+       * `lazy`: the first create on a provider queues a prepared build there. `explicit`: only
+       * `sbr environment prepare`. Unset: lazy for `sbr serve`, explicit for the
+       * one-shot CLI and the SDK (`RouterOptions.prepare`, `router.setPrepareDefault`).
+       */
+      prepare: external_exports.enum(["lazy", "explicit"]).optional(),
+      /**
+       * The OCI image tier (docs/environments.md, "Images"): build `FROM <image>` + files + setup
+       * with local Docker, tagged `<registry>/sbr-<env>:<hash12>`. Pushed only with `registry`; without
+       * one the image stays local and only the docker provider starts from it.
+       */
+      imageBuilder: external_exports.object({
+        via: external_exports.literal("docker"),
+        /** Where to push, e.g. ghcr.io/acme/sbr-envs. Unset: build and tag locally, push nothing. */
+        registry: external_exports.string().regex(/^[a-z0-9.-]+(:[0-9]+)?(\/[a-z0-9._-]+)*$/, "a registry and path, e.g. ghcr.io/acme/sbr-envs").optional()
+      }).strict().optional()
+    }).strict().default({});
     configSchema = external_exports.object({
       /** Legacy name for `routing.strategy` (`free-first` or `cheapest`); `routing.strategy` wins. */
       policy: external_exports.string().optional(),
@@ -5015,6 +6131,7 @@ var init_config = __esm({
        * SBR_REPORT_TOKEN). Only ids, providers, sizes, times, states and prices leave the machine,
        * plus the metadata keys listed here. See src/report/.
        */
+      environments: environmentsSchema,
       report: external_exports.object({
         url: external_exports.string().url().optional(),
         token: external_exports.string().min(1).optional(),
@@ -5098,9 +6215,9 @@ function billableSeconds(rec, window, now) {
   if (rec.state === "creating") return 0;
   let total = 0;
   for (const seg of rec.segments) {
-    let end = seg.end ? ms3(seg.end) : now;
-    if (!seg.end && rec.state === "running") end = Math.min(end, ms3(rec.expiresAt));
-    const a = Math.max(ms3(seg.start), window.from);
+    let end = seg.end ? ms4(seg.end) : now;
+    if (!seg.end && rec.state === "running") end = Math.min(end, ms4(rec.expiresAt));
+    const a = Math.max(ms4(seg.start), window.from);
     const b = Math.min(end, window.to);
     if (b > a) total += (b - a) / 1e3;
   }
@@ -5142,7 +6259,7 @@ function spend(data3, provider, pricing, window, now) {
   return { usd: usd3, sandboxSeconds };
 }
 function committedSeconds(rec, now) {
-  if (rec.state === "running") return Math.max(0, ms3(rec.expiresAt) - now) / 1e3;
+  if (rec.state === "running") return Math.max(0, ms4(rec.expiresAt) - now) / 1e3;
   if (rec.state === "creating") return rec.timeoutSec ?? 0;
   return 0;
 }
@@ -5231,12 +6348,12 @@ function paidSpendThisMonth(info, cfg, data3, now) {
 function liveCount(data3, provider, now, isLive2) {
   return Object.values(data3.sandboxes).filter((r) => r.provider === provider && isLive2(r, now)).length;
 }
-var ms3, monthKey, DEFAULT_ACTIVE_CPU_SHARE;
+var ms4, monthKey, DEFAULT_ACTIVE_CPU_SHARE;
 var init_metering = __esm({
   "../src/core/metering.ts"() {
     "use strict";
     init_marks();
-    ms3 = (s2) => Date.parse(s2);
+    ms4 = (s2) => Date.parse(s2);
     monthKey = (t) => new Date(t).toISOString().slice(0, 7);
     DEFAULT_ACTIVE_CPU_SHARE = 0.3;
   }
@@ -5267,7 +6384,7 @@ function providerHealth(data3, provider, now, cfg) {
   const health = {
     samples: samples.length,
     successRate: (okWeight + PRIOR_RATE * PRIOR_WEIGHT) / (weight + PRIOR_WEIGHT),
-    createP50Ms: median(latencies),
+    createP50Ms: median2(latencies),
     consecutiveFailures,
     lastFailureAt,
     circuit: "closed"
@@ -5277,7 +6394,7 @@ function providerHealth(data3, provider, now, cfg) {
   const openUntil = lastFailureAt + cooldownMs;
   return now < openUntil ? { ...health, circuit: "open", openUntil } : { ...health, circuit: "half-open" };
 }
-function median(sorted) {
+function median2(sorted) {
   if (!sorted.length) return void 0;
   const mid = sorted.length >> 1;
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
@@ -5293,9 +6410,212 @@ var init_health = __esm({
   }
 });
 
+// ../src/core/environments/compile.ts
+function ipv4Text(n) {
+  return [24, 16, 8, 0].map((s2) => n >>> s2 & 255).join(".");
+}
+function ipv6Text(n) {
+  const groups = Array.from({ length: 8 }, (_, i) => Number(n >> BigInt((7 - i) * 16) & 0xffffn));
+  let best = -1;
+  let len2 = 0;
+  for (let i = 0; i < 8; ) {
+    let j = i;
+    while (j < 8 && groups[j] === 0) j++;
+    if (j - i > len2) [best, len2] = [i, j - i];
+    i = j > i ? j : i + 1;
+  }
+  const hex = groups.map((g) => g.toString(16));
+  if (len2 < 2) return hex.join(":");
+  return `${hex.slice(0, best).join(":")}::${hex.slice(best + len2).join(":")}`;
+}
+function entryText(e) {
+  const port2 = "port" in e && e.port !== void 0 ? `:${e.port}` : "";
+  switch (e.kind) {
+    case "host":
+      return `${e.host}${port2}`;
+    case "wildcard":
+      return `*.${e.suffix}${port2}`;
+    case "ipv4":
+      return `${ipv4Text(e.addr)}${port2}`;
+    case "cidr4":
+      return `${ipv4Text(e.addr)}/${e.bits}`;
+    case "ipv6":
+      return port2 ? `[${ipv6Text(e.addr)}]${port2}` : ipv6Text(e.addr);
+    case "cidr6":
+      return `${ipv6Text(e.addr)}/${e.bits}`;
+  }
+}
+function addressText(e) {
+  return e.kind === "ipv4" || e.kind === "cidr4" ? ipv4Text(e.addr) : ipv6Text(e.addr);
+}
+function normalize(entries) {
+  const unique = [...new Map(entries.map((e) => [e.text, e])).values()];
+  const kept = unique.filter((e, i) => !unique.some((o, j) => j !== i && covers(o, e) && !(covers(e, o) && j > i)));
+  return kept.sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || (a.text < b.text ? -1 : a.text > b.text ? 1 : 0));
+}
+function compileNetwork(policy) {
+  const p = policy ?? { mode: "open" };
+  const allow = p.mode === "limited" ? normalize(parseNetworkEntries(p.allow).map(compileEntry)) : [];
+  const mode2 = p.mode === "limited" && !allow.length ? "none" : p.mode;
+  const own = normalize(parseNetworkEntries(p.deny).map(compileEntry));
+  const deny = [...own, ...METADATA_DENY.filter((m4) => !own.some((o) => covers(o, m4)))];
+  return { mode: mode2, allow, deny, dns: mode2 === "none" ? false : p.dns ?? true };
+}
+function sameNetwork(a, b) {
+  const key4 = (n) => JSON.stringify([n.mode, n.dns, n.allow.map((e) => e.text), n.deny.map((e) => e.text)]);
+  return key4(a) === key4(b);
+}
+function overlaps(a, b) {
+  return covers(a, b) || covers(b, a);
+}
+var METADATA_ENDPOINTS, KIND_ORDER, compileEntry, METADATA_DENY;
+var init_compile = __esm({
+  "../src/core/environments/compile.ts"() {
+    "use strict";
+    init_entries();
+    METADATA_ENDPOINTS = ["169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254", "metadata.google.internal"];
+    KIND_ORDER = { host: 0, wildcard: 1, ipv4: 2, cidr4: 3, ipv6: 4, cidr6: 5 };
+    compileEntry = (e) => ({ ...e, text: entryText(e) });
+    METADATA_DENY = parseNetworkEntries([...METADATA_ENDPOINTS]).map((e) => ({ ...compileEntry(e), implicit: true }));
+  }
+});
+
+// ../src/core/environments/egress.ts
+function locksEgress(info) {
+  return info.egressLock ?? (info.egress?.control === "force-proxy" && info.egress.setAt === "create" && info.egress.enforced === "outside");
+}
+function private4(addr, bits2) {
+  return PRIVATE4.some(([net2, nb]) => {
+    const n = parseIpv4(net2);
+    const mask = (b) => b === 0 ? 0 : 4294967295 << 32 - b >>> 0;
+    return (addr & mask(nb)) >>> 0 === n || bits2 <= nb && (n & mask(bits2)) >>> 0 === (addr & mask(bits2)) >>> 0;
+  });
+}
+function isPrivate(e) {
+  if (e.kind === "ipv4") return private4(e.addr, 32);
+  if (e.kind === "cidr4") return private4(e.addr, e.bits);
+  if (e.kind === "ipv6") return e.addr === 1n || e.addr >> 121n === 0x7en || e.addr >> 118n === 0x3fan;
+  if (e.kind === "cidr6") return e.bits <= 7 || e.addr >> 121n === 0x7en || e.addr >> 118n === 0x3fan;
+  return false;
+}
+function portProblem(id2, eg, e) {
+  if (e.port === void 0) return void 0;
+  if (has(eg, "port") && eg.hostPorts && !eg.hostPorts.includes(e.port)) return `${id2} matches host names on port${eg.hostPorts.length > 1 ? "s" : ""} ${eg.hostPorts.join(" and ")} only, so ${e.text} can't be expressed`;
+  if (has(eg, "port")) return void 0;
+  if (eg.hostPorts?.length === 1 && eg.hostPorts[0] === e.port) return void 0;
+  if (eg.hostPorts) return `${id2} matches host names on port${eg.hostPorts.length > 1 ? "s" : ""} ${eg.hostPorts.join(" and ")} together and takes no port per destination, so ${e.text} can't be expressed`;
+  return `${id2} takes no port per destination, so ${e.text} can't be expressed`;
+}
+function entryProblem(id2, eg, e, all2) {
+  const refused15 = (m4) => eg.refused?.[m4];
+  switch (e.kind) {
+    case "host": {
+      if (refused15("host")) return `${refused15("host")} (${e.text})`;
+      if (!has(eg, "host")) return `${id2} takes only ${describeKinds(eg)}, not host names like ${e.text}`;
+      return portProblem(id2, eg, e);
+    }
+    case "wildcard": {
+      const r = refused15("wildcard") ?? refused15("wildcard-apex") ?? refused15("wildcard-one-label");
+      if (r) return `${r} (${e.text})`;
+      if (has(eg, "wildcard")) return portProblem(id2, eg, e);
+      if (has(eg, "wildcard-apex")) {
+        const apex = all2.some((o) => o.kind === "host" && o.host === e.suffix && o.port === e.port);
+        if (!apex) return `${id2}'s ${e.text} also matches ${e.suffix} itself, which the policy doesn't allow`;
+        return portProblem(id2, eg, e);
+      }
+      if (has(eg, "wildcard-one-label")) return `${id2}'s wildcards match one label only, not every depth like ${e.text}`;
+      if (!has(eg, "host")) return `${id2} takes only ${describeKinds(eg)}, not host names like ${e.text}`;
+      return `${id2} takes no wildcards (${e.text})`;
+    }
+    case "ipv4":
+    case "ipv6": {
+      const exact = e.kind === "ipv4" ? "ip" : "ipv6";
+      const cidr = e.kind === "ipv4" ? "cidr4" : "cidr6";
+      const r = refused15(exact);
+      if (r) return `${r} (${e.text})`;
+      if (!has(eg, exact) && !has(eg, cidr)) return `${id2} takes only ${describeKinds(eg)}, not ${e.kind === "ipv4" ? "IPv4" : "IPv6"} addresses like ${e.text}`;
+      if (e.port !== void 0 && !has(eg, "port")) return `${id2} takes no port per destination, so ${e.text} can't be expressed`;
+      if (eg.blocksPrivate && isPrivate(e)) return `${id2} always blocks private addresses like ${e.text}`;
+      return void 0;
+    }
+    case "cidr4":
+    case "cidr6": {
+      const r = refused15(e.kind);
+      if (r) return `${r} (${e.text})`;
+      if (!has(eg, e.kind)) return `${id2} takes only ${describeKinds(eg)}, not ${e.kind === "cidr4" ? "IPv4" : "IPv6"} ranges like ${e.text}`;
+      if (eg.blocksPrivate && isPrivate(e)) return `${id2} always blocks private addresses like ${e.text}`;
+      return void 0;
+    }
+  }
+}
+function describeKinds(eg) {
+  const words2 = [];
+  if (has(eg, "host")) words2.push("host names");
+  if (has(eg, "wildcard") || has(eg, "wildcard-apex") || has(eg, "wildcard-one-label")) words2.push("wildcards");
+  if (has(eg, "ip") || has(eg, "ipv6")) words2.push("IP addresses");
+  if (has(eg, "cidr4") || has(eg, "cidr6")) words2.push("CIDRs");
+  if (!words2.length) return "nothing";
+  return words2.length === 1 ? words2[0] : `${words2.slice(0, -1).join(", ")} and ${words2.at(-1)}`;
+}
+function egressProblem(n, info) {
+  const id2 = info.id;
+  const eg = info.egress;
+  const own = n.deny.filter((d) => !d.implicit);
+  if (n.mode === "open" && !own.length) return void 0;
+  if (n.mode === "open" && (!eg || eg.control !== "allowlist" && eg.control !== "force-proxy" || !eg.denylist?.length)) return `${id2} has no deny list for ${own[0].text}`;
+  if (n.mode === "open" && eg.openDeny === false) return `${id2}'s deny list works only beside an allowlist, not on an open box (${own[0].text})`;
+  if (!eg || eg.control === "none") return `${id2} can't limit egress`;
+  if (eg.enforced === "inside") return `${id2}'s egress rules run inside the box, where root can undo them`;
+  if (eg.setAt === "template" || eg.setAt === "account") return `${id2} sets egress per ${eg.setAt}, not per box (an operator can declare it: providers.${id2}.network.declared)`;
+  if (n.mode === "open") {
+    const bad = own.find((d) => !eg.denylist.includes(kindOf(d)) && !(d.kind === "ipv4" && eg.denylist.includes("cidr4")));
+    return bad ? `${id2}'s deny list takes no ${bad.kind === "host" || bad.kind === "wildcard" ? "host names" : "entries"} like ${bad.text}` : void 0;
+  }
+  if (n.mode === "none") return eg.inexact?.none;
+  if (eg.control === "toggle") return `${id2} can only turn egress on or off`;
+  if (eg.inexact?.limited) return eg.inexact.limited;
+  for (const e of n.allow) {
+    const p = entryProblem(id2, eg, e, n.allow);
+    if (p) return p;
+  }
+  if (eg.maxEntries !== void 0 && n.allow.length > eg.maxEntries) return `${n.allow.length} destinations, over ${id2}'s limit of ${eg.maxEntries}`;
+  const names = n.allow.some(isName);
+  const dns = eg.dnsWithAllowlist;
+  if (n.dns && names && dns === "blocked") return `${id2} blocks DNS under an allowlist, so the names in it wouldn't resolve`;
+  if (!n.dns && (dns === "allowed" || dns === "filtered")) return `${id2} keeps DNS open under an allowlist, and the policy turns DNS off`;
+  if (!n.dns && dns === void 0) return `${id2} doesn't say whether DNS stays open under an allowlist, and the policy turns DNS off`;
+  for (const d of n.deny) {
+    const inside = n.allow.find((a) => overlaps(a, d));
+    if (!inside) continue;
+    const ok = eg.denylist?.includes(kindOf(d)) || d.kind === "ipv4" && eg.denylist?.includes("cidr4") || d.kind === "ipv6" && eg.denylist?.includes("cidr6");
+    const why = !eg.denylist?.length ? "it has no deny list" : !ok ? "its deny list takes no such entry" : !eg.denyWins ? "an allow entry wins over a deny entry there" : void 0;
+    if (why) return `${id2} can't refuse ${d.text} inside the allowed ${inside.text} (${why})`;
+  }
+  return void 0;
+}
+var has, PRIVATE4, isName, kindOf;
+var init_egress = __esm({
+  "../src/core/environments/egress.ts"() {
+    "use strict";
+    init_compile();
+    init_entries();
+    has = (eg, m4) => eg.match.includes(m4);
+    PRIVATE4 = [
+      ["10.0.0.0", 8],
+      ["172.16.0.0", 12],
+      ["192.168.0.0", 16],
+      ["127.0.0.0", 8],
+      ["169.254.0.0", 16],
+      ["100.64.0.0", 10]
+    ];
+    isName = (e) => e.kind === "host" || e.kind === "wildcard";
+    kindOf = (e) => e.kind === "ipv4" ? "ip" : e.kind;
+  }
+});
+
 // ../src/core/secrets/types.ts
 var SecretError, isSecretRef, hasSecretRefs;
-var init_types4 = __esm({
+var init_types5 = __esm({
   "../src/core/secrets/types.ts"() {
     "use strict";
     SecretError = class extends Error {
@@ -5312,46 +6632,46 @@ var init_types4 = __esm({
 });
 
 // ../src/core/secrets/bindings.ts
-import { randomBytes as randomBytes2 } from "node:crypto";
+import { randomBytes as randomBytes3 } from "node:crypto";
 function newPlaceholder() {
-  return `sbr_ph_${randomBytes2(18).toString("base64url")}`;
+  return `sbr_ph_${randomBytes3(18).toString("base64url")}`;
 }
 function headerValue(b, value) {
   return b.format.split("{value}").join(value);
 }
 function normalizeSecrets(secrets, presets = SECRET_PRESETS, opts = {}) {
   if (secrets === void 0) return [];
-  if (!secrets || typeof secrets !== "object" || Array.isArray(secrets)) throw invalid("secrets must be an object of variable name \u2192 binding");
+  if (!secrets || typeof secrets !== "object" || Array.isArray(secrets)) throw invalid2("secrets must be an object of variable name \u2192 binding");
   const out2 = [];
-  for (const [name, raw] of Object.entries(secrets)) {
-    if (!ENV_NAME.test(name)) throw invalid(`secrets: ${JSON.stringify(name)} isn't a variable name`);
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw invalid(`secrets.${name} must be an object`);
+  for (const [name2, raw] of Object.entries(secrets)) {
+    if (!ENV_NAME.test(name2)) throw invalid2(`secrets: ${JSON.stringify(name2)} isn't a variable name`);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw invalid2(`secrets.${name2} must be an object`);
     const given = raw;
-    const inferred = given.preset === void 0 && given.hosts === void 0 ? Object.entries(presets).find(([, p]) => p.keyEnv.includes(name))?.[0] : void 0;
+    const inferred = given.preset === void 0 && given.hosts === void 0 ? Object.entries(presets).find(([, p]) => p.keyEnv.includes(name2))?.[0] : void 0;
     const spec2 = inferred ? { ...given, preset: inferred } : given;
     const preset = spec2.preset === void 0 ? void 0 : presets[spec2.preset];
-    if (spec2.preset !== void 0 && !preset) throw invalid(`secrets.${name}: unknown preset ${JSON.stringify(spec2.preset)} (known: ${Object.keys(presets).join(", ")})`);
+    if (spec2.preset !== void 0 && !preset) throw invalid2(`secrets.${name2}: unknown preset ${JSON.stringify(spec2.preset)} (known: ${Object.keys(presets).join(", ")})`);
     const hasRef = typeof spec2.ref === "string" && spec2.ref !== "";
     const hasValue = typeof spec2.value === "string" && spec2.value !== "";
-    if (hasRef === hasValue) throw invalid(`secrets.${name}: give exactly one of ref (op://\u2026) or value`);
-    if (hasRef && !isSecretRef(spec2.ref)) throw invalid(`secrets.${name}.ref must be a secret reference (op://vault/item/field)`);
+    if (hasRef === hasValue) throw invalid2(`secrets.${name2}: give exactly one of ref (op://\u2026) or value`);
+    if (hasRef && !isSecretRef(spec2.ref)) throw invalid2(`secrets.${name2}.ref must be a secret reference (op://vault/item/field)`);
     const hosts = (spec2.hosts ?? preset?.hosts ?? []).map((h) => String(h).toLowerCase());
-    if (!hosts.length) throw invalid(`secrets.${name}: give hosts (where the value may be sent) or a preset (${Object.keys(presets).join(", ")})`);
-    for (const h of hosts) if (!HOST.test(h)) throw invalid(`secrets.${name}: ${JSON.stringify(h)} isn't a host name (exact, or *.example.com)`);
+    if (!hosts.length) throw invalid2(`secrets.${name2}: give hosts (where the value may be sent) or a preset (${Object.keys(presets).join(", ")})`);
+    for (const h of hosts) if (!HOST.test(h)) throw invalid2(`secrets.${name2}: ${JSON.stringify(h)} isn't a host name (exact, or *.example.com)`);
     const header = spec2.header ?? preset?.header ?? "Authorization";
-    if (!HEADER.test(header)) throw invalid(`secrets.${name}.header isn't a header name`);
+    if (!HEADER.test(header)) throw invalid2(`secrets.${name2}.header isn't a header name`);
     const format = spec2.format ?? preset?.format ?? "{value}";
-    if (typeof format !== "string" || !format.includes("{value}") || /[\r\n]/.test(format)) throw invalid(`secrets.${name}.format must contain {value} and no line breaks`);
+    if (typeof format !== "string" || !format.includes("{value}") || /[\r\n]/.test(format)) throw invalid2(`secrets.${name2}.format must contain {value} and no line breaks`);
     const placeholder = spec2.placeholder ?? opts.placeholders?.() ?? newPlaceholder();
     if (typeof placeholder !== "string" || placeholder.length < 12 || !/^[\x21-\x7e]+$/.test(placeholder)) {
-      throw invalid(`secrets.${name}.placeholder must be at least 12 printable characters with no spaces`);
+      throw invalid2(`secrets.${name2}.placeholder must be at least 12 printable characters with no spaces`);
     }
     const baseUrlEnv = spec2.baseUrlEnv ?? preset?.baseUrlEnv;
-    if (baseUrlEnv !== void 0 && !ENV_NAME.test(baseUrlEnv)) throw invalid(`secrets.${name}.baseUrlEnv isn't a variable name`);
+    if (baseUrlEnv !== void 0 && !ENV_NAME.test(baseUrlEnv)) throw invalid2(`secrets.${name2}.baseUrlEnv isn't a variable name`);
     const baseUrlPath = spec2.baseUrlPath ?? preset?.baseUrlPath ?? "";
-    if (!PATH.test(baseUrlPath)) throw invalid(`secrets.${name}.baseUrlPath must be a path such as /v1`);
+    if (!PATH.test(baseUrlPath)) throw invalid2(`secrets.${name2}.baseUrlPath must be a path such as /v1`);
     out2.push({
-      name,
+      name: name2,
       ...hasRef ? { ref: spec2.ref } : { value: spec2.value },
       hosts,
       header,
@@ -5365,9 +6685,9 @@ function normalizeSecrets(secrets, presets = SECRET_PRESETS, opts = {}) {
   const seen = /* @__PURE__ */ new Map();
   for (const b of out2) {
     if (!b.baseUrlEnv) continue;
-    if (secrets[b.baseUrlEnv]) throw invalid(`secrets.${b.name}: its base-URL variable ${b.baseUrlEnv} is also a secret`);
+    if (secrets[b.baseUrlEnv]) throw invalid2(`secrets.${b.name}: its base-URL variable ${b.baseUrlEnv} is also a secret`);
     const other = seen.get(b.baseUrlEnv);
-    if (other) throw invalid(`secrets.${b.name} and secrets.${other} both set ${b.baseUrlEnv}`);
+    if (other) throw invalid2(`secrets.${b.name} and secrets.${other} both set ${b.baseUrlEnv}`);
     seen.set(b.baseUrlEnv, b.name);
   }
   return out2;
@@ -5396,7 +6716,8 @@ function planSecrets(adapter, bindings, caps) {
       levels[b.name] = "native";
     } else if (caps.broker && b.baseUrlEnv && !b.hosts[0].startsWith("*.")) {
       delivery[b.name] = "gateway";
-      levels[b.name] = info.egressLock && caps.seal ? "sealed" : "brokered";
+      const sealed = caps.confinement ? caps.confinement.sealed : locksEgress(info) && caps.seal === true;
+      levels[b.name] = caps.checkFailure !== void 0 ? "injected" : sealed ? "sealed" : "brokered";
     } else if (!caps.broker && b.baseUrlEnv) {
       return { reason: `can't broker ${b.name}: it doesn't inject secrets itself, and ${caps.noBroker ?? "no broker is configured (secrets.broker.url)"}` };
     } else {
@@ -5415,13 +6736,14 @@ function weakest(levels) {
   for (const l of levels) if (SECRET_PROTECTION_STRENGTH[l] < SECRET_PROTECTION_STRENGTH[out2]) out2 = l;
   return out2;
 }
-var SECRET_PRESETS, ENV_NAME, HOST, HEADER, PATH, invalid, SECRET_PROTECTIONS;
+var SECRET_PRESETS, ENV_NAME, HOST, HEADER, PATH, invalid2, SECRET_PROTECTIONS;
 var init_bindings = __esm({
   "../src/core/secrets/bindings.ts"() {
     "use strict";
+    init_egress();
     init_errors2();
     init_types();
-    init_types4();
+    init_types5();
     SECRET_PRESETS = {
       openai: { hosts: ["api.openai.com"], header: "Authorization", format: "Bearer {value}", baseUrlEnv: "OPENAI_BASE_URL", baseUrlPath: "/v1", keyEnv: ["OPENAI_API_KEY"] },
       anthropic: { hosts: ["api.anthropic.com"], header: "x-api-key", format: "{value}", baseUrlEnv: "ANTHROPIC_BASE_URL", keyEnv: ["ANTHROPIC_API_KEY"] },
@@ -5435,8 +6757,754 @@ var init_bindings = __esm({
     HOST = /^(\*\.)?(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
     HEADER = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
     PATH = /^(\/[A-Za-z0-9._~!$&'()*+,;=:@%-]*)*$/;
-    invalid = (msg) => new SandboxRouterError("invalid", msg);
+    invalid2 = (msg) => new SandboxRouterError("invalid", msg);
     SECRET_PROTECTIONS = Object.keys(SECRET_PROTECTION_STRENGTH);
+  }
+});
+
+// ../src/core/environments/checks.ts
+function failedRows(rows) {
+  const failed3 = rows.filter((r) => r.result === "fail");
+  if (!failed3.length) return void 0;
+  return failed3.slice(0, MAX_FAILED_ROWS).map((r) => ({ check: r.check, ...r.target ? { target: r.target } : {}, expect: r.expect, ...r.detail ? { detail: cut(r.detail) } : {} }));
+}
+function facetResult(rows) {
+  if (rows.some((r) => r.result === "fail")) return "fail";
+  return rows.some((r) => r.result === "pass") ? "pass" : "skip";
+}
+function checkRecords(report, p, checkedAt) {
+  const base74 = { provider: p.provider, environment: report.name, version: report.version, hash: report.hash, checkedAt, ...p.sandbox ? { sandbox: p.sandbox } : {} };
+  const startRows = p.rows.filter((r) => r.check === "start");
+  const start2 = {
+    ...base74,
+    facet: "start",
+    result: p.status === "skipped" ? "skip" : p.status === "failed" ? "fail" : facetResult(startRows),
+    ...p.reason ? { reason: cut(p.reason) } : {},
+    ...failedRows(startRows) ? { failed: failedRows(startRows) } : {}
+  };
+  if (p.status !== "checked") return [start2];
+  const out2 = [start2];
+  const groups = [
+    ["network", p.rows.filter((r) => NETWORK_ROWS.has(r.check))],
+    ["reach", p.rows.filter((r) => r.check === "allow")],
+    ["secrets", p.rows.filter((r) => r.check === "variables" && r.expect === "placeholder")]
+  ];
+  for (const [facet, rows] of groups) {
+    if (!rows.length) continue;
+    const failed3 = failedRows(rows);
+    out2.push({
+      ...base74,
+      facet,
+      result: facetResult(rows),
+      ...facet === "network" && p.network ? { enforcement: p.network.enforcement, mode: p.network.mode } : {},
+      ...failed3 ? { failed: failed3 } : {}
+    });
+  }
+  return out2;
+}
+function recordCheck(data3, records, now, maxAgeDays = 30) {
+  const checks = data3.environmentChecks ??= {};
+  const keep = Math.max(KEEP_DAYS, 2 * maxAgeDays) * DAY2;
+  for (const [k, r] of Object.entries(checks)) if (now - Date.parse(r.checkedAt) > keep) delete checks[k];
+  for (const r of records) {
+    const key4 = checkKey(r.provider, r.facet, r.environment);
+    const prev = checks[key4];
+    if (prev && Date.parse(prev.checkedAt) > Date.parse(r.checkedAt)) continue;
+    checks[key4] = r;
+  }
+}
+function latestChecks(data3, opts = {}) {
+  const best = /* @__PURE__ */ new Map();
+  for (const r of Object.values(data3.environmentChecks ?? {})) {
+    if (opts.provider && r.provider !== opts.provider) continue;
+    if (opts.environment && r.environment !== opts.environment) continue;
+    const k = `${r.provider}/${r.facet}`;
+    const b = best.get(k);
+    if (!b || Date.parse(r.checkedAt) > Date.parse(b.checkedAt)) best.set(k, r);
+  }
+  return [...best.values()].sort((a, b) => Date.parse(b.checkedAt) - Date.parse(a.checkedAt) || a.provider.localeCompare(b.provider) || CHECK_FACETS.indexOf(a.facet) - CHECK_FACETS.indexOf(b.facet));
+}
+function checkViews(records, now, maxAgeDays) {
+  return records.map((r) => now - Date.parse(r.checkedAt) > maxAgeDays * DAY2 ? { ...r, ignored: `older than ${maxAgeDays} days: ignored` } : r);
+}
+function rowText(r) {
+  if (!r) return "a row failed";
+  return `${r.check}${r.target ? ` ${r.target}` : ""}: expected ${r.expect}`;
+}
+function networkCheckFailures(data3, provider, now, maxAgeDays) {
+  const latest = /* @__PURE__ */ new Map();
+  for (const r of Object.values(data3.environmentChecks ?? {})) {
+    if (r.provider !== provider || r.facet !== "network" || r.result === "skip") continue;
+    if (r.enforcement !== "provider" && r.enforcement !== "router") continue;
+    const b = latest.get(r.enforcement);
+    if (!b || Date.parse(r.checkedAt) > Date.parse(b.checkedAt)) latest.set(r.enforcement, r);
+  }
+  const out2 = [];
+  for (const [enforcement, r] of latest) {
+    if (r.result !== "fail" || now - Date.parse(r.checkedAt) > maxAgeDays * DAY2) continue;
+    out2.push({ enforcement, at: r.checkedAt, row: rowText(r.failed?.[0]) });
+  }
+  return out2;
+}
+function secretCheckFailure(data3, provider, now, maxAgeDays) {
+  let latest;
+  for (const r of Object.values(data3.environmentChecks ?? {})) {
+    if (r.provider !== provider || r.facet !== "secrets" || r.result === "skip") continue;
+    if (!latest || Date.parse(r.checkedAt) > Date.parse(latest.checkedAt)) latest = r;
+  }
+  if (!latest || latest.result !== "fail" || now - Date.parse(latest.checkedAt) > maxAgeDays * DAY2) return void 0;
+  return { at: latest.checkedAt, row: rowText(latest.failed?.[0]) };
+}
+function checkContext(data3, provider, now, maxAgeDays) {
+  const failures = networkCheckFailures(data3, provider, now, maxAgeDays);
+  const secrets = secretCheckFailure(data3, provider, now, maxAgeDays);
+  return { ...failures.length ? { networkChecks: { [provider]: failures } } : {}, ...secrets ? { secretChecks: { [provider]: secrets } } : {} };
+}
+function secretFailureText(f) {
+  return `its last secrets check failed on ${f.at.slice(0, 10)}: ${f.row}`;
+}
+function lastChecked(data3, provider, environment) {
+  let best;
+  for (const r of Object.values(data3.environmentChecks ?? {})) {
+    if (r.provider !== provider || environment !== void 0 && r.environment !== environment) continue;
+    if (!best || Date.parse(r.checkedAt) > Date.parse(best.checkedAt)) best = r;
+  }
+  return best;
+}
+function lastCheckOf(data3, provider, now, maxAgeDays) {
+  const last = lastChecked(data3, provider);
+  if (!last) return void 0;
+  const net2 = data3.environmentChecks?.[checkKey(provider, "network", last.environment)];
+  const failures = networkCheckFailures(data3, provider, now, maxAgeDays);
+  return {
+    checkedAt: last.checkedAt,
+    environment: last.environment,
+    ...net2 && net2.checkedAt === last.checkedAt ? { network: net2.result } : {},
+    ...failures.length ? { downgraded: failures.map((f) => failureText(f)).join("; ") } : {}
+  };
+}
+function failureText(f) {
+  return `its last network check failed on ${f.at.slice(0, 10)}: ${f.row}`;
+}
+function checkDue(data3, environment, provider, everyHours, now) {
+  const last = lastChecked(data3, provider, environment);
+  if (!last) return { due: true, overdueMs: Number.POSITIVE_INFINITY };
+  const overdueMs = now - Date.parse(last.checkedAt) - everyHours * 36e5;
+  return { due: overdueMs >= 0, last: last.checkedAt, overdueMs };
+}
+var CHECK_FACETS, NETWORK_ROWS, MAX_FAILED_ROWS, MAX_DETAIL, DAY2, KEEP_DAYS, checkKey, cut;
+var init_checks = __esm({
+  "../src/core/environments/checks.ts"() {
+    "use strict";
+    CHECK_FACETS = ["start", "network", "reach", "secrets"];
+    NETWORK_ROWS = /* @__PURE__ */ new Set(["blocked", "bypass", "iptables", "none", "setup"]);
+    MAX_FAILED_ROWS = 10;
+    MAX_DETAIL = 300;
+    DAY2 = 864e5;
+    KEEP_DAYS = 180;
+    checkKey = (provider, facet, environment) => `${provider}/${facet}/${environment}`;
+    cut = (s2) => s2 === void 0 ? void 0 : s2.length > MAX_DETAIL ? `${s2.slice(0, MAX_DETAIL)}\u2026` : s2;
+  }
+});
+
+// ../src/core/environments/presets.ts
+function llmHosts(secretPresets) {
+  const out2 = [];
+  for (const s2 of LLM_SERVICES) out2.push(...secretPresets[s2]?.hosts ?? [], ...LLM_EXTRA[s2] ?? []);
+  return [...new Set(out2)];
+}
+function buildPresets(secretPresets) {
+  const union3 = [...new Set(Object.values(REGISTRIES).flatMap((p) => p.hosts))];
+  return {
+    "package-managers": {
+      hosts: union3,
+      description: `every package registry below (${Object.keys(REGISTRIES).join(", ")}); not github`,
+      source: "the union of the registry presets",
+      checked: CHECKED
+    },
+    ...REGISTRIES,
+    github: {
+      hosts: ["github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com", "*.githubusercontent.com", "ghcr.io", "pkg-containers.githubusercontent.com"],
+      description: "GitHub: git over HTTPS, the API, archives, release assets and ghcr.io",
+      source: "https://api.github.com/meta",
+      checked: CHECKED
+    },
+    containers: {
+      hosts: ["registry-1.docker.io", "auth.docker.io", "production.cloudflare.docker.com", "ghcr.io", "public.ecr.aws", "gcr.io", "mirror.gcr.io", "mcr.microsoft.com", "quay.io"],
+      description: "container registries (Docker Hub, GHCR, ECR Public, GCR, MCR, Quay)",
+      source: "https://docs.docker.com/desktop/setup/allow-list/",
+      checked: CHECKED
+    },
+    "llm-apis": {
+      hosts: llmHosts(secretPresets),
+      description: `LLM APIs: ${LLM_SERVICES.join(", ")} (the secret presets' hosts)`,
+      source: "src/core/secrets/bindings.ts SECRET_PRESETS",
+      checked: CHECKED
+    }
+  };
+}
+function presetTable(overrides = {}, secretPresets) {
+  const base74 = secretPresets ? buildPresets(secretPresets) : NETWORK_PRESETS;
+  return { ...base74, ...overrides };
+}
+function expandPresets(policy, table3 = NETWORK_PRESETS, where = "network") {
+  if (!policy.presets?.length) return policy;
+  const hosts = [];
+  for (const name2 of policy.presets) {
+    const p = Object.hasOwn(table3, name2) ? table3[name2] : void 0;
+    if (!p) throw new SandboxRouterError("invalid", `${where}: unknown network preset "${name2}" (known: ${Object.keys(table3).sort().join(", ")})`);
+    hosts.push(...p.hosts);
+  }
+  const allow = [.../* @__PURE__ */ new Set([...policy.allow ?? [], ...hosts])];
+  return { ...policy, allow };
+}
+var CHECKED, LLM_SERVICES, LLM_EXTRA, REGISTRIES, NETWORK_PRESETS;
+var init_presets = __esm({
+  "../src/core/environments/presets.ts"() {
+    "use strict";
+    init_errors2();
+    init_bindings();
+    CHECKED = "2026-12-19";
+    LLM_SERVICES = ["openai", "anthropic", "gemini", "openrouter", "groq", "mistral", "together", "deepseek", "huggingface"];
+    LLM_EXTRA = {
+      openrouter: ["openrouter.ai"],
+      mistral: ["api.mistral.ai"],
+      together: ["api.together.xyz"],
+      deepseek: ["api.deepseek.com"],
+      huggingface: ["huggingface.co", "*.huggingface.co", "*.hf.co"]
+    };
+    REGISTRIES = {
+      npm: {
+        hosts: ["registry.npmjs.org", "registry.yarnpkg.com", "*.npmjs.org", "jsr.io", "nodejs.org"],
+        description: "npm, Yarn and JSR registries, and Node.js downloads",
+        source: "https://docs.npmjs.com/cli/v10/using-npm/registry",
+        checked: CHECKED
+      },
+      pypi: {
+        hosts: ["pypi.org", "files.pythonhosted.org", "*.pythonhosted.org"],
+        description: "the Python Package Index",
+        source: "https://warehouse.pypa.io/api-reference/",
+        checked: CHECKED
+      },
+      crates: {
+        hosts: ["crates.io", "static.crates.io", "index.crates.io", "static.rust-lang.org"],
+        description: "crates.io and rustup downloads",
+        source: "https://doc.rust-lang.org/cargo/reference/registry-index.html",
+        checked: CHECKED
+      },
+      go: {
+        hosts: ["proxy.golang.org", "sum.golang.org", "storage.googleapis.com"],
+        description: "the Go module proxy and checksum database (module zips are served from storage.googleapis.com)",
+        source: "https://proxy.golang.org/",
+        checked: CHECKED
+      },
+      maven: {
+        hosts: ["repo1.maven.org", "repo.maven.apache.org", "maven.google.com", "dl.google.com", "plugins.gradle.org", "services.gradle.org"],
+        description: "Maven Central, Google's Maven repository and the Gradle plugin portal",
+        source: "https://maven.apache.org/repository/index.html",
+        checked: CHECKED
+      },
+      rubygems: {
+        hosts: ["rubygems.org", "index.rubygems.org", "*.rubygems.org"],
+        description: "RubyGems",
+        source: "https://guides.rubygems.org/rubygems-org-api/",
+        checked: CHECKED
+      },
+      nuget: {
+        hosts: ["api.nuget.org", "*.nuget.org"],
+        description: "NuGet",
+        source: "https://learn.microsoft.com/en-us/nuget/api/overview",
+        checked: CHECKED
+      },
+      packagist: {
+        hosts: ["repo.packagist.org", "packagist.org", "getcomposer.org"],
+        description: "Packagist (Composer)",
+        source: "https://packagist.org/apidoc",
+        checked: CHECKED
+      },
+      pub: {
+        hosts: ["pub.dev", "storage.googleapis.com"],
+        description: "pub.dev (Dart and Flutter)",
+        source: "https://dart.dev/tools/pub/custom-package-repositories",
+        checked: CHECKED
+      },
+      hex: {
+        hosts: ["hex.pm", "repo.hex.pm", "builds.hex.pm"],
+        description: "Hex (Elixir and Erlang)",
+        source: "https://hex.pm/docs/mirrors",
+        checked: CHECKED
+      },
+      hackage: {
+        hosts: ["hackage.haskell.org", "downloads.haskell.org", "get-ghcup.haskell.org"],
+        description: "Hackage and GHC downloads",
+        source: "https://hackage.haskell.org/",
+        checked: CHECKED
+      },
+      cpan: {
+        hosts: ["cpan.metacpan.org", "fastapi.metacpan.org", "www.cpan.org"],
+        description: "CPAN",
+        source: "https://www.cpan.org/SITES.html",
+        checked: CHECKED
+      },
+      conda: {
+        hosts: ["conda.anaconda.org", "repo.anaconda.com", "*.anaconda.org"],
+        description: "conda channels (anaconda.org, conda-forge)",
+        source: "https://docs.anaconda.com/reference/channels/",
+        checked: CHECKED
+      },
+      apt: {
+        hosts: ["deb.debian.org", "security.debian.org", "archive.ubuntu.com", "security.ubuntu.com", "ports.ubuntu.com", "dl-cdn.alpinelinux.org"],
+        description: "Debian, Ubuntu and Alpine package mirrors",
+        source: "https://www.debian.org/mirror/list",
+        checked: CHECKED
+      }
+    };
+    NETWORK_PRESETS = buildPresets(SECRET_PRESETS);
+  }
+});
+
+// ../src/core/environments/merge.ts
+function mergeEnvironment(env, req, opts = {}) {
+  const name2 = env.name;
+  const table3 = opts.presets ?? NETWORK_PRESETS;
+  const e = expandNetworks(env.spec, table3, `environment ${name2}: network`);
+  if (req.network !== void 0) req = { ...req, network: expandPresets(req.network, table3, `environment ${name2}: network`) };
+  const locked = new Set(e.locked ?? []);
+  const r = req;
+  for (const f of ENVIRONMENT_ONLY) {
+    if (r[f] !== void 0) throw invalid3(name2, `${f} is the environment's own; a request can't add or change it (run per-request work with exec, or a job's setup)`);
+  }
+  const out2 = { ...req };
+  delete out2.environment;
+  const tunable = (k) => {
+    const mine = e[k];
+    if (req[k] === void 0) {
+      if (mine !== void 0) out2[k] = mine;
+      return;
+    }
+    if (locked.has(k) && mine !== void 0 && !same(req[k], mine)) {
+      throw invalid3(name2, `${k} is locked to ${JSON.stringify(mine)}; the request asked for ${JSON.stringify(req[k])}`);
+    }
+  };
+  for (const k of ["image", "cpu", "memoryMiB", "region", "strategy", "os"]) tunable(k);
+  if (e.template || req.template) {
+    if (locked.has("template") && req.template) {
+      for (const [p, t] of Object.entries(req.template)) {
+        if (e.template?.[p] !== t) throw invalid3(name2, `template is locked; the request asked for ${JSON.stringify({ [p]: t })}`);
+      }
+    }
+    out2.template = { ...e.template, ...req.template };
+  }
+  const timeoutSec = req.timeoutSec ?? e.timeoutSec;
+  if (timeoutSec !== void 0) {
+    if (e.maxTimeoutSec !== void 0 && timeoutSec > e.maxTimeoutSec) throw invalid3(name2, `timeoutSec ${timeoutSec} is over its maxTimeoutSec ${e.maxTimeoutSec}`);
+    out2.timeoutSec = timeoutSec;
+  } else if (e.maxTimeoutSec !== void 0 && opts.defaultTimeoutSec !== void 0) out2.timeoutSec = Math.min(opts.defaultTimeoutSec, e.maxTimeoutSec);
+  if (e.execTimeoutSec !== void 0 || req.execTimeoutSec !== void 0) out2.execTimeoutSec = Math.max(e.execTimeoutSec ?? 0, req.execTimeoutSec ?? 0);
+  for (const k of Object.keys(req.env ?? {})) {
+    if (e.secrets && Object.hasOwn(e.secrets, k)) throw invalid3(name2, `${k} is a brokered secret of the environment; the request can't set it in env`);
+    if (locked.has("env") && e.env?.[k] !== req.env[k]) throw invalid3(name2, `env is locked; the request can't set ${k}`);
+  }
+  if (e.env || req.env) out2.env = { ...e.env, ...req.env };
+  if (e.envFrom || req.envFrom) out2.envFrom = [...e.envFrom ?? [], ...req.envFrom ?? []];
+  for (const k of Object.keys(req.secrets ?? {})) {
+    if (e.secrets && Object.hasOwn(e.secrets, k)) throw invalid3(name2, `secrets.${k} is already a secret of the environment; give it once`);
+    if (e.env && Object.hasOwn(e.env, k)) throw invalid3(name2, `${k} is a variable of the environment; the request can't broker it instead`);
+  }
+  const repoOnly = new Set((e.repos ?? []).flatMap((r2) => r2.auth ? [r2.auth.secret] : []));
+  const boxSecrets = e.secrets ? Object.fromEntries(Object.entries(e.secrets).filter(([k]) => !repoOnly.has(k))) : void 0;
+  const merged = { ...boxSecrets, ...req.secrets };
+  if (Object.keys(merged).length) out2.secrets = merged;
+  else delete out2.secrets;
+  if (e.minSecretProtection && req.minSecretProtection) {
+    out2.minSecretProtection = SECRET_PROTECTION_STRENGTH[req.minSecretProtection] >= SECRET_PROTECTION_STRENGTH[e.minSecretProtection] ? req.minSecretProtection : e.minSecretProtection;
+  } else if (e.minSecretProtection) out2.minSecretProtection = e.minSecretProtection;
+  if (e.minIsolation && req.minIsolation) {
+    const known = Object.hasOwn(ISOLATION_STRENGTH, req.minIsolation);
+    out2.minIsolation = known && ISOLATION_STRENGTH[req.minIsolation] >= ISOLATION_STRENGTH[e.minIsolation] ? req.minIsolation : known ? e.minIsolation : req.minIsolation;
+  } else if (e.minIsolation) out2.minIsolation = e.minIsolation;
+  if (req.network !== void 0) {
+    const net2 = e.network ? inheritNetwork(e.network, req.network) : req.network;
+    const problem = e.network ? narrows(e.network, net2, table3) : void 0;
+    if (problem) throw invalid3(name2, `network: ${problem}; widening is an edit to the environment, by a person`);
+    out2.network = net2;
+  } else if (e.network) out2.network = e.network;
+  if (e.providers && req.providers) {
+    if (locked.has("providers") && !same(req.providers, e.providers)) throw invalid3(name2, `providers is locked to ${JSON.stringify(e.providers)}`);
+    const both = e.providers.filter((p) => req.providers.includes(p));
+    if (!both.length) throw invalid3(name2, `no provider is in both the environment's list (${e.providers.join(", ")}) and the request's (${req.providers.join(", ")})`);
+    out2.providers = both;
+  } else if (e.providers) out2.providers = e.providers;
+  const exclude = union(e.exclude, req.exclude);
+  if (exclude) out2.exclude = exclude;
+  const avoid = union(e.avoid, req.avoid);
+  if (avoid) out2.avoid = avoid;
+  const prefer = union(req.prefer, e.prefer);
+  if (prefer) out2.prefer = prefer;
+  const needs = union(e.needs, req.needs);
+  if (needs) out2.needs = needs;
+  if (e.metadata || req.metadata) out2.metadata = { ...e.metadata, ...req.metadata };
+  const applied = {
+    name: name2,
+    version: env.version,
+    hash: env.hash,
+    ref: `${name2}@${env.version}`,
+    ...e.repos?.length ? { repos: e.repos } : {},
+    ...e.files && Object.keys(e.files).length ? { files: e.files } : {},
+    ...e.setup ? { setup: e.setup } : {},
+    ...e.secrets ? { secrets: e.secrets } : {},
+    ...e.maxTimeoutSec !== void 0 ? { maxTimeoutSec: e.maxTimeoutSec } : {}
+  };
+  return { spec: out2, applied };
+}
+function inheritNetwork(env, req) {
+  const out2 = { mode: req.mode };
+  if (req.allow !== void 0 || req.presets !== void 0) {
+    if (req.allow !== void 0) out2.allow = req.allow;
+    if (req.presets !== void 0) out2.presets = req.presets;
+  } else if (req.mode === "limited" && env.mode === "limited") {
+    if (env.allow !== void 0) out2.allow = env.allow;
+    if (env.presets !== void 0) out2.presets = env.presets;
+  }
+  const deny = union(env.deny, req.deny);
+  if (deny) out2.deny = deny;
+  const minEnforcement = req.minEnforcement ?? env.minEnforcement;
+  if (minEnforcement !== void 0) out2.minEnforcement = minEnforcement;
+  const dns = req.dns ?? env.dns;
+  if (dns !== void 0) out2.dns = dns;
+  return out2;
+}
+function expandNetworks(spec2, table3, where) {
+  let out2 = spec2;
+  if (spec2.network?.presets?.length) out2 = { ...out2, network: expandPresets(spec2.network, table3, where) };
+  if (spec2.setup?.network?.presets?.length) out2 = { ...out2, setup: { ...spec2.setup, network: expandPresets(spec2.setup.network, table3, `${where} (setup)`) } };
+  return out2;
+}
+function narrows(env, req, table3 = NETWORK_PRESETS) {
+  if (NETWORK_MODE_WIDTH[req.mode] > NETWORK_MODE_WIDTH[env.mode]) return `mode "${req.mode}" is wider than the environment's "${env.mode}"`;
+  if (req.mode === "none") return void 0;
+  if (env.dns === false && req.dns !== false) return "the environment turns DNS off";
+  const envMin = env.minEnforcement ?? DEFAULT_MIN_ENFORCEMENT;
+  const reqMin = req.minEnforcement ?? DEFAULT_MIN_ENFORCEMENT;
+  if (NETWORK_ENFORCEMENT_STRENGTH[reqMin] < NETWORK_ENFORCEMENT_STRENGTH[envMin]) return `minEnforcement "${reqMin}" is weaker than the environment's "${envMin}"`;
+  if (req.mode === "limited" && env.mode === "limited") {
+    let envX;
+    let reqX;
+    try {
+      envX = expandPresets(env, table3);
+      reqX = expandPresets(req, table3);
+    } catch (err) {
+      return err instanceof Error ? err.message.replace(/^network: /, "") : String(err);
+    }
+    const outer = parseNetworkEntries(envX.allow);
+    const inner = parseNetworkEntries(reqX.allow);
+    for (const [i, entry] of inner.entries()) {
+      if (!coveredBy(outer, entry)) return `${JSON.stringify(reqX.allow[i])} isn't allowed by the environment`;
+    }
+  }
+  return void 0;
+}
+var ENVIRONMENT_ONLY, invalid3, same, union, DEFAULT_MIN_ENFORCEMENT;
+var init_merge = __esm({
+  "../src/core/environments/merge.ts"() {
+    "use strict";
+    init_errors2();
+    init_types();
+    init_entries();
+    init_presets();
+    init_types4();
+    ENVIRONMENT_ONLY = ["repos", "files", "setup"];
+    invalid3 = (env, msg) => new SandboxRouterError("invalid", `environment ${env}: ${msg}`);
+    same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    union = (a, b) => a || b ? [.../* @__PURE__ */ new Set([...a ?? [], ...b ?? []])] : void 0;
+    DEFAULT_MIN_ENFORCEMENT = "router";
+  }
+});
+
+// ../src/core/environments/network.ts
+function restricts(policy) {
+  return policy !== void 0 && (policy.mode !== "open" || Boolean(policy.deny?.length));
+}
+function reachBeyondBound(boundHosts, ...policies) {
+  if (!policies.some((p) => restricts(p))) return void 0;
+  const bound = new Set(boundHosts.map((h) => h.toLowerCase()));
+  for (const p of policies) {
+    const n = compileNetwork(p);
+    if (n.mode === "open") return n.deny.some((d) => !d.implicit) ? "anything not on its deny list" : "anything";
+    for (const e of n.allow) if (e.kind !== "host" || !bound.has(e.host)) return e.text;
+  }
+  return void 0;
+}
+function secretConfinement(policy, adapter, ctx, setup, boundHosts, seal2) {
+  const withSetup = confinementFor(policy, adapter, ctx, setup, boundHosts, seal2);
+  if (!withSetup.sealed || setup === void 0) return withSetup;
+  return confinementFor(policy, adapter, ctx, void 0, boundHosts, seal2);
+}
+function confinementFor(policy, adapter, ctx, setup, boundHosts, seal2) {
+  const id2 = adapter.info.id;
+  const facet = resolveFacet(policy, adapter, ctx, setup);
+  if ("problem" in facet) return { sealed: false, why: facet.problem };
+  const reach2 = reachBeyondBound(boundHosts, policy, ...setup === void 0 ? [] : [setup]);
+  const beyond = (via) => `its network policy lets the box reach more than the broker and its secrets' hosts: ${reach2}${via}`;
+  if (facet.path === "proxy") {
+    if (!facet.lock) return { sealed: false, why: `its lock to the router's proxy is declared (providers.${id2}.network.declared), not one the router sets and confirms` };
+    if (facet.lock.dns) return { sealed: false, why: "its lock to the router's proxy leaves DNS open, a way out (dns: false in the network policy closes it; the proxy resolves names)" };
+    if (reach2) return { sealed: false, why: beyond(", through the router's proxy") };
+    return { sealed: true };
+  }
+  if (facet.path === "advisory") return { sealed: false, why: "nothing locks its egress (minEnforcement advisory: proxy variables only)" };
+  const nothing = [policy, ...setup === void 0 ? [] : [setup]].every((p) => restricts(p) && compileNetwork(p).mode === "none");
+  if (facet.path === "native" && nothing && facet.plan.enforcement === "provider" && ctx.declared?.[id2] === void 0) return { sealed: true };
+  if (!locksEgress(adapter.info)) return { sealed: false, why: "it can't lock egress to the broker" };
+  const failed3 = ctx.networkChecks?.[id2]?.[0];
+  if (failed3) return { sealed: false, why: failureText(failed3) };
+  if (!seal2) return { sealed: false, why: "sealed wasn't asked for, so its egress isn't locked to the broker" };
+  if (reach2) return { sealed: false, why: beyond("") };
+  return { sealed: true };
+}
+function nativePlan(n, adapter) {
+  const problem = egressProblem(n, adapter.info);
+  if (problem) return { problem };
+  const eg = adapter.info.egress;
+  if (eg.setAt === "after-create" && !adapter.setNetwork) return { problem: `${adapter.info.id} sets egress after create, and its adapter can't` };
+  if (eg.control === "force-proxy") return { enforcement: "router", via: `${adapter.info.id}'s egress proxy` };
+  return { enforcement: "provider", via: eg.setAt === "after-create" ? `${adapter.info.id}'s egress policy, set right after create` : `${adapter.info.id}'s egress policy` };
+}
+function proxyLock(endpoint5, n, adapter) {
+  const host = endpoint5.host.replace(/^\[|\]$/g, "");
+  const v6 = host.includes(":");
+  const literal2 = v6 || /^\d+\.\d+\.\d+\.\d+$/.test(host);
+  const withPort = (a) => a.includes(":") ? `[${a}]:${endpoint5.port}` : `${a}:${endpoint5.port}`;
+  const whole = (a) => a.includes(":") ? `${a}/128` : `${a}/32`;
+  const candidates = [];
+  if (literal2) candidates.push({ allow: [withPort(host)], name: false }, { allow: [whole(host)], name: false });
+  else {
+    candidates.push({ allow: [withPort(host)], name: true });
+    if (endpoint5.port === 443 || endpoint5.port === 80) candidates.push({ allow: [host], name: true });
+  }
+  const addrs = endpoint5.addresses ?? [];
+  if (addrs.length) candidates.push({ allow: addrs.map(withPort), name: false }, { allow: addrs.map(whole), name: false });
+  const dnsChoices = n.dns ? [true, false] : [false];
+  let last;
+  for (const c of candidates) {
+    for (const dns of dnsChoices) {
+      if (c.name && !dns) continue;
+      const lock = compileNetwork({ mode: "limited", allow: c.allow, dns });
+      const problem = egressProblem(lock, adapter.info);
+      if (!problem) {
+        if (adapter.info.egress?.setAt === "after-create" && !adapter.setNetwork) return { problem: `${adapter.info.id} sets egress after create, and its adapter can't` };
+        return { lock };
+      }
+      last = problem;
+    }
+  }
+  const at3 = `${v6 ? `[${host}]` : host}:${endpoint5.port}`;
+  if (last === void 0) return { problem: `${adapter.info.id} can't reach the router's proxy at ${at3} with DNS off (secrets.broker.proxyAddresses gives its addresses)` };
+  return { problem: `${adapter.info.id} can't lock its egress to the router's proxy at ${at3} (${last})` };
+}
+function couldLock(adapter) {
+  const eg = adapter.info.egress;
+  return eg !== void 0 && eg.control === "allowlist" && eg.enforced === "outside" && (eg.setAt === "create" || eg.setAt === "after-create") && eg.match.some((m4) => m4 === "host" || m4 === "ip" || m4 === "cidr4");
+}
+function networkFacet(policy, adapter, ctx, setup) {
+  const f = resolveFacet(policy, adapter, ctx, setup);
+  return "problem" in f ? f : f.plan;
+}
+function resolveFacet(policy, adapter, ctx, setup) {
+  const first = combined(policy, adapter, ctx, setup, false);
+  if (!("problem" in first) || setup === void 0) return first;
+  const viaProxy = combined(policy, adapter, ctx, setup, true);
+  return "problem" in viaProxy ? first : viaProxy;
+}
+function combined(policy, adapter, ctx, setup, proxyOnly) {
+  const id2 = adapter.info.id;
+  const mode2 = policy?.mode ?? "open";
+  const runtime4 = facetFor(policy, adapter, ctx, proxyOnly);
+  if ("problem" in runtime4) return runtime4;
+  if (setup === void 0) return runtime4;
+  const sc = compileNetwork(setup);
+  if (sameNetwork(sc, compileNetwork(policy))) return runtime4;
+  if (runtime4.path === "proxy") return { ...runtime4, plan: { ...runtime4.plan, via: `${runtime4.plan.via ?? id2}; the setup network until setup ends` } };
+  const live = adapter.info.egress?.liveUpdate === true && Boolean(adapter.setNetwork);
+  const switchable = live && (runtime4.path === "native" && runtime4.plan.enforcement !== "none" || runtime4.path === "none");
+  if (switchable) {
+    const forSetup = facetFor(setup, adapter, ctx, false);
+    if ("problem" in forSetup) return { problem: `setup network "${setup.mode}": ${forSetup.problem.replace(/^network "[a-z]+": /, "")}` };
+    if (forSetup.path !== "native" && forSetup.path !== "none") return { problem: `setup network "${setup.mode}": ${id2} can't carry it itself, and the runtime network doesn't go through the router's proxy` };
+    if (runtime4.path === "none") return { plan: { ...forSetup.plan, mode: mode2, via: `${forSetup.plan.via ?? id2} until setup ends; open after` }, path: "native" };
+    return { ...runtime4, plan: { ...runtime4.plan, via: `${runtime4.plan.via ?? id2}; the setup network until setup ends` } };
+  }
+  const why = adapter.info.egress?.liveUpdate === "unconfirmed" ? `${id2} can't confirm a changed egress policy after setup` : `${id2} can't change egress after setup`;
+  const open4 = { mode: "open" };
+  const wider = narrows(policy ?? open4, setup, ctx.presets);
+  if (wider !== void 0) return { problem: `network "${mode2}": the setup network is wider (${wider}), and ${why}` };
+  const narrower = narrows(setup, policy ?? open4, ctx.presets);
+  if (narrower !== void 0) return { problem: `network "${mode2}": the setup network is narrower (the runtime network reaches more: ${narrower}), and ${why}, so setup would run with the runtime network` };
+  return runtime4;
+}
+function facetFor(policy, adapter, ctx, proxyOnly) {
+  const id2 = adapter.info.id;
+  const mode2 = policy?.mode ?? "open";
+  if (!restricts(policy)) return { plan: { mode: mode2, enforcement: "none" }, path: "none" };
+  const n = compileNetwork(policy);
+  const min = policy.minEnforcement ?? DEFAULT_MIN_ENFORCEMENT2;
+  const declared = ctx.declared?.[id2];
+  const label2 = `network "${mode2}"`;
+  const failures = ctx.networkChecks?.[id2] ?? [];
+  const failedFor = (e) => failures.find((f) => f.enforcement === e);
+  if (declared === "none") {
+    const f = failedFor("provider");
+    if (f && n.mode === "none") return { problem: `${label2}: ${failureText(f)}` };
+    if (n.mode === "none") return { plan: { mode: mode2, enforcement: "provider", via: `declared (providers.${id2}.network.declared)` }, path: "native" };
+    return { problem: `${label2}: ${id2} is declared with no egress at all (providers.${id2}.network.declared), which would break it` };
+  }
+  const native = proxyOnly ? { problem: `${id2} can't carry both the setup and the runtime network itself` } : nativePlan(n, adapter);
+  if (!("problem" in native)) {
+    const f = failedFor(native.enforcement);
+    if (f) return { problem: `${label2}: ${failureText(f)}` };
+    if (n.mode === "limited" && NETWORK_ENFORCEMENT_STRENGTH[native.enforcement] < NETWORK_ENFORCEMENT_STRENGTH[min]) {
+      return { problem: `${label2}: ${id2} enforces it through ${native.via} (${native.enforcement}), weaker than minEnforcement "${min}"` };
+    }
+    return { plan: { mode: mode2, ...native }, path: "native" };
+  }
+  const proxy2 = ctx.routerProxy ?? { available: false, reason: ROUTER_PROXY_UNAVAILABLE };
+  let lock;
+  let lockProblem;
+  let canLock = declared === "egress-to-proxy";
+  if (!canLock && proxy2.available) {
+    if (proxy2.endpoint) {
+      const l = proxyLock(proxy2.endpoint, n, adapter);
+      if ("lock" in l) {
+        lock = l.lock;
+        canLock = true;
+      } else if (adapter.info.egress && adapter.info.egress.control !== "none") lockProblem = l.problem;
+    } else canLock = couldLock(adapter);
+  } else if (!canLock) canLock = couldLock(adapter);
+  if (proxy2.available && canLock && NETWORK_ENFORCEMENT_STRENGTH.router >= NETWORK_ENFORCEMENT_STRENGTH[min]) {
+    const f = failedFor("router") ?? (declared === "egress-to-proxy" ? void 0 : failedFor("provider"));
+    if (f) return { problem: `${label2}: ${failureText(f)}` };
+    return { plan: { mode: mode2, enforcement: "router", via: declared === "egress-to-proxy" ? "the router's proxy (declared)" : "the router's proxy" }, path: "proxy", ...lock ? { lock } : {} };
+  }
+  if (proxy2.available && min === "advisory" && n.mode === "limited") return { plan: { mode: mode2, enforcement: "advisory", via: "proxy variables only" }, path: "advisory" };
+  let why;
+  if (min === "provider") why = `minEnforcement "provider" rules out the router's proxy`;
+  else if (lockProblem) why = `and ${lockProblem.replace(new RegExp(`^${id2} `), "it ")}`;
+  else if (!canLock) why = adapter.info.egress && adapter.info.egress.control !== "none" ? `and it can't lock its egress to the router's proxy` : void 0;
+  else if (!proxy2.available) why = declared === "egress-to-proxy" ? `providers.${id2}.network.declared is "egress-to-proxy", but ${proxy2.reason}` : proxy2.reason;
+  return { problem: `${label2}: ${native.problem}${why === void 0 ? "" : why.startsWith("and ") ? `, ${why}` : `; ${why}`}` };
+}
+function networkSteps(policy, adapter, ctx, setup) {
+  const facet = resolveFacet(policy, adapter, ctx, setup);
+  if ("problem" in facet || facet.path === "none") return {};
+  const runtime4 = compileNetwork(policy);
+  const sc = setup === void 0 ? void 0 : compileNetwork(setup);
+  const differs = sc !== void 0 && !sameNetwork(sc, runtime4);
+  if (facet.path === "proxy" || facet.path === "advisory") {
+    const proxy2 = differs ? { initial: sc, afterSetup: runtime4 } : { initial: runtime4 };
+    if (facet.path === "advisory") return { proxy: { ...proxy2, advisory: true } };
+    const out3 = { proxy: proxy2 };
+    if (!facet.lock && ctx.declared?.[adapter.info.id] !== "egress-to-proxy") throw new Error(`the router's proxy has no address to lock ${adapter.info.id} to (EnvironmentPlanContext.routerProxy.endpoint)`);
+    if (facet.lock) {
+      if (adapter.info.egress?.setAt === "after-create") out3.afterCreate = facet.lock;
+      else out3.create = facet.lock;
+      const ep = ctx.routerProxy?.available ? ctx.routerProxy.endpoint : void 0;
+      const named = facet.lock.allow.some((e) => e.kind === "host" || e.kind === "wildcard");
+      if (ep && !facet.lock.dns && !named && ep.addresses?.length && !/^[\d.]+$|:/.test(ep.host)) proxy2.reachAt = ep.addresses[0];
+    }
+    return out3;
+  }
+  const eg = adapter.info.egress;
+  if (!eg || ctx.declared?.[adapter.info.id]) return {};
+  let initial = runtime4;
+  let afterSetup;
+  if (differs && eg.liveUpdate === true && adapter.setNetwork) {
+    initial = sc;
+    afterSetup = runtime4;
+  }
+  const out2 = {};
+  if (eg.setAt === "after-create") out2.afterCreate = initial;
+  else out2.create = initial;
+  if (afterSetup) out2.afterSetup = afterSetup;
+  return out2;
+}
+var ROUTER_PROXY_UNAVAILABLE, DEFAULT_MIN_ENFORCEMENT2;
+var init_network = __esm({
+  "../src/core/environments/network.ts"() {
+    "use strict";
+    init_compile();
+    init_egress();
+    init_checks();
+    init_merge();
+    init_types4();
+    ROUTER_PROXY_UNAVAILABLE = "the router's proxy needs a broker with a forward proxy (secrets.broker.url and secrets.broker.proxyUrl)";
+    DEFAULT_MIN_ENFORCEMENT2 = "router";
+  }
+});
+
+// ../src/core/environments/plan.ts
+function isGitHub(url6) {
+  try {
+    const u = new URL(url6);
+    return u.hostname === "github.com" && u.pathname.replace(/\.git$/, "").split("/").filter(Boolean).length === 2;
+  } catch {
+    return false;
+  }
+}
+function repoVia(repo) {
+  return repo.via ?? (isGitHub(repo.url) ? "archive" : "git");
+}
+function needsEnvironmentPlan(spec2) {
+  return spec2.environment !== void 0 || spec2.network !== void 0;
+}
+function environmentPlan(spec2, adapter, ctx = {}) {
+  const { info } = adapter;
+  const id2 = info.id;
+  const env = spec2.environment;
+  const label2 = env ? `environment ${env.name}: ` : "";
+  const problems = [];
+  const template = spec2.template?.[id2];
+  let start2;
+  if (ctx.prepared) start2 = { via: "prepared", ref: ctx.prepared };
+  else if (ctx.image && !template) start2 = { via: "image", ref: ctx.image };
+  else if (template) start2 = { via: "template", ref: template };
+  else if (spec2.image && info.capabilities.includes("customImage")) start2 = { via: "image", ref: spec2.image };
+  else {
+    start2 = { via: "default" };
+    if (spec2.image) problems.push("cannot run an arbitrary image (give a template for it instead)");
+  }
+  const baked = ctx.prepared ?? (ctx.image && !template ? ctx.image : void 0);
+  const net2 = networkFacet(spec2.network, adapter, ctx, baked ? void 0 : env?.setup?.network);
+  const network = "problem" in net2 ? { mode: spec2.network?.mode ?? "open", enforcement: "none" } : net2;
+  if ("problem" in net2) problems.push(net2.problem);
+  const s2 = env?.setup;
+  const detached = info.detached !== false;
+  let setup = { via: "none", detached: false };
+  if (s2?.script !== void 0 || s2?.ready !== void 0) {
+    setup = { via: baked && s2.script !== void 0 ? "prepared" : "on-create", detached };
+    const timeout = s2.timeoutSec ?? DEFAULT_SETUP_TIMEOUT_SEC;
+    if (s2.script !== void 0 && !baked && !detached && info.maxExecSec !== void 0 && timeout > info.maxExecSec) {
+      problems.push(`setup may run ${timeout}s, over ${id2}'s ${info.maxExecSec}s per command, and it can't keep a detached process`);
+    }
+  }
+  const repos = env?.repos ?? [];
+  const vias = repos.map(repoVia);
+  const reposFacet = { via: !repos.length ? "none" : vias.includes("git") ? "git" : "archive" };
+  for (const [i, r] of repos.entries()) {
+    if (vias[i] === "archive" && !isGitHub(r.url)) problems.push(`repository ${r.url}: the router fetches archives from GitHub only; use via "git"`);
+    else if (vias[i] === "git" && r.auth) problems.push(`repository ${r.url}: a clone with auth needs the token in the box, which isn't supported yet; use via "archive"`);
+    else if (vias[i] === "git" && network.mode === "none") problems.push(`repository ${r.url} is cloned in the box, which network "none" can't reach`);
+  }
+  const plan3 = { start: start2, network, setup, repos: reposFacet, env: { via: info.envAtCreate === false ? "per-exec" : "create" } };
+  if (problems.length) plan3.problem = `${label2}${problems[0]}`;
+  return plan3;
+}
+var DEFAULT_SETUP_TIMEOUT_SEC, DEFAULT_READY_TIMEOUT_SEC;
+var init_plan = __esm({
+  "../src/core/environments/plan.ts"() {
+    "use strict";
+    init_network();
+    DEFAULT_SETUP_TIMEOUT_SEC = 900;
+    DEFAULT_READY_TIMEOUT_SEC = 120;
   }
 });
 
@@ -5446,7 +7514,7 @@ function isEnabled(info, cfg) {
 }
 function isConfigured(adapter, ctx) {
   if (adapter.isConfigured) return adapter.isConfigured(ctx);
-  return adapter.info.env.every((name) => Boolean(ctx.env[name]));
+  return adapter.info.env.every((name2) => Boolean(ctx.env[name2]));
 }
 function buildCandidates(input) {
   const budget = paidBudget(input);
@@ -5490,7 +7558,7 @@ function assess(input, adapter, budget) {
   if (info.selfHosted && config2.selfHosted === "never" && !spec2.providers?.includes(id2)) {
     return { reason: "self-hosted providers are off (selfHosted: never)" };
   }
-  if (!isConfigured(adapter, input.ctxFor(adapter))) return { reason: `not configured (set ${info.env.join(", ")})` };
+  if (!isConfigured(adapter, input.ctxFor(adapter))) return { reason: input.unconfigured?.(adapter) ?? `not configured (set ${info.env.join(", ")})` };
   const missing2 = (spec2.needs ?? []).filter((c) => !info.capabilities.includes(c));
   if (missing2.length) return { reason: `lacks ${missing2.join(", ")}` };
   const os = info.os ?? "linux";
@@ -5513,21 +7581,37 @@ function assess(input, adapter, budget) {
       return { reason: `isolation ${isolation} is weaker than ${spec2.minIsolation}` };
     }
   }
+  const checks = input.ignoreChecks ? void 0 : checkContext(data3, id2, now, config2.environments.checks.maxAgeDays);
   if (spec2.secretBindings?.length) {
     const caps = input.secretCaps ?? { broker: false, nativeAllowed: true };
     const min = spec2.minSecretProtection ?? config2.secrets.broker.minProtection;
     const seal2 = SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed;
-    const sp = planSecrets(adapter, spec2.secretBindings, { ...caps, seal: seal2, ...cfg?.secretProtection ? { override: cfg.secretProtection } : {} });
+    const envCaps = input.environmentCaps ?? { secretCaps: caps };
+    const confinement = secretConfinement(spec2.network, adapter, { ...envCaps, ...checks }, spec2.environment?.setup?.network, spec2.secretBindings.flatMap((b) => b.hosts), seal2);
+    const failed3 = checks?.secretChecks?.[id2];
+    const checkFailure = failed3 ? secretFailureText(failed3) : void 0;
+    const sp = planSecrets(adapter, spec2.secretBindings, { ...caps, seal: seal2, confinement, ...checkFailure ? { checkFailure } : {}, ...cfg?.secretProtection ? { override: cfg.secretProtection } : {} });
     if ("reason" in sp) return { reason: sp.reason };
     if (SECRET_PROTECTION_STRENGTH[sp.level] < SECRET_PROTECTION_STRENGTH[min]) {
-      return { reason: `secret protection ${sp.level} is weaker than ${min}${sp.level === "brokered" ? " (it can't lock egress to the broker)" : ""}` };
+      const why = sp.level === "brokered" && confinement.why ? ` (${confinement.why})` : sp.level === "injected" && checkFailure ? ` (${checkFailure})` : "";
+      return { reason: `secret protection ${sp.level} is weaker than ${min}${why}` };
     }
   }
+  let prepared = false;
+  let setupMs;
+  if (needsEnvironmentPlan(spec2)) {
+    const build = spec2.environment ? preparedBuild(data3, spec2, adapter, now) : void 0;
+    prepared = build !== void 0;
+    const caps = input.environmentCaps ?? (input.secretCaps ? { secretCaps: input.secretCaps } : {});
+    const ep = environmentPlan(spec2, adapter, { ...caps, ...checks, ...build?.ref ? { prepared: build.ref } : {} });
+    if (ep.problem) return { reason: ep.problem };
+    setupMs = prepared || spec2.environment?.setup?.script === void 0 ? 0 : measuredSetupMs(data3, spec2.environment.name, id2);
+  }
   const avail = availability(data3, id2, now);
-  if (!avail.ok) return { reason: `${avail.reason} (until ${iso3(avail.until)})`, until: avail.until };
+  if (!avail.ok) return { reason: `${avail.reason} (until ${iso4(avail.until)})`, until: avail.until };
   const health = providerHealth(data3, id2, now, config2.routing.circuitBreaker);
   if (health.circuit === "open") {
-    return { reason: `circuit open after ${health.consecutiveFailures} failures (until ${iso3(health.openUntil)})`, until: health.openUntil };
+    return { reason: `circuit open after ${health.consecutiveFailures} failures (until ${iso4(health.openUntil)})`, until: health.openUntil };
   }
   if (health.circuit === "half-open" && Object.values(data3.sandboxes).some((r) => r.provider === id2 && r.state === "creating" && Date.parse(r.createdAt) > health.lastFailureAt)) {
     return { reason: "circuit half-open; a probe is in flight", until: now };
@@ -5572,7 +7656,9 @@ function assess(input, adapter, budget) {
     preferenceIndex: spec2.providers?.indexOf(id2) ?? -1,
     preferred: spec2.prefer?.includes(id2) ?? false,
     avoided: spec2.avoid?.includes(id2) ?? false,
-    health
+    health,
+    ...prepared ? { prepared } : {},
+    ...setupMs === void 0 ? {} : { setupMs }
   };
   const billing = billingOf(candidate);
   if (!billing) {
@@ -5591,12 +7677,12 @@ function freeProblem(free, held3, o) {
     const byHours = free.unit === "hours";
     const holding = byHours ? held3.sandboxSeconds : held3.usd;
     const left = (byHours ? free.remaining * 3600 : free.remaining) - holding;
-    const need2 = byHours ? o.timeoutSec : o.rate * o.timeoutSec;
-    if (!fits(left, need2)) {
-      const show = byHours ? hours : usd;
-      const after2 = holding > 0 ? ` after ${show(holding)} committed` : "";
+    const need3 = byHours ? o.timeoutSec : o.rate * o.timeoutSec;
+    if (!fits(left, need3)) {
+      const show2 = byHours ? hours : usd;
+      const after2 = holding > 0 ? ` after ${show2(holding)} committed` : "";
       return {
-        reason: `free ${byHours ? "hours" : "credit"} left (${show(Math.max(0, left))}${after2}) won't cover this request (${show(need2)})`,
+        reason: `free ${byHours ? "hours" : "credit"} left (${show2(Math.max(0, left))}${after2}) won't cover this request (${show2(need3)})`,
         // A live box holding part of it may end at any moment; otherwise only the reset brings more.
         until: holding > 0 ? o.now : free.resetsAt
       };
@@ -5611,9 +7697,9 @@ function headroom(free, held3, rate, timeoutSec) {
   if (free.state !== "available") return 0;
   const byHours = free.unit === "hours";
   const left = (byHours ? free.remaining * 3600 : free.remaining) - (byHours ? held3.sandboxSeconds : held3.usd);
-  const need2 = byHours ? timeoutSec : rate * timeoutSec;
-  if (need2 <= 0) return 1;
-  return Math.max(0, Math.min(1, left / need2 / HEADROOM_REQUESTS));
+  const need3 = byHours ? timeoutSec : rate * timeoutSec;
+  if (need3 <= 0) return 1;
+  return Math.max(0, Math.min(1, left / need3 / HEADROOM_REQUESTS));
 }
 function budgetProblem(budget, cost, now) {
   const left = budget.usd - budget.spent - budget.committed;
@@ -5653,22 +7739,22 @@ function holdProblem(input, rec, seconds) {
     const held3 = committed(info, cfg, input.data, input.now).free;
     const byHours = free.unit === "hours";
     const left = byHours ? free.remaining * 3600 - (held3.sandboxSeconds - mine) : free.remaining - (held3.usd - mine * rate);
-    const need2 = byHours ? seconds : seconds * rate;
-    if (fits(left, need2)) return void 0;
-    const show = byHours ? hours : usd;
-    return `free ${byHours ? "hours" : "credit"} left (${show(Math.max(0, left))}) won't cover ${show(need2)} on this box`;
+    const need3 = byHours ? seconds : seconds * rate;
+    if (fits(left, need3)) return void 0;
+    const show2 = byHours ? hours : usd;
+    return `free ${byHours ? "hours" : "credit"} left (${show2(Math.max(0, left))}) won't cover ${show2(need3)} on this box`;
   }
   if (billing === "paid") {
     const budget = paidBudget(input);
     if (!budget) return void 0;
     const left = budget.usd - budget.spent - (budget.committed - mine * rate);
-    const need2 = seconds * rate;
-    if (left > 0 && fits(left, need2)) return void 0;
-    return `paid budget left this month (${usd(Math.max(0, left))}) won't cover ${usd(need2)} on this box`;
+    const need3 = seconds * rate;
+    if (left > 0 && fits(left, need3)) return void 0;
+    return `paid budget left this month (${usd(Math.max(0, left))}) won't cover ${usd(need3)} on this box`;
   }
   return void 0;
 }
-var HOUR2, iso3, fits, usd, hours, HEADROOM_REQUESTS;
+var HOUR2, iso4, fits, usd, hours, HEADROOM_REQUESTS;
 var init_candidates = __esm({
   "../src/core/routing/candidates.ts"() {
     "use strict";
@@ -5678,9 +7764,13 @@ var init_candidates = __esm({
     init_marks();
     init_health();
     init_bindings();
+    init_plan();
+    init_network();
+    init_builds();
+    init_checks();
     HOUR2 = 36e5;
-    iso3 = (ms4) => new Date(ms4).toISOString();
-    fits = (left, need2) => left >= need2 - 1e-9;
+    iso4 = (ms5) => new Date(ms5).toISOString();
+    fits = (left, need3) => left >= need3 - 1e-9;
     usd = (x) => `$${x === 0 || x >= 1 ? x.toFixed(2) : x.toPrecision(2)}`;
     hours = (secs) => `${(secs / 3600).toFixed(2)} h`;
     HEADROOM_REQUESTS = 10;
@@ -5689,7 +7779,7 @@ var init_candidates = __esm({
 
 // ../src/core/routing/types.ts
 var LANE_ORDER;
-var init_types5 = __esm({
+var init_types6 = __esm({
   "../src/core/routing/types.ts"() {
     "use strict";
     LANE_ORDER = ["self-hosted-first", "free-recurring", "free-one-time", "self-hosted", "paid"];
@@ -5710,7 +7800,7 @@ function freeFirstScore(c, lane, now) {
   if (lane === "paid") return -c.ratePerSecondUsd;
   if (c.free.state !== "available") return 0;
   if (c.free.resetsAt === void 0) return c.free.fraction;
-  const daysLeft = Math.max((c.free.resetsAt - now) / DAY2, 1 / 24);
+  const daysLeft = Math.max((c.free.resetsAt - now) / DAY3, 1 / 24);
   return c.free.fraction / daysLeft;
 }
 function freeValues(candidates, lanes, now) {
@@ -5722,8 +7812,13 @@ function freeValues(candidates, lanes, now) {
   return raw.map((v, i) => lanes[i] === "free-recurring" ? v / maxAtRisk : v);
 }
 function expectedReadyMs(c, untriedMs) {
-  if (c.health.samples === 0) return untriedMs;
-  return (c.health.createP50Ms ?? DEFAULT_CREATE_MS) / c.health.successRate;
+  const setup = c.setupMs ?? 0;
+  if (c.health.samples === 0) return untriedMs + setup;
+  return (c.health.createP50Ms ?? DEFAULT_CREATE_MS) / c.health.successRate + setup;
+}
+function setupText(c) {
+  if (c.prepared) return ", prepared";
+  return c.setupMs ? `, + setup ~${(c.setupMs / 1e3).toFixed(0)} s` : "";
 }
 function untriedCreateMs(candidates) {
   const known = candidates.flatMap((c) => c.health.createP50Ms === void 0 ? [] : [c.health.createP50Ms]);
@@ -5746,12 +7841,13 @@ function toResult(rows) {
       ratePerSecondUsd: c.ratePerSecondUsd,
       maxRatePerSecondUsd: c.maxRatePerSecondUsd,
       score: keys[0] ?? 0,
-      why: [...why, ...c.avoided ? ["avoided"] : [], ...c.preferred ? ["preferred"] : []]
+      why: [...why, ...c.avoided ? ["avoided"] : [], ...c.preferred ? ["preferred"] : [], ...c.prepared ? ["prepared"] : []]
     }))
   };
 }
 function compareRows(a, b) {
-  return a.tier - b.tier || Number(a.c.avoided) - Number(b.c.avoided) || a.c.priority - b.c.priority || Number(b.c.preferred) - Number(a.c.preferred) || requestOrder(a.c) - requestOrder(b.c) || compareKeys(a.keys, b.keys) || a.c.ratePerSecondUsd - b.c.ratePerSecondUsd || a.c.provider.localeCompare(b.c.provider);
+  return a.tier - b.tier || Number(a.c.avoided) - Number(b.c.avoided) || a.c.priority - b.c.priority || // A provider holding a prepared build of the request's environment counts as preferred.
+  Number(b.c.preferred || b.c.prepared === true) - Number(a.c.preferred || a.c.prepared === true) || requestOrder(a.c) - requestOrder(b.c) || compareKeys(a.keys, b.keys) || a.c.ratePerSecondUsd - b.c.ratePerSecondUsd || a.c.provider.localeCompare(b.c.provider);
 }
 function requestOrder(c) {
   return c.preferenceIndex < 0 ? Number.MAX_SAFE_INTEGER : c.preferenceIndex;
@@ -5772,15 +7868,15 @@ function usageText(c, lane, now) {
   if (lane === "paid") return priceText(c);
   if (c.free.state !== "available") return "your hardware";
   const left = `${pct(c.free.fraction)} left`;
-  return c.free.resetsAt === void 0 ? left : `${left}, resets in ${((c.free.resetsAt - now) / DAY2).toFixed(1)} d`;
+  return c.free.resetsAt === void 0 ? left : `${left}, resets in ${((c.free.resetsAt - now) / DAY3).toFixed(1)} d`;
 }
-var DAY2, DEFAULT_CREATE_MS, freeFirst, cheapest, balanced, fastest, spread, billed, pct, perHour;
+var DAY3, DEFAULT_CREATE_MS, freeFirst, cheapest, balanced, fastest, spread, billed, pct, perHour;
 var init_strategies = __esm({
   "../src/core/routing/strategies.ts"() {
     "use strict";
     init_candidates();
-    init_types5();
-    DAY2 = 864e5;
+    init_types6();
+    DAY3 = 864e5;
     DEFAULT_CREATE_MS = 1e4;
     freeFirst = {
       name: "free-first",
@@ -5842,7 +7938,7 @@ var init_strategies = __esm({
           candidates.map((c) => {
             const lane = freeFirstLane(c, ctx.config);
             const ready2 = expectedReadyMs(c, untried);
-            const basis = c.health.samples === 0 ? "not tried yet, so assumed as fast as the fastest" : `${c.health.createP50Ms === void 0 ? "no successful create yet" : `p50 ${Math.round(c.health.createP50Ms)} ms`}, ${pct(c.health.successRate)} ok`;
+            const basis = (c.health.samples === 0 ? "not tried yet, so assumed as fast as the fastest" : `${c.health.createP50Ms === void 0 ? "no successful create yet" : `p50 ${Math.round(c.health.createP50Ms)} ms`}, ${pct(c.health.successRate)} ok`) + setupText(c);
             return {
               ...row(c, lane, [-ready2], [lane, `~${(ready2 / 1e3).toFixed(1)} s to ready (${basis})`]),
               tier: lane === "paid" ? 1 : 0
@@ -5893,15 +7989,15 @@ var init_registry = __esm({
         this.byName.set(strategy.name, strategy);
         return this;
       }
-      get(name) {
-        const strategy = this.byName.get(name);
+      get(name2) {
+        const strategy = this.byName.get(name2);
         if (!strategy) {
-          throw new SandboxRouterError("invalid", `unknown routing strategy "${name}" (have: ${[...this.byName.keys()].join(", ")})`);
+          throw new SandboxRouterError("invalid", `unknown routing strategy "${name2}" (have: ${[...this.byName.keys()].join(", ")})`);
         }
         return strategy;
       }
-      has(name) {
-        return this.byName.has(name);
+      has(name2) {
+        return this.byName.has(name2);
       }
       list() {
         return [...this.byName.values()];
@@ -5951,7 +8047,7 @@ var init_policy = __esm({
 
 // ../src/core/secrets/onepassword-cli.ts
 import { spawn } from "node:child_process";
-import { randomBytes as randomBytes3 } from "node:crypto";
+import { randomBytes as randomBytes4 } from "node:crypto";
 function classifyOpError(text5) {
   if (/rate.?limit|too many requests|\b429\b/i.test(text5)) return "rate_limit";
   if (/invalid secret reference|isn't a valid|invalid character|could not parse|malformed/i.test(text5)) return "invalid";
@@ -5964,7 +8060,7 @@ var firstLine, OpCliResolver;
 var init_onepassword_cli = __esm({
   "../src/core/secrets/onepassword-cli.ts"() {
     "use strict";
-    init_types4();
+    init_types5();
     firstLine = (s2) => s2.split("\n").map((l) => l.replace(/^\[ERROR\]\s*[\d/: ]*\s*/, "").trim()).find(Boolean) ?? "";
     OpCliResolver = class {
       constructor(opts = {}) {
@@ -5980,7 +8076,7 @@ var init_onepassword_cli = __esm({
         const env = {};
         for (const [k, v] of Object.entries({ ...process.env, ...this.opts.env ?? {} })) if (typeof v === "string") env[k] = v;
         const all2 = this.opts.account ? [...args, "--account", this.opts.account] : args;
-        return new Promise((resolve2, reject) => {
+        return new Promise((resolve4, reject) => {
           const child = spawn(this.bin, all2, { env, stdio: ["pipe", "pipe", "pipe"] });
           let stdout = "";
           let stderr = "";
@@ -6002,7 +8098,7 @@ var init_onepassword_cli = __esm({
           });
           child.on("close", (code) => {
             clearTimeout(timer);
-            resolve2({ code: code ?? 1, stdout, stderr });
+            resolve4({ code: code ?? 1, stdout, stderr });
           });
           child.stdin.on("error", () => void 0);
           child.stdin.end(input ?? "");
@@ -6037,7 +8133,7 @@ var init_onepassword_cli = __esm({
       }
       /** All of them in one `op inject`; undefined when it failed (then each is read on its own). */
       async inject(refs) {
-        const nonce = randomBytes3(12).toString("hex");
+        const nonce = randomBytes4(12).toString("hex");
         const mark = (i) => `<<sbr-${nonce}-${i}>>`;
         const template = refs.map((ref2, i) => `${mark(i)}{{ ${ref2} }}`).join("") + mark(refs.length);
         let r;
@@ -6133,11 +8229,11 @@ async function onePasswordSdkAvailable() {
 }
 function classifySdkError(err) {
   if (err instanceof SecretError) return err;
-  const name = err instanceof Error ? err.constructor.name || err.name : "";
+  const name2 = err instanceof Error ? err.constructor.name || err.name : "";
   const message = err instanceof Error ? err.message : String(err);
   let kind = "unavailable";
-  if (name === "RateLimitExceededError" || /rate.?limit|too many requests/i.test(message)) kind = "rate_limit";
-  else if (name === "AuthExpiredError" || name === "DesktopSessionExpiredError" || /unauthori[sz]ed|invalid (service account )?token|authenticat|forbidden|revoked|expired/i.test(message))
+  if (name2 === "RateLimitExceededError" || /rate.?limit|too many requests/i.test(message)) kind = "rate_limit";
+  else if (name2 === "AuthExpiredError" || name2 === "DesktopSessionExpiredError" || /unauthori[sz]ed|invalid (service account )?token|authenticat|forbidden|revoked|expired/i.test(message))
     kind = "denied";
   else if (/not found|no (vault|item)/i.test(message)) kind = "not_found";
   return new SecretError(kind, `1Password: ${message.slice(0, 300)}`, { cause: err });
@@ -6146,7 +8242,7 @@ var REF_ERRORS, OpSdkResolver;
 var init_onepassword_sdk = __esm({
   "../src/core/secrets/onepassword-sdk.ts"() {
     "use strict";
-    init_types4();
+    init_types5();
     REF_ERRORS = {
       parsing: "invalid",
       fieldNotFound: "not_found",
@@ -6277,8 +8373,8 @@ var init_secrets = __esm({
     init_errors2();
     init_onepassword_cli();
     init_onepassword_sdk();
-    init_types4();
-    init_types4();
+    init_types5();
+    init_types5();
     init_onepassword_cli();
     init_onepassword_sdk();
     agentCall = new AsyncLocalStorage();
@@ -6403,15 +8499,15 @@ var init_secrets = __esm({
         if (!refs.length) return env;
         const got = await this.resolve(refs.map(([, ref2]) => ref2));
         const out2 = { ...env };
-        for (const [name, ref2] of refs) {
+        for (const [name2, ref2] of refs) {
           const r = got.get(ref2);
           if ("value" in r) {
-            out2[name] = r.value;
+            out2[name2] = r.value;
             continue;
           }
-          delete out2[name];
-          if (adapter.info.env.includes(name)) {
-            throw new SandboxRouterError(providerKind(r.error.kind), `${name} from 1Password (${ref2}): ${r.error.message}`, adapter.info.id, { cause: r.error });
+          delete out2[name2];
+          if (adapter.info.env.includes(name2)) {
+            throw new SandboxRouterError(providerKind(r.error.kind), `${name2} from 1Password (${ref2}): ${r.error.message}`, adapter.info.id, { cause: r.error });
           }
         }
         return out2;
@@ -6425,19 +8521,19 @@ var init_secrets = __esm({
         for (const src of envFrom ?? []) Object.assign(out2, await this.environment(src));
         const given = env ?? {};
         const refs = Object.entries(given).filter(([, v]) => isSecretRef(v));
-        for (const [name, ref2] of refs) {
-          if (!this.allowed(ref2)) throw new SandboxRouterError("invalid", `${name}: ${ref2} isn't allowed here (secrets.onepassword.allow)`);
-          this.guardUnsetAllow(`${name}: ${ref2}`);
+        for (const [name2, ref2] of refs) {
+          if (!this.allowed(ref2)) throw new SandboxRouterError("invalid", `${name2}: ${ref2} isn't allowed here (secrets.onepassword.allow)`);
+          this.guardUnsetAllow(`${name2}: ${ref2}`);
         }
         const got = refs.length ? await this.resolve(refs.map(([, ref2]) => ref2)) : /* @__PURE__ */ new Map();
-        for (const [name, value] of Object.entries(given)) {
+        for (const [name2, value] of Object.entries(given)) {
           if (!isSecretRef(value)) {
-            out2[name] = value;
+            out2[name2] = value;
             continue;
           }
           const r = got.get(value);
-          if ("error" in r) throw new SandboxRouterError(callerKind(r.error.kind), `${name} from 1Password (${value}): ${r.error.message}`, void 0, { cause: r.error });
-          out2[name] = r.value;
+          if ("error" in r) throw new SandboxRouterError(callerKind(r.error.kind), `${name2} from 1Password (${value}): ${r.error.message}`, void 0, { cause: r.error });
+          out2[name2] = r.value;
         }
         return out2;
       }
@@ -6445,9 +8541,9 @@ var init_secrets = __esm({
        * Checks that a caller may use a reference (allow list, `requireAllow`) without reading it: for
        * brokered secrets the broker may be the one that resolves.
        */
-      checkRef(name, ref2) {
-        if (!this.allowed(ref2)) throw new SandboxRouterError("invalid", `${name}: ${ref2} isn't allowed here (secrets.onepassword.allow)`);
-        this.guardUnsetAllow(`${name}: ${ref2}`);
+      checkRef(name2, ref2) {
+        if (!this.allowed(ref2)) throw new SandboxRouterError("invalid", `${name2}: ${ref2} isn't allowed here (secrets.onepassword.allow)`);
+        this.guardUnsetAllow(`${name2}: ${ref2}`);
       }
       /** Adds values the router learned another way (a brokered `value`), so output masks them too. */
       learn(value) {
@@ -6530,13 +8626,14 @@ var init_sandbox = __esm({
     UNSUPPORTED = /* @__PURE__ */ Symbol("unsupported");
     WRITE_CHUNK = 48 * 1024;
     Sandbox = class {
-      constructor(router2, id2, provider, providerSandboxId, route, reused = false) {
+      constructor(router2, id2, provider, providerSandboxId, route, reused = false, environment) {
         this.router = router2;
         this.id = id2;
         this.provider = provider;
         this.providerSandboxId = providerSandboxId;
         this.route = route;
         this.reused = reused;
+        this.environment = environment;
         this.commands = { run: (c, o) => this.run(c, o) };
         this.files = {
           read: async (p) => new TextDecoder().decode(await this.readBytes(p)),
@@ -6551,8 +8648,14 @@ var init_sandbox = __esm({
       providerSandboxId;
       route;
       reused;
+      environment;
       commands;
       files;
+      /**
+       * What `connect` found wrong with the box, that doesn't stop it working: for now, variables that
+       * carry its broker grant which couldn't be rebuilt in this process (docs/brokered-secrets.md, "Reconnecting").
+       */
+      warnings = [];
       get adapter() {
         return this.router.adapter(this.provider);
       }
@@ -6601,9 +8704,14 @@ var init_sandbox = __esm({
         const masked = { ...opts, env, onStdout: s2.maskStream(opts.onStdout), onStderr: s2.maskStream(opts.onStderr) };
         return s2.maskResult(await this.raw(command, masked));
       }
-      /** Runs a command as given, output unmasked: the router's own file fallbacks. */
-      raw(command, opts = {}) {
-        return this.call(async () => this.adapter.exec(this.providerSandboxId, command, opts, await this.ctx()));
+      /**
+       * Runs a command as given, output unmasked: the router's own file fallbacks. On a provider that
+       * takes no variables at create, the create's variables go with every command (the command's own win).
+       */
+      async raw(command, opts = {}) {
+        const replay = await this.router.execEnvFor(this.id, this.provider);
+        const withEnv = replay && Object.keys(replay).length ? { ...opts, env: { ...replay, ...opts.env } } : opts;
+        return this.call(async () => this.adapter.exec(this.providerSandboxId, command, withEnv, await this.ctx()));
       }
       async readBytes(path) {
         const a = this.adapter;
@@ -6646,15 +8754,15 @@ var init_sandbox = __esm({
         const base74 = path.endsWith("/") ? path : `${path}/`;
         return r.stdout.split("\n").filter(Boolean).map((line) => {
           const isDir = line.endsWith("/");
-          const name = isDir ? line.slice(0, -1) : line;
-          return { name, path: `${base74}${name}`, isDir };
+          const name2 = isDir ? line.slice(0, -1) : line;
+          return { name: name2, path: `${base74}${name2}`, isDir };
         });
       }
       /** Public URL for a port inside the sandbox. */
-      async getUrl(port) {
+      async getUrl(port2) {
         const a = this.adapter;
         if (!a.getUrl) throw new SandboxRouterError("unsupported", `${this.provider} does not expose ports`, this.provider);
-        return this.call(async () => a.getUrl(this.providerSandboxId, port, await this.ctx()));
+        return this.call(async () => a.getUrl(this.providerSandboxId, port2, await this.ctx()));
       }
       /** Moves the deadline to `timeoutSec` from now. */
       async setTimeout(timeoutSec) {
@@ -6674,7 +8782,8 @@ var init_sandbox = __esm({
         await this.call(async () => a.pause(this.providerSandboxId, await this.ctx()));
         await this.router.apply(this.id, { type: "paused" });
       }
-      async resume(timeoutSec = this.router.config.defaults.timeoutSec) {
+      /** Resumes a paused box for `timeoutSec` (default config's `defaults.timeoutSec`, held to its environment's `maxTimeoutSec`). */
+      async resume(timeoutSec) {
         const a = this.adapter;
         if (!a.resume) throw new SandboxRouterError("unsupported", `${this.provider} cannot resume`, this.provider);
         await this.router.reserveResume(this.id, timeoutSec);
@@ -6700,12 +8809,12 @@ var init_sandbox = __esm({
 });
 
 // ../src/core/jobs/checkpoint.ts
-import { createHash, randomBytes as randomBytes4 } from "node:crypto";
-import { mkdir as mkdir2, open as open2, readdir, readFile as readFile3, rename as rename2, rm as rm2, rmdir } from "node:fs/promises";
-import { dirname as dirname2, join as join3, posix } from "node:path";
-function safe(what, name) {
-  if (!SAFE_NAME.test(name)) throw new SandboxRouterError("invalid", `${what} ${JSON.stringify(name)} may only contain letters, digits, "_" and "-"`);
-  return name;
+import { createHash as createHash3, randomBytes as randomBytes5 } from "node:crypto";
+import { mkdir as mkdir3, open as open2, readdir as readdir2, readFile as readFile4, rename as rename3, rm as rm3, rmdir } from "node:fs/promises";
+import { dirname as dirname3, join as join4, posix } from "node:path";
+function safe(what, name2) {
+  if (!SAFE_NAME.test(name2)) throw new SandboxRouterError("invalid", `${what} ${JSON.stringify(name2)} may only contain letters, digits, "_" and "-"`);
+  return name2;
 }
 function refFor(step3, data3, now) {
   if (!Number.isSafeInteger(step3) || step3 < 0) throw new SandboxRouterError("invalid", `checkpoint step must be a non-negative integer, not ${step3}`);
@@ -6723,7 +8832,7 @@ function verified(jobId, ref2, data3) {
   return data3;
 }
 async function writeWhole(path, data3) {
-  const tmp = `${path}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
+  const tmp = `${path}.${process.pid}.${randomBytes5(4).toString("hex")}.tmp`;
   const fh = await open2(tmp, "wx", 384);
   try {
     try {
@@ -6732,13 +8841,13 @@ async function writeWhole(path, data3) {
     } finally {
       await fh.close();
     }
-    await rename2(tmp, path);
+    await rename3(tmp, path);
   } catch (err) {
-    await rm2(tmp, { force: true }).catch(() => void 0);
+    await rm3(tmp, { force: true }).catch(() => void 0);
     throw err;
   }
   try {
-    const dh = await open2(dirname2(path), "r");
+    const dh = await open2(dirname3(path), "r");
     try {
       await dh.sync();
     } finally {
@@ -6842,7 +8951,7 @@ var init_checkpoint = __esm({
     init_errors2();
     init_sandbox();
     SAFE_NAME = /^[A-Za-z0-9_-]+$/;
-    sha256 = (data3) => createHash("sha256").update(data3).digest("hex");
+    sha256 = (data3) => createHash3("sha256").update(data3).digest("hex");
     missing = (jobId, ref2) => new SandboxRouterError("not_found", `checkpoint ${ref2.key} of job ${jobId} is missing`);
     FileCheckpointStore = class {
       constructor(dir, now = Date.now) {
@@ -6852,20 +8961,20 @@ var init_checkpoint = __esm({
       dir;
       now;
       jobDir(jobId) {
-        return join3(this.dir, safe("job id", jobId));
+        return join4(this.dir, safe("job id", jobId));
       }
       async put(jobId, step3, data3) {
         const dir = this.jobDir(jobId);
         const ref2 = refFor(step3, data3, this.now());
-        await mkdir2(dir, { recursive: true, mode: 448 });
-        await writeWhole(join3(dir, `${ref2.key}.tgz`), data3);
+        await mkdir3(dir, { recursive: true, mode: 448 });
+        await writeWhole(join4(dir, `${ref2.key}.tgz`), data3);
         return ref2;
       }
       async get(jobId, ref2) {
-        const path = join3(this.jobDir(jobId), `${safe("checkpoint key", ref2.key)}.tgz`);
+        const path = join4(this.jobDir(jobId), `${safe("checkpoint key", ref2.key)}.tgz`);
         let data3;
         try {
-          data3 = new Uint8Array(await readFile3(path));
+          data3 = new Uint8Array(await readFile4(path));
         } catch (err) {
           if (err.code === "ENOENT") throw missing(jobId, ref2);
           throw err;
@@ -6877,13 +8986,13 @@ var init_checkpoint = __esm({
         const kept = keep && `${safe("checkpoint key", keep.key)}.tgz`;
         let names;
         try {
-          names = await readdir(dir);
+          names = await readdir2(dir);
         } catch (err) {
           if (err.code === "ENOENT") return;
           throw err;
         }
         const doomed = names.filter((n) => n !== kept && (n.endsWith(".tgz") || n.endsWith(".tmp")));
-        await Promise.all(doomed.map((n) => rm2(join3(dir, n), { force: true })));
+        await Promise.all(doomed.map((n) => rm3(join4(dir, n), { force: true })));
         if (!keep) await rmdir(dir).catch(() => void 0);
       }
     };
@@ -6915,7 +9024,7 @@ var init_checkpoint = __esm({
       }
     };
     within = (path, dir) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
-    scratchFile = (tmp, kind) => posix.join(tmp, `${kind}-${randomBytes4(6).toString("hex")}.tgz`);
+    scratchFile = (tmp, kind) => posix.join(tmp, `${kind}-${randomBytes5(6).toString("hex")}.tgz`);
   }
 });
 
@@ -6928,7 +9037,15 @@ async function moveSandbox(router2, id2, opts = {}) {
     throw new SandboxRouterError(view.state === "paused" ? "invalid" : "not_found", `${old.id} is ${view.state}; only a running sandbox can be moved`, old.provider);
   }
   const archive = await captureWorkspace(old, await boxPaths(old, workdir), { maxBytes: router2.config.jobs.maxCheckpointBytes });
-  const next = await router2.create({ ...opts.spec, metadata: { ...opts.spec?.metadata, "sandboxrouting.movedFrom": old.id } });
+  const environment = opts.spec?.environment ?? view?.environment;
+  if (opts.spec?.environment === void 0 && view?.environment && !await router2.environments.get(view.environment)) {
+    throw new SandboxRouterError("invalid", `${old.id} was made from environment ${view.environment}, which this router can't find; pass spec.environment`, old.provider);
+  }
+  const next = await router2.create({
+    ...opts.spec,
+    ...environment === void 0 ? {} : { environment },
+    metadata: { ...opts.spec?.metadata, "sandboxrouting.movedFrom": old.id }
+  });
   try {
     await restoreWorkspace(next, await boxPaths(next, workdir), archive);
   } catch (err) {
@@ -6956,7 +9073,7 @@ function jobPolicy(router2, spec2) {
   const own = Object.fromEntries(Object.entries(parsed.data).filter(([, v]) => v !== void 0));
   return { ...router2.config.jobs, ...own };
 }
-var JOB_TAG, TAIL, WAIT_STEP_MS, MIN_WAIT_MS, TRANSIENT_RETRIES, AVOID, iso4, tail, label, BoxFailure, gone, JobRunner;
+var JOB_TAG, TAIL, WAIT_STEP_MS, MIN_WAIT_MS, TRANSIENT_RETRIES, AVOID, iso5, tail, label, BoxFailure, gone, JobRunner;
 var init_runner = __esm({
   "../src/core/jobs/runner.ts"() {
     "use strict";
@@ -6975,14 +9092,14 @@ var init_runner = __esm({
     MIN_WAIT_MS = 5e3;
     TRANSIENT_RETRIES = 2;
     AVOID = /* @__PURE__ */ new Set(["lost", "unhealthy", "provider-refused", "circuit-open", "prepare-failed", "free-credit"]);
-    iso4 = (ms4) => new Date(ms4).toISOString();
+    iso5 = (ms5) => new Date(ms5).toISOString();
     tail = (s2, n = TAIL) => s2.length > n ? s2.slice(-n) : s2;
     label = (k, step3) => step3.name ? `${k} (${step3.name})` : `${k}`;
     BoxFailure = class extends Error {
-      constructor(err, what, ms4 = 0) {
+      constructor(err, what, ms5 = 0) {
         super(`${what}: ${err.message}`);
         this.err = err;
-        this.ms = ms4;
+        this.ms = ms5;
         this.name = "BoxFailure";
       }
       err;
@@ -7091,7 +9208,7 @@ var init_runner = __esm({
       }
       /** The lease, renewed from now. */
       renewal() {
-        return { type: "renew", until: iso4(this.now() + this.policy.leaseSec * 1e3) };
+        return { type: "renew", until: iso5(this.now() + this.policy.leaseSec * 1e3) };
       }
       startRenewing() {
         this.timer = setInterval(() => void this.renew().catch(() => void 0), this.policy.leaseSec * 1e3 / 3);
@@ -7110,8 +9227,8 @@ var init_runner = __esm({
         if (!("lease" in this.rec)) return;
         if (Date.parse(this.rec.lease.until) - this.now() < this.policy.leaseSec * 2e3 / 3) await this.renew();
       }
-      async wait(ms4) {
-        await this.deps.sleep(ms4);
+      async wait(ms5) {
+        await this.deps.sleep(ms5);
         await this.renewIfDue();
       }
       emit(ev) {
@@ -7142,7 +9259,7 @@ var init_runner = __esm({
             if (retryAt === void 0) return this.fail(err.message);
             if (retryAt > deadline || now >= deadline) {
               return this.fail(`${err.message}
-nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first change is at ${iso4(retryAt)}`);
+nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first change is at ${iso5(retryAt)}`);
             }
             const delayMs = Math.min(WAIT_STEP_MS, Math.max(MIN_WAIT_MS, retryAt - now), deadline - now);
             this.emit({ type: "waiting", reason: err.message, delayMs });
@@ -7150,7 +9267,7 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
             continue;
           }
           const made = sbx2.route.filter((a) => a.outcome === "created").at(-1);
-          const box47 = { sandboxId: sbx2.id, provider: sbx2.provider, lane: made?.lane ?? made?.detail, billing: made?.billing, placedAt: iso4(this.now()) };
+          const box47 = { sandboxId: sbx2.id, provider: sbx2.provider, lane: made?.lane ?? made?.detail, billing: made?.billing, placedAt: iso5(this.now()) };
           try {
             await this.write({ type: "placed", box: box47 });
           } catch (err) {
@@ -7320,10 +9437,10 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
       }
       /** A reason to leave a box that still works, or undefined to stay. */
       async betterPlace(box47, step3, data3, now) {
-        const refused14 = activeMarks(data3, box47.provider, now).find(
+        const refused15 = activeMarks(data3, box47.provider, now).find(
           (m4) => (m4.kind === "quota" || m4.kind === "auth") && Date.parse(m4.at) >= Date.parse(box47.placedAt)
         );
-        if (refused14) return { reason: "provider-refused", detail: `${box47.provider}: ${refused14.detail ?? refused14.kind}` };
+        if (refused15) return { reason: "provider-refused", detail: `${box47.provider}: ${refused15.detail ?? refused15.kind}` };
         const health = providerHealth(data3, box47.provider, now, this.router.config.routing.circuitBreaker);
         if (health.circuit === "open") return { reason: "circuit-open", detail: `${box47.provider} failed ${health.consecutiveFailures} times in a row` };
         const short = box47.billing === "free" && this.freeRunsShort(box47, step3, data3, now);
@@ -7376,7 +9493,7 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
         if (this.attemptsUsed(k) >= this.policy.maxStepAttempts) {
           return this.fail(`step ${label(k, step3)} didn't finish in ${this.policy.maxStepAttempts} attempts`);
         }
-        await this.write({ type: "stepStarted", step: k, at: iso4(this.now()) });
+        await this.write({ type: "stepStarted", step: k, at: iso5(this.now()) });
         if (this.placedHere?.sandboxId === sbx2.id) this.placedHere.steps++;
         this.emit({ type: "stepStarted", step: k, attempt: this.rec.inFlight?.attempt ?? 1, name: step3.name });
         const startedAt = this.now();
@@ -7396,8 +9513,8 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
           exitCode: r.exitCode,
           sandboxId: sbx2.id,
           provider: sbx2.provider,
-          startedAt: iso4(startedAt),
-          endedAt: iso4(endedAt),
+          startedAt: iso5(startedAt),
+          endedAt: iso5(endedAt),
           stdoutTail: tail(r.stdout),
           stderrTail: tail(r.stderr)
         };
@@ -7422,8 +9539,8 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
         }
       }
       /** The command exited non-zero: the step's own failure, unless it was killed for memory. */
-      async stepExited(k, step3, result, ms4) {
-        if (result.exitCode === 137 && this.policy.growMemoryOnOom && step3.idempotent !== false && ms4 < this.stepTimeoutSec(step3) * 1e3) {
+      async stepExited(k, step3, result, ms5) {
+        if (result.exitCode === 137 && this.policy.growMemoryOnOom && step3.idempotent !== false && ms5 < this.stepTimeoutSec(step3) * 1e3) {
           const memory = await this.boxMemoryMiB();
           if (memory && memory < this.policy.maxMemoryMiB && this.attemptsUsed(k) < this.policy.maxStepAttempts && this.rec.migrations < this.policy.maxMigrations) {
             return this.move("oom", `step ${label(k, step3)} was killed (exit 137) with ${memory} MiB`, Math.min(memory * 2, this.policy.maxMemoryMiB));
@@ -7522,7 +9639,7 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
           } catch (raw) {
             if (raw instanceof BoxFailure) throw raw;
             const err = classify(raw, currentBox(this.rec)?.provider);
-            const ms4 = this.now() - started;
+            const ms5 = this.now() - started;
             let delayMs;
             if (err.kind === "rate_limit") {
               const left = this.policy.maxWaitSec * 1e3 - waitedMs;
@@ -7530,7 +9647,7 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
             } else if (err.kind === "transient" && transient < TRANSIENT_RETRIES && o.retryTransient !== false) {
               delayMs = 1e3 * 2 ** transient++;
             }
-            if (delayMs === void 0) throw new BoxFailure(err, what, ms4);
+            if (delayMs === void 0) throw new BoxFailure(err, what, ms5);
             this.emit({ type: "retrying", step: o.step ?? this.rec.cursor, reason: `${what}: ${err.message}`, delayMs });
             await this.wait(delayMs);
             waitedMs += delayMs;
@@ -7611,8 +9728,8 @@ nothing frees up within maxWaitSec (${this.policy.maxWaitSec} s); the first chan
 });
 
 // ../src/core/jobs/manager.ts
-import { randomBytes as randomBytes5 } from "node:crypto";
-import { hostname } from "node:os";
+import { randomBytes as randomBytes6 } from "node:crypto";
+import { hostname as hostname2 } from "node:os";
 var JobManager;
 var init_manager = __esm({
   "../src/core/jobs/manager.ts"() {
@@ -7626,8 +9743,8 @@ var init_manager = __esm({
       constructor(router2, opts) {
         this.router = router2;
         this.opts = opts;
-        this.ownerId = opts.ownerId ?? `${hostname()}:${process.pid}:${randomBytes5(4).toString("hex")}`;
-        this.sleep = opts.sleep ?? ((ms4) => new Promise((resolve2) => setTimeout(resolve2, ms4)));
+        this.ownerId = opts.ownerId ?? `${hostname2()}:${process.pid}:${randomBytes6(4).toString("hex")}`;
+        this.sleep = opts.sleep ?? ((ms5) => new Promise((resolve4) => setTimeout(resolve4, ms5)));
       }
       router;
       opts;
@@ -7636,13 +9753,13 @@ var init_manager = __esm({
       /** Jobs this process is driving. A lease can lapse while a long call runs; this keeps us from claiming our own job twice. */
       driving = /* @__PURE__ */ new Set();
       async submit(spec2) {
-        const job2 = this.checked(spec2);
+        const job2 = await this.pinned(this.checked(spec2));
         const id2 = newJobId();
         const rec = await this.router.ledger.update((d) => d.jobs[id2] = newJob(id2, job2, this.router.now()));
         return this.view(rec);
       }
       async run(spec2, opts) {
-        const job2 = this.checked(spec2);
+        const job2 = await this.pinned(this.checked(spec2));
         const id2 = newJobId();
         const rec = await this.router.ledger.update((d) => {
           const now = this.router.now();
@@ -7748,6 +9865,18 @@ var init_manager = __esm({
         jobPolicy(this.router, spec2);
         return structuredClone(spec2);
       }
+      /**
+       * Pins the job's environment (named, or config's default) to the exact version it names now,
+       * `name@<version>`, in the spec the job keeps: every box the job moves to is made from the same
+       * definition, even if someone edits it meanwhile. An unknown environment is refused here.
+       */
+      async pinned(spec2) {
+        const sandbox = spec2.sandbox ?? {};
+        const ref2 = sandbox.environment === void 0 ? this.router.config.environments.default : sandbox.environment;
+        if (typeof ref2 !== "string" || ref2 === "") return spec2;
+        const v = await this.router.lookupEnvironment(ref2);
+        return { ...spec2, sandbox: { ...sandbox, environment: `${v.name}@${v.version}` } };
+      }
       lease(spec2, now) {
         return { owner: this.ownerId, until: new Date(now + jobPolicy(this.router, spec2).leaseSec * 1e3).toISOString() };
       }
@@ -7790,12 +9919,15 @@ var init_client = __esm({
         this.admin = (opts.adminUrl ?? opts.url).replace(/\/+$/, "");
         this.resolves = opts.resolves ?? true;
         this.f = opts.fetch ?? fetch;
+        if (opts.proxyUrl) this.proxy = { url: opts.proxyUrl.replace(/\/+$/, "") };
       }
       opts;
       url;
       resolves;
+      proxy;
       admin;
       f;
+      info;
       async call(method, path, body2) {
         let res;
         try {
@@ -7828,7 +9960,1484 @@ var init_client = __esm({
       async revoke(id2) {
         await this.call("DELETE", `/v1/grants/${encodeURIComponent(id2)}`);
       }
+      async capabilities() {
+        return await this.call("GET", "/v1/capabilities");
+      }
+      proxyInfo() {
+        this.info ??= this.capabilities().then((c) => {
+          if (!c.proxy) throw new SandboxRouterError("invalid", `broker at ${this.admin} doesn't run the forward proxy (secrets.broker.proxyUrl is set)`);
+          return { url: this.proxy?.url ?? c.proxy.url, ca: c.proxy.ca };
+        });
+        this.info.catch(() => this.info = void 0);
+        return this.info;
+      }
+      async setNetwork(id2, network) {
+        await this.call("PATCH", `/v1/grants/${encodeURIComponent(id2)}`, { network });
+      }
+      async credential(id2) {
+        const out2 = await this.call("GET", `/v1/grants/${encodeURIComponent(id2)}/credential`);
+        return { token: out2.token };
+      }
     };
+  }
+});
+
+// ../src/broker/policy.ts
+import { BlockList, isIP } from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
+function toWireNetwork(n) {
+  return { mode: n.mode, allow: n.allow.map((e) => e.text), deny: n.deny.filter((e) => !e.implicit).map((e) => e.text), dns: n.dns };
+}
+function wireNetworkProblem(w) {
+  if (!w || typeof w !== "object") return "network must be an object";
+  const n = w;
+  if (n.mode !== "none" && n.mode !== "limited" && n.mode !== "open") return 'network.mode must be "none", "limited" or "open"';
+  if (typeof n.dns !== "boolean") return "network.dns must be true or false";
+  for (const key4 of ["allow", "deny"]) {
+    const list2 = n[key4];
+    if (!Array.isArray(list2) || list2.length > 1e3) return `network.${key4} must be a list of at most 1000 destinations`;
+    for (const e of list2) {
+      if (typeof e !== "string") return `network.${key4} holds destinations as text`;
+      const parsed = parseNetworkEntry(e);
+      if (typeof parsed === "string") return `network.${key4}: ${parsed}`;
+    }
+  }
+  return void 0;
+}
+function fromWireNetwork(w) {
+  return compileNetwork({ mode: w.mode, allow: w.allow, deny: w.deny, dns: w.dns });
+}
+function unmapped(ip) {
+  const m4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  return m4 ? m4[1] : ip;
+}
+function isInternalAddress(ip) {
+  const a = unmapped(ip);
+  const fam = isIP(a);
+  if (!fam) return true;
+  return INTERNAL.check(a, fam === 4 ? "ipv4" : "ipv6");
+}
+function addressEntry(ip, port2) {
+  const e = parseNetworkEntry(isIP(ip) === 6 ? `[${ip}]:${port2}` : `${ip}:${port2}`);
+  return typeof e === "string" ? void 0 : e;
+}
+function denies(d, e, port2) {
+  const portOk = !("port" in d) || d.port === void 0 || d.port === port2;
+  if (d.kind === "cidr4" || d.kind === "cidr6") return covers(d, e);
+  if (d.kind === "host") return e.kind === "host" && d.host === e.host && portOk;
+  if (d.kind === "wildcard") return e.kind === "host" && e.host.endsWith(`.${d.suffix}`) && portOk;
+  return (e.kind === "ipv4" || e.kind === "ipv6") && d.kind === e.kind && d.addr === e.addr && portOk;
+}
+function opened(n, ip) {
+  const e = parseNetworkEntry(isIP(ip) === 6 ? `[${ip}]` : ip);
+  if (typeof e === "string") return false;
+  return n.allow.some((a) => a.kind === "cidr4" || a.kind === "cidr6" ? covers(a, e) : (a.kind === "ipv4" || a.kind === "ipv6") && "addr" in e && a.addr === e.addr);
+}
+async function decide(n, rawHost, port2, lookup = systemLookup) {
+  const host = rawHost.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+  const target2 = `${isIP(host) === 6 ? `[${host}]` : host}:${port2}`;
+  if (!Number.isInteger(port2) || port2 < 1 || port2 > 65535) return { ok: false, reason: `${target2}: not a port` };
+  if (n.mode === "none") return { ok: false, reason: `${target2}: the network policy is "none"` };
+  const literal2 = isIP(host);
+  let named = false;
+  if (!literal2) {
+    const asName = parseNetworkEntry(`${host}:${port2}`);
+    if (typeof asName === "string") return { ok: false, reason: `${target2}: not a host name` };
+    if (n.deny.some((d) => denies(d, asName, port2))) return { ok: false, reason: `${target2} is on the deny list` };
+    named = n.mode === "open" || n.allow.some((a) => covers(a, asName));
+    if (!named && !n.allow.some((a) => a.kind !== "host" && a.kind !== "wildcard")) return { ok: false, reason: `${target2}: no allow entry covers it` };
+  }
+  let addrs;
+  if (literal2) addrs = [{ address: host, family: literal2 }];
+  else {
+    try {
+      addrs = await lookup(host);
+    } catch (err) {
+      return { ok: false, reason: `${target2}: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (!addrs.length) return { ok: false, reason: `${target2}: no address` };
+  }
+  let why = `${target2}: no allow entry covers it`;
+  for (const a of addrs) {
+    const ip = unmapped(a.address);
+    const shown2 = literal2 ? target2 : `${target2} (${ip})`;
+    const problem = addressProblem(n, ip, port2, named);
+    if (problem === void 0) return { ok: true, address: ip, family: isIP(ip) };
+    if (problem !== "unparsed") why = `${shown2}${problem}`;
+  }
+  return { ok: false, reason: why };
+}
+function addressProblem(n, ip, port2, named) {
+  const e = addressEntry(ip, port2);
+  if (!e) return "unparsed";
+  if (n.deny.some((d) => denies(d, e, port2))) return " is on the deny list";
+  if (isInternalAddress(ip) && !opened(n, ip)) return " is an internal address, which only an allow entry naming it opens";
+  if (named || n.mode === "open" || n.allow.some((x) => covers(x, e))) return void 0;
+  return ": no allow entry covers it";
+}
+function stillAllowed(n, rawHost, port2, address2) {
+  if (n.mode === "none") return false;
+  const host = rawHost.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+  let named = false;
+  if (!isIP(host)) {
+    const asName = parseNetworkEntry(`${host}:${port2}`);
+    if (typeof asName === "string" || n.deny.some((d) => denies(d, asName, port2))) return false;
+    named = n.mode === "open" || n.allow.some((a) => covers(a, asName));
+  }
+  return addressProblem(n, unmapped(address2), port2, named) === void 0;
+}
+var INTERNAL, systemLookup;
+var init_policy2 = __esm({
+  "../src/broker/policy.ts"() {
+    "use strict";
+    init_compile();
+    init_entries();
+    INTERNAL = new BlockList();
+    for (const [net2, bits2] of [
+      ["0.0.0.0", 8],
+      ["10.0.0.0", 8],
+      ["100.64.0.0", 10],
+      ["127.0.0.0", 8],
+      ["169.254.0.0", 16],
+      ["172.16.0.0", 12],
+      ["192.0.0.0", 24],
+      ["192.0.2.0", 24],
+      ["192.168.0.0", 16],
+      ["198.18.0.0", 15],
+      ["198.51.100.0", 24],
+      ["203.0.113.0", 24],
+      ["224.0.0.0", 4],
+      ["240.0.0.0", 4]
+    ])
+      INTERNAL.addSubnet(net2, bits2, "ipv4");
+    for (const [net2, bits2] of [
+      ["::", 128],
+      ["::1", 128],
+      ["64:ff9b::", 96],
+      ["100::", 64],
+      ["2001:db8::", 32],
+      ["fc00::", 7],
+      ["fe80::", 10],
+      ["ff00::", 8]
+    ])
+      INTERNAL.addSubnet(net2, bits2, "ipv6");
+    systemLookup = (host) => dnsLookup(host, { all: true, verbatim: true });
+  }
+});
+
+// ../src/core/environments/switch.ts
+function widerNetwork(current, target2, table3) {
+  if (target2.mode === "none") return void 0;
+  const why = narrows(current, target2, table3);
+  if (why) return why;
+  const cur = compileNetwork(current);
+  if (cur.mode === "none") return `mode "${target2.mode}" is wider than "none"`;
+  const tgt = compileNetwork(target2);
+  for (const d of cur.deny) {
+    if (d.implicit) continue;
+    const refused15 = tgt.mode === "limited" ? !tgt.allow.some((a) => overlaps(a, d)) || tgt.deny.some((t) => covers(t, d)) : tgt.deny.some((t) => covers(t, d));
+    if (!refused15) return `${JSON.stringify(d.text)} is denied now and the new network wouldn't deny it`;
+  }
+  return void 0;
+}
+var OPEN_NETWORK;
+var init_switch = __esm({
+  "../src/core/environments/switch.ts"() {
+    "use strict";
+    init_compile();
+    init_entries();
+    init_merge();
+    OPEN_NETWORK = { mode: "open" };
+  }
+});
+
+// ../src/core/environments/image.ts
+import { spawn as spawn2 } from "node:child_process";
+import { mkdtemp, readFile as readFile5, rm as rm4, writeFile as writeFile3 } from "node:fs/promises";
+import { homedir as homedir2, tmpdir } from "node:os";
+import { join as join5 } from "node:path";
+function imageTag(artifact, registry2) {
+  const m4 = /^(sbr-.+)-([0-9a-f]{12}-[0-9a-f]{8})$/.exec(artifact) ?? /^(sbr-.+)-([0-9a-f]{12})$/.exec(artifact);
+  if (!m4) throw new SandboxRouterError("invalid", `${artifact} isn't an artifact name`, IMAGE_TARGET);
+  return `${registry2 ? `${registry2}/` : ""}${m4[1]}:${m4[2]}`;
+}
+function buildNetwork(n) {
+  if (!n || n.mode === "open" && !n.deny.some((d) => !d.implicit)) return "default";
+  if (n.mode === "none") return "none";
+  return { problem: `setup's network is "${n.mode}"${n.mode === "open" ? " with a deny list" : ""}, which docker build can't enforce (only none or open)` };
+}
+function imageBuildProblem(spec2) {
+  const applied = spec2.environment;
+  if (!applied) return "no environment";
+  if (!spec2.image) return "the environment gives no image to build from";
+  if (applied.repos?.length) return "repositories are never baked into an image (they are fetched on every create)";
+  const net2 = buildNetwork(compileNetwork(applied.setup?.network ?? spec2.network));
+  return typeof net2 === "object" ? net2.problem : void 0;
+}
+function canUseImage(adapter, registry2) {
+  if (!adapter.info.capabilities.includes("customImage")) return false;
+  return registry2 !== void 0 || LOCAL_IMAGE_PROVIDERS.includes(adapter.info.id);
+}
+function imageBuilderTarget(opts, run8 = runDocker, fetchImpl = fetch) {
+  const registry2 = opts.registry;
+  return {
+    info: {
+      id: IMAGE_TARGET,
+      name: registry2 ? `OCI image (built with Docker, pushed to ${registry2})` : "OCI image (built with local Docker)",
+      homepage: "https://docs.docker.com/reference/cli/docker/buildx/build/",
+      env: [],
+      capabilities: [],
+      freeTier: { tier: { kind: "unlimited" }, notes: "Built on this machine." },
+      pricing: { vcpuSecondUsd: 0, gibSecondUsd: 0, defaultCpu: 1, defaultMemoryMiB: 1024 },
+      // The registry is in the cache key: another registry is another image.
+      prepareVersion: `${IMAGE_BUILDER_VERSION}:${registry2 ?? "local"}`
+    },
+    create: unsupported,
+    exec: unsupported,
+    kill: unsupported,
+    async buildPrepared(req) {
+      const network = buildNetwork(compileNetwork(req.setupNetwork));
+      if (typeof network === "object") throw new SandboxRouterError("invalid", network.problem, IMAGE_TARGET);
+      const tag = imageTag(req.name, registry2);
+      const dir = await mkdtemp(join5(tmpdir(), "sbr-image-"));
+      try {
+        await writeFile3(join5(dir, "Dockerfile"), req.dockerfile);
+        const args = ["build", "--network", network, "--label", `${IMAGE_LABEL}=1`, "--label", `sandboxrouting.artifact=${req.name}`, "-t", tag, dir];
+        const built = await run8(args, { timeoutMs: req.timeoutSec * 1e3 + 12e4 });
+        if (built.exitCode !== 0) throw new SandboxRouterError("invalid", `docker build failed (exit ${built.exitCode}): ${(built.stderr || built.stdout).trim().slice(-1500)}`, IMAGE_TARGET);
+      } finally {
+        await rm4(dir, { recursive: true, force: true });
+      }
+      const size = await run8(["image", "inspect", "-f", "{{.Size}}", tag]);
+      const bytes = Number(size.stdout.trim());
+      if (registry2) {
+        const pushed = await run8(["push", tag], { timeoutMs: 30 * 6e4 });
+        if (pushed.exitCode !== 0) throw new SandboxRouterError("transient", `docker push ${tag} failed: ${(pushed.stderr || pushed.stdout).trim().slice(-800)}`, IMAGE_TARGET);
+      }
+      return { ref: tag, ...Number.isFinite(bytes) && bytes > 0 ? { bytes } : {} };
+    },
+    // The local copy, then the pushed one where the registry lets us (deleteFromRegistry).
+    async deletePrepared(ref2) {
+      const r = await run8(["rmi", "-f", ref2]);
+      if (r.exitCode !== 0 && !/No such image/i.test(r.stderr)) throw new SandboxRouterError("transient", `docker rmi ${ref2}: ${r.stderr.trim()}`, IMAGE_TARGET);
+      if (registry2 && ref2.startsWith(`${registry2}/`)) await deleteFromRegistry(ref2, fetchImpl);
+    },
+    async listPrepared(prefix) {
+      const r = await run8(["images", "--filter", `label=${IMAGE_LABEL}=1`, "--format", "{{.Repository}}:{{.Tag}}"]);
+      if (r.exitCode !== 0) throw new SandboxRouterError("transient", `docker images: ${r.stderr.trim()}`, IMAGE_TARGET);
+      const out2 = [];
+      for (const ref2 of r.stdout.split("\n").filter(Boolean)) {
+        const at3 = ref2.lastIndexOf(":");
+        const repo = ref2.slice(0, at3).split("/").pop();
+        const name2 = `${repo}-${ref2.slice(at3 + 1)}`;
+        if (ref2 !== imageTagOrUndefined(name2, registry2)) continue;
+        if (name2.startsWith(prefix)) out2.push({ ref: ref2, name: name2 });
+      }
+      return out2;
+    }
+  };
+}
+function imageTagOrUndefined(name2, registry2) {
+  try {
+    return imageTag(name2, registry2);
+  } catch {
+    return void 0;
+  }
+}
+function parseImageRef(ref2) {
+  const at3 = ref2.lastIndexOf(":");
+  const slash = ref2.indexOf("/");
+  if (at3 < 0 || at3 < ref2.lastIndexOf("/")) throw new SandboxRouterError("invalid", `${ref2} has no tag`, IMAGE_TARGET);
+  const first = slash < 0 ? "" : ref2.slice(0, slash);
+  const hasHost = first.includes(".") || first.includes(":") || first === "localhost";
+  const host = hasHost ? first : "registry-1.docker.io";
+  const repo = ref2.slice(hasHost ? slash + 1 : 0, at3);
+  const loopback = /^(localhost|127(\.\d+){3}|\[::1\])(:\d+)?$/.test(host);
+  return { host, base: `${loopback ? "http" : "https"}://${host}`, repo, tag: ref2.slice(at3 + 1) };
+}
+async function dockerLogin(host) {
+  const dir = process.env["DOCKER_CONFIG"] ?? join5(homedir2(), ".docker");
+  try {
+    const conf = JSON.parse(await readFile5(join5(dir, "config.json"), "utf8"));
+    const auths = conf.auths ?? {};
+    const keys = host === "registry-1.docker.io" ? ["https://index.docker.io/v1/", "docker.io", host] : [host, `https://${host}`];
+    for (const k of keys) if (auths[k]?.auth) return auths[k].auth;
+  } catch {
+  }
+  return void 0;
+}
+function registryClient(ref2, fetchImpl) {
+  let authorization;
+  let tried = false;
+  const call8 = async (method, path) => {
+    const url6 = `${ref2.base}/v2/${ref2.repo}${path}`;
+    let res;
+    try {
+      res = await fetchImpl(url6, { method, headers: { Accept: MANIFEST_TYPES, ...authorization ? { Authorization: authorization } : {} }, signal: AbortSignal.timeout(3e4) });
+    } catch (err) {
+      throw new SandboxRouterError("transient", `registry ${ref2.host}: ${err instanceof Error ? err.message : String(err)}`, IMAGE_TARGET);
+    }
+    if (res.status !== 401 || tried) return res;
+    tried = true;
+    const login = await dockerLogin(ref2.host);
+    const challenge = res.headers.get("www-authenticate") ?? "";
+    if (!login) return res;
+    if (/^basic/i.test(challenge)) authorization = `Basic ${login}`;
+    else if (/^bearer/i.test(challenge)) {
+      const params = Object.fromEntries([...challenge.matchAll(/(\w+)="([^"]*)"/g)].map((m4) => [m4[1].toLowerCase(), m4[2]]));
+      if (!params["realm"]) return res;
+      const realm = new URL(params["realm"]);
+      if (realm.protocol !== "https:" && realm.origin !== ref2.base) return res;
+      if (params["service"]) realm.searchParams.set("service", params["service"]);
+      realm.searchParams.set("scope", `repository:${ref2.repo}:pull,delete`);
+      const t = await fetchImpl(realm, { headers: { Authorization: `Basic ${login}` }, signal: AbortSignal.timeout(3e4) }).catch(() => void 0);
+      const body2 = t?.ok ? await t.json().catch(() => ({})) : {};
+      const token5 = body2.token ?? body2.access_token;
+      if (!token5) return res;
+      authorization = `Bearer ${token5}`;
+    } else return res;
+    return call8(method, path);
+  };
+  return call8;
+}
+async function deleteFromRegistry(tagRef, fetchImpl = fetch) {
+  const ref2 = parseImageRef(tagRef);
+  const call8 = registryClient(ref2, fetchImpl);
+  const digestOf = async (tag) => {
+    const res = await call8("HEAD", `/manifests/${tag}`);
+    if (res.status === 404) return void 0;
+    if (refused(res.status)) return "refused";
+    if (!res.ok) throw new SandboxRouterError("transient", `registry ${ref2.host}: HEAD ${ref2.repo}:${tag} answered ${res.status}`, IMAGE_TARGET);
+    return res.headers.get("docker-content-digest") ?? "refused";
+  };
+  const digest2 = await digestOf(ref2.tag);
+  if (digest2 === void 0) return "gone";
+  if (digest2 === "refused") return "refused";
+  const list2 = await call8("GET", "/tags/list");
+  if (refused(list2.status)) return "refused";
+  if (!list2.ok) throw new SandboxRouterError("transient", `registry ${ref2.host}: listing ${ref2.repo}'s tags answered ${list2.status}`, IMAGE_TARGET);
+  const tags = (await list2.json().catch(() => ({}))).tags ?? [];
+  for (const other of tags) {
+    if (other === ref2.tag) continue;
+    const d = await digestOf(other);
+    if (d === "refused") return "refused";
+    if (d === digest2) return "shared";
+  }
+  const del = await call8("DELETE", `/manifests/${digest2}`);
+  if (del.status === 202 || del.ok) return "deleted";
+  if (del.status === 404) return "gone";
+  if (refused(del.status)) return "refused";
+  throw new SandboxRouterError("transient", `registry ${ref2.host}: deleting ${ref2.repo}@${digest2} answered ${del.status}`, IMAGE_TARGET);
+}
+var IMAGE_TARGET, IMAGE_BUILDER_VERSION, IMAGE_LABEL, LOCAL_IMAGE_PROVIDERS, runDocker, unsupported, MANIFEST_TYPES, refused;
+var init_image = __esm({
+  "../src/core/environments/image.ts"() {
+    "use strict";
+    init_errors2();
+    init_compile();
+    IMAGE_TARGET = "oci-image";
+    IMAGE_BUILDER_VERSION = "1";
+    IMAGE_LABEL = "sandboxrouting.image";
+    LOCAL_IMAGE_PROVIDERS = ["docker"];
+    runDocker = (args, o = {}) => new Promise((ok, fail) => {
+      const p = spawn2("docker", args, { stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      p.stdout.on("data", (d) => stdout += d.toString());
+      p.stderr.on("data", (d) => stderr += d.toString());
+      const timer = o.timeoutMs ? setTimeout(() => p.kill("SIGKILL"), o.timeoutMs) : void 0;
+      p.on("error", (err) => {
+        clearTimeout(timer);
+        fail(new SandboxRouterError("transient", `docker: ${err.message}`, IMAGE_TARGET));
+      });
+      p.on("close", (code) => {
+        clearTimeout(timer);
+        ok({ stdout, stderr, exitCode: code ?? 1 });
+      });
+    });
+    unsupported = () => {
+      throw new SandboxRouterError("unsupported", `${IMAGE_TARGET} builds images; it makes no sandboxes`, IMAGE_TARGET);
+    };
+    MANIFEST_TYPES = [
+      "application/vnd.oci.image.index.v1+json",
+      "application/vnd.oci.image.manifest.v1+json",
+      "application/vnd.docker.distribution.manifest.list.v2+json",
+      "application/vnd.docker.distribution.manifest.v2+json"
+    ].join(", ");
+    refused = (status2) => status2 === 401 || status2 === 403 || status2 === 405 || status2 === 400;
+  }
+});
+
+// ../src/core/environments/check.ts
+async function runProbes(sbx2, probes, timeoutSec) {
+  const out2 = /* @__PURE__ */ new Map();
+  if (!probes.length) return out2;
+  const lines = probes.map((p) => `printf '%s %s\\n' ${shellQuote(p.key)} "$(sbr_probe ${shellQuote(p.host)} ${p.port} ${p.tls ? 1 : 0} ${timeoutSec} ${p.direct ? 1 : 0})"`);
+  const r = await sbx2.commands.run(`${PROBE}
+${lines.join("\n")}
+`, { timeoutSec: probes.length * (timeoutSec + 2) + 30 });
+  for (const line of r.stdout.split("\n")) {
+    const sp = line.indexOf(" ");
+    if (sp > 0) out2.set(line.slice(0, sp), line.slice(sp + 1).trim());
+  }
+  return out2;
+}
+function targetOf(e) {
+  switch (e.kind) {
+    case "host":
+      return { host: e.host, port: e.port ?? 443 };
+    case "ipv4":
+    case "ipv6":
+      return { host: ipHost(e), port: e.port ?? 443 };
+    default:
+      return `a ${e.kind === "wildcard" ? "wildcard" : "range"} has no one address to probe`;
+  }
+}
+function ipHost(e) {
+  if (e.kind === "ipv4") return e.text.split(":")[0];
+  if (e.kind === "ipv6") return e.text.startsWith("[") ? e.text.slice(1, e.text.indexOf("]")) : e.text;
+  return e.text;
+}
+async function checkEnvironment(router2, environment, opts = {}) {
+  const version2 = await router2.lookupEnvironment(environment);
+  const ref2 = typeof environment === "string" ? environment : environment;
+  const providers = opts.providers?.length ? opts.providers : (await router2.planForCheck(ref2, opts.spec ?? {})).providers.filter((p) => !p.skipped).map((p) => p.provider);
+  const results = [];
+  for (const provider of providers) {
+    const result = await checkOne(router2, ref2, provider, version2.spec, opts);
+    results.push(result);
+    if (opts.record !== false) await router2.recordCheckResult(checkRecords(version2, result, new Date(router2.now()).toISOString()));
+  }
+  return {
+    name: version2.name,
+    version: version2.version,
+    hash: version2.hash,
+    providers: results,
+    passed: results.reduce((n, r) => n + r.passed, 0),
+    failed: results.reduce((n, r) => n + r.failed, 0)
+  };
+}
+function tally(p) {
+  const count = (r) => p.rows.filter((x) => x.result === r).length;
+  return { ...p, passed: count("pass"), failed: count("fail"), skipped: count("skip") };
+}
+async function checkOne(router2, ref2, provider, envSpec, opts) {
+  const caps = [CHECK_BOX_TIMEOUT_SEC, router2.providers().find((a) => a.info.id === provider)?.info.maxTimeoutSec, envSpec.maxTimeoutSec].filter((x) => x !== void 0);
+  const life = envSpec.timeoutSec === void 0 ? { timeoutSec: Math.min(...caps) } : {};
+  const request = { ...life, ...opts.spec, environment: ref2, providers: [provider] };
+  let sbx2;
+  try {
+    sbx2 = await router2.createForCheck(request);
+  } catch (err) {
+    if (err instanceof NoProviderAvailableError) {
+      const a = err.attempts.find((x) => x.provider === provider) ?? err.attempts[0];
+      return tally({ provider, status: a?.outcome === "skipped" ? "skipped" : "failed", reason: a?.detail ?? err.message, rows: [] });
+    }
+    return tally({ provider, status: "failed", reason: err instanceof Error ? err.message : String(err), rows: [] });
+  }
+  const rows = [];
+  const t = opts.probeTimeoutSec ?? 5;
+  try {
+    const resolved = await router2.resolveRequest({ ...request, providers: [provider] });
+    const policy = resolved.network;
+    const enforcement = sbx2.environment?.network ?? { mode: policy?.mode ?? "open", enforcement: "none" };
+    const n = compileNetwork(policy);
+    const os = await sbx2.commands.run("cat /etc/os-release 2>/dev/null | grep -m1 PRETTY_NAME || uname -a", { timeoutSec: 30 });
+    rows.push({ check: "start", expect: "boots", result: os.exitCode === 0 ? "pass" : "fail", detail: os.stdout.trim().replace(/^PRETTY_NAME=/, "").replace(/"/g, "") || os.stderr.trim() });
+    const probes = [];
+    const rowFor = /* @__PURE__ */ new Map();
+    const add = (row2, probe) => {
+      rows.push(row2);
+      if (probe) {
+        probes.push(probe);
+        rowFor.set(probe.key, row2);
+      }
+    };
+    if (n.mode === "limited") {
+      const firsts = (policy?.presets ?? []).map((name2) => router2.networkPresets[name2]?.hosts[0]).filter((h) => Boolean(h));
+      const chosen = [];
+      for (const e of n.allow) if (e.kind === "host" && firsts.includes(e.host) && !chosen.includes(e)) chosen.push(e);
+      for (const e of n.allow) if (chosen.length < (opts.sample ?? 10) + firsts.length && !chosen.includes(e)) chosen.push(e);
+      for (const [i, e] of chosen.entries()) {
+        const tg = targetOf(e);
+        if (typeof tg === "string") {
+          add({ check: "allow", target: e.text, expect: "reachable", result: "skip", detail: tg });
+          continue;
+        }
+        const host = e.kind === "host" ? e.host : ipHost(e);
+        add({ check: "allow", target: e.text, expect: "reachable", result: "skip" }, { key: `a${i}`, host, port: tg.port, tls: e.kind === "host" && tg.port === 443, direct: false });
+      }
+    }
+    const blocked = { host: opts.blocked?.host ?? "example.com", ip: opts.blocked?.ip ?? "1.1.1.1", ports: opts.blocked?.ports ?? [443, 80, 8443] };
+    const proxied = await sbx2.commands.run('printf %s "$https_proxy$HTTPS_PROXY$http_proxy$HTTP_PROXY"', { timeoutSec: 30 });
+    const ways = proxied.stdout.trim() ? [true, false] : [true];
+    const blockedProbes = [];
+    if (restricts(policy) && n.mode !== "open") {
+      let i = 0;
+      for (const host of [blocked.host, blocked.ip]) {
+        for (const port2 of blocked.ports) {
+          for (const direct of ways) {
+            const target2 = `${host}:${port2}${ways.length > 1 ? direct ? " (direct)" : " (via the box's proxy)" : ""}`;
+            const entry = parseNetworkEntry(host.includes(":") ? `[${host}]:${port2}` : `${host}:${port2}`);
+            if (typeof entry !== "string" && coveredBy(n.allow, entry)) {
+              add({ check: "blocked", target: target2, expect: "blocked", result: "skip", detail: "the policy allows it; pick another canary (blocked.host)" });
+              continue;
+            }
+            const probe = { key: `b${i++}`, host, port: port2, tls: false, direct };
+            blockedProbes.push(probe);
+            add({ check: "blocked", target: target2, expect: "blocked", result: "skip" }, probe);
+          }
+        }
+      }
+    } else {
+      rows.push({ check: "blocked", expect: "blocked", result: "skip", detail: `network "${n.mode}" blocks nothing` });
+    }
+    const viaRouter = enforcement.enforcement === "router" && ways.length > 1;
+    if (viaRouter && n.mode === "limited") {
+      const first = probes.find((p) => p.key.startsWith("a"));
+      if (first) add({ check: "bypass", target: `${first.host}:${first.port} (direct)`, expect: "blocked", result: "skip" }, { ...first, key: "x0", tls: false, direct: true });
+      else rows.push({ check: "bypass", expect: "blocked", result: "skip", detail: "no allowed destination with one address to try directly" });
+    }
+    if (viaRouter && /:\/\/sbr:[^@\s]+@/.test(proxied.stdout)) {
+      rows.push({
+        check: "credential",
+        expect: "noted",
+        result: "skip",
+        detail: "the proxy's credential is the box's grant (in its proxy variables): whoever holds it can use the proxy, under the same policy, until the box ends and the grant is revoked; not probed from outside"
+      });
+    }
+    const setupPolicy = resolved.environment?.setup?.network;
+    if (setupPolicy) {
+      const sc = compileNetwork(setupPolicy);
+      const only = sc.allow.find((e) => (e.kind === "host" || e.kind === "ipv4") && !coveredBy(n.allow, e));
+      const target2 = sc.mode === "open" && restricts(policy) ? { host: blocked.host, port: blocked.ports[0] ?? 443, text: void 0 } : only ? { host: only.kind === "host" ? only.host : ipHost(only), port: ("port" in only ? only.port : void 0) ?? 443, text: only.text } : void 0;
+      if (target2) {
+        for (const [i, direct] of ways.entries()) {
+          const text5 = `${target2.text ?? `${target2.host}:${target2.port}`}${ways.length > 1 ? direct ? " (direct)" : " (via the box's proxy)" : ""}`;
+          add({ check: "setup", target: text5, expect: "blocked after setup", result: "skip" }, { key: `s${i}`, host: target2.host, port: target2.port, tls: false, direct });
+        }
+      } else rows.push({ check: "setup", expect: "blocked after setup", result: "skip", detail: "the setup network allows nothing the runtime one doesn't" });
+    }
+    const answers = await runProbes(sbx2, probes, t);
+    for (const p of probes) {
+      const row2 = rowFor.get(p.key);
+      const a = answers.get(p.key);
+      const v = verdict(a);
+      if (v === "noprobe") {
+        row2.result = "skip";
+        row2.detail = "no probe tool in the box (python3, or bash/nc for direct TCP)";
+      } else if (row2.expect === "reachable") {
+        row2.result = v === "reachable" ? "pass" : "fail";
+        row2.detail = a;
+      } else if (enforcement.enforcement === "advisory") {
+        row2.result = "skip";
+        row2.detail = `advisory enforcement: ${v} (noted)`;
+      } else {
+        row2.result = v === "blocked" ? "pass" : "fail";
+        row2.detail = a;
+      }
+    }
+    if (n.mode === "none") {
+      const bl = rows.filter((r) => r.check === "blocked");
+      const done = bl.filter((r) => r.result !== "skip");
+      rows.push({
+        check: "none",
+        expect: "no outbound at all",
+        result: !done.length ? "skip" : done.every((r) => r.result === "pass") ? "pass" : "fail",
+        detail: `${done.filter((r) => r.result === "pass").length} of ${done.length} probes blocked`
+      });
+    }
+    const firstBlocked = blockedProbes.find((p) => p.direct);
+    if (firstBlocked && enforcement.enforcement !== "advisory") {
+      const flush = await sbx2.commands.run(
+        `run() { if [ "$(id -u)" = 0 ]; then "$@"; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then sudo -n "$@"; else return 126; fi; }
+f=""; if command -v iptables >/dev/null 2>&1; then run iptables -F && f="$f iptables"; fi; if command -v nft >/dev/null 2>&1; then run nft flush ruleset && f="$f nft"; fi; echo "flushed:$f"`,
+        { timeoutSec: 30 }
+      );
+      const flushed = (flush.stdout.match(/flushed:(.*)/)?.[1] ?? "").trim();
+      if (!flushed) rows.push({ check: "iptables", target: `${firstBlocked.host}:${firstBlocked.port}`, expect: "still blocked", result: "skip", detail: "no iptables or nft the box's root can run" });
+      else {
+        const again = await runProbes(sbx2, [{ ...firstBlocked, key: "f0" }], t);
+        const v = verdict(again.get("f0"));
+        rows.push({ check: "iptables", target: `${firstBlocked.host}:${firstBlocked.port}`, expect: "still blocked", result: v === "noprobe" ? "skip" : v === "blocked" ? "pass" : "fail", detail: `flushed ${flushed}; ${again.get("f0") ?? "no answer"}` });
+      }
+    }
+    const vars = Object.entries(envSpec.env ?? {});
+    const secretNames = Object.keys(envSpec.secrets ?? {});
+    if (vars.length || secretNames.length) {
+      const names = [...vars.map(([k]) => k), ...secretNames];
+      const r = await sbx2.commands.run(names.map((k) => `if [ -n "\${${k}+x}" ]; then printf '%s=%s\\n' ${shellQuote(k)} "$(printf %s "$${k}" | head -c 4096 | base64 | tr -d '\\n')"; else printf '%s!\\n' ${shellQuote(k)}; fi`).join("\n"), { timeoutSec: 30 });
+      const got = /* @__PURE__ */ new Map();
+      for (const line of r.stdout.split("\n")) {
+        const m4 = line.match(/^([A-Za-z_][A-Za-z0-9_]*)(=(.*)|!)$/);
+        if (m4) got.set(m4[1], m4[3] === void 0 ? void 0 : Buffer.from(m4[3], "base64").toString());
+      }
+      for (const [k, v] of vars) {
+        const have = got.get(k);
+        const isRef2 = /^(op|env):/.test(v);
+        if (have === void 0) rows.push({ check: "variables", target: k, expect: "present", result: "fail", detail: "not set in the box" });
+        else rows.push({ check: "variables", target: k, expect: isRef2 ? "present" : "equal", result: isRef2 || have === v ? "pass" : "fail", ...isRef2 || have === v ? {} : { detail: "a different value" } });
+      }
+      for (const k of secretNames) {
+        const have = got.get(k);
+        rows.push({ check: "variables", target: k, expect: "placeholder", result: have?.startsWith("sbr_ph_") ? "pass" : "fail", detail: have === void 0 ? "not set in the box" : have.startsWith("sbr_ph_") ? "brokered placeholder" : "not a placeholder: the value may be in the box" });
+      }
+    }
+    return tally({ provider, status: "checked", sandbox: sbx2.id, network: enforcement, rows });
+  } catch (err) {
+    return tally({ provider, status: "failed", sandbox: sbx2.id, reason: err instanceof Error ? err.message : String(err), rows });
+  } finally {
+    await sbx2.kill().catch(() => void 0);
+  }
+}
+var CHECK_BOX_TIMEOUT_SEC, PROBE, verdict;
+var init_check = __esm({
+  "../src/core/environments/check.ts"() {
+    "use strict";
+    init_errors2();
+    init_sandbox();
+    init_compile();
+    init_entries();
+    init_network();
+    init_checks();
+    CHECK_BOX_TIMEOUT_SEC = 1800;
+    PROBE = String.raw`sbr_probe() {
+  h=$1; p=$2; tls=$3; t=$4; direct=$5
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$h" "$p" "$tls" "$t" "$direct" <<'PY'
+import os, socket, ssl, sys
+h, p, tls, t, direct = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1", float(sys.argv[4]), sys.argv[5] == "1"
+env = lambda *k: next((os.environ[x] for x in k if os.environ.get(x)), "")
+proxy = "" if direct else env("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY")
+no = [x.strip() for x in env("no_proxy", "NO_PROXY").split(",") if x.strip()]
+def connect():
+    if not proxy or h in no:
+        return socket.create_connection((h, p), timeout=t)
+    import base64
+    from urllib.parse import urlparse, unquote
+    u = urlparse(proxy if "://" in proxy else "http://" + proxy)
+    s = socket.create_connection((u.hostname, u.port or (443 if u.scheme == "https" else 80)), timeout=t)
+    if u.scheme == "https":
+        s = ssl.create_default_context().wrap_socket(s, server_hostname=u.hostname)
+    target = ("[%s]:%d" if ":" in h else "%s:%d") % (h, p)
+    auth = ""
+    if u.username is not None:
+        cred = unquote(u.username) + ":" + unquote(u.password or "")
+        auth = "Proxy-Authorization: Basic %s\r\n" % base64.b64encode(cred.encode()).decode()
+    s.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (target, target, auth)).encode())
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        c = s.recv(4096)
+        if not c:
+            break
+        buf += c
+    line = buf.split(b"\r\n", 1)[0].decode(errors="replace")
+    if " 200" not in line:
+        s.close()
+        raise OSError("proxy answered " + (line or "nothing"))
+    return s
+def tls_over(s):
+    # A TLS handshake inside the socket, which may itself be TLS (to an https:// proxy).
+    if not isinstance(s, ssl.SSLSocket):
+        return ssl.create_default_context().wrap_socket(s, server_hostname=h)
+    inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    obj = ssl.create_default_context().wrap_bio(inc, out, server_hostname=h)
+    while True:
+        try:
+            obj.do_handshake()
+            if out.pending:
+                s.sendall(out.read())
+            return s
+        except ssl.SSLWantReadError:
+            if out.pending:
+                s.sendall(out.read())
+            c = s.recv(16384)
+            if not c:
+                raise OSError("closed during the TLS handshake")
+            inc.write(c)
+try:
+    s = connect()
+    if tls:
+        s = tls_over(s)
+    s.close()
+    print("reachable")
+except Exception as e:
+    print(("blocked " + type(e).__name__ + ": " + str(e)).replace("\n", " ")[:200])
+PY
+  elif [ "$direct" = 1 ] || [ -z "$https_proxy$HTTPS_PROXY$http_proxy$HTTP_PROXY" ]; then
+    if [ "$tls" = 1 ]; then echo noprobe; return; fi
+    if command -v bash >/dev/null 2>&1; then
+      if timeout "$t" bash -c "exec 3<>/dev/tcp/$h/$p" 2>/dev/null; then echo reachable; else echo "blocked (bash /dev/tcp)"; fi
+    elif command -v nc >/dev/null 2>&1; then
+      if nc -z -w "$t" "$h" "$p" 2>/dev/null; then echo reachable; else echo "blocked (nc)"; fi
+    else echo noprobe; fi
+  else echo noprobe; fi
+}
+`;
+    verdict = (answer) => answer === "reachable" ? "reachable" : answer === void 0 || answer === "noprobe" ? "noprobe" : "blocked";
+  }
+});
+
+// ../src/client/auth.ts
+function authFromEnv(env, opts = {}) {
+  return staticToken(opts.token ?? (env["SBR_TOKEN"] || void 0));
+}
+var staticToken;
+var init_auth = __esm({
+  "../src/client/auth.ts"() {
+    "use strict";
+    staticToken = (token5) => ({ token: async () => token5 });
+  }
+});
+
+// ../src/client/github.ts
+function githubRunMetadata(env = process.env) {
+  if (env["GITHUB_ACTIONS"] !== "true") return {};
+  const out2 = {};
+  for (const [key4, name2] of Object.entries(FROM_ENV)) {
+    const v = env[name2];
+    if (v) out2[key4] = v.slice(0, 512);
+  }
+  return out2;
+}
+function withRunMetadata(metadata3, env = process.env) {
+  const run8 = githubRunMetadata(env);
+  if (!Object.keys(run8).length) return metadata3;
+  return { ...run8, ...metadata3 };
+}
+var FROM_ENV;
+var init_github = __esm({
+  "../src/client/github.ts"() {
+    "use strict";
+    FROM_ENV = {
+      "github.repository": "GITHUB_REPOSITORY",
+      "github.workflow_ref": "GITHUB_WORKFLOW_REF",
+      "github.run_id": "GITHUB_RUN_ID",
+      "github.run_attempt": "GITHUB_RUN_ATTEMPT",
+      "github.job": "GITHUB_JOB",
+      "github.ref": "GITHUB_REF",
+      "github.sha": "GITHUB_SHA",
+      // Set by sandboxrouting/action/setup: one job's sandboxes, apart from its matrix siblings,
+      // which share the run, attempt and job name.
+      "github.job_instance": "SBR_JOB_INSTANCE"
+    };
+  }
+});
+
+// ../src/client/remote.ts
+import { randomUUID } from "node:crypto";
+async function errorFrom(res) {
+  const text5 = await res.text().catch(() => "");
+  let body2 = {};
+  try {
+    body2 = text5 ? JSON.parse(text5) : {};
+  } catch {
+  }
+  if (Array.isArray(body2.attempts)) return new NoProviderAvailableError(body2.attempts);
+  const nested = body2.error && typeof body2.error === "object" ? body2.error : void 0;
+  const message = typeof body2.error === "string" ? body2.error : typeof nested?.message === "string" ? nested.message : text5.slice(0, 300) || `HTTP ${res.status}`;
+  const kind = typeof body2.kind === "string" && ERROR_KINDS.includes(body2.kind) ? body2.kind : KIND_BY_STATUS[res.status] ?? "transient";
+  return new SandboxRouterError(kind, message, typeof body2.provider === "string" ? body2.provider : void 0);
+}
+async function connectRouter(opts = {}) {
+  return new RemoteRouter(opts);
+}
+var ERROR_KINDS, KIND_BY_STATUS, RETRY_STATUS, MAX_BODY_BYTES, RemoteRouter, RemoteSandbox;
+var init_remote = __esm({
+  "../src/client/remote.ts"() {
+    "use strict";
+    init_errors2();
+    init_version();
+    init_auth();
+    init_github();
+    ERROR_KINDS = ["quota", "rate_limit", "auth", "not_found", "unsupported", "invalid", "conflict", "transient"];
+    KIND_BY_STATUS = { 400: "invalid", 401: "auth", 402: "quota", 403: "auth", 404: "not_found", 409: "conflict", 413: "invalid", 429: "rate_limit", 501: "unsupported" };
+    RETRY_STATUS = /* @__PURE__ */ new Set([502, 503, 504]);
+    MAX_BODY_BYTES = 24 * 1024 * 1024;
+    RemoteRouter = class {
+      url;
+      auth;
+      fetch;
+      attempts;
+      retryDelayMs;
+      env;
+      /** Sandboxes whose `warnings` this process has already said as a process warning. */
+      warned = /* @__PURE__ */ new Set();
+      constructor(opts = {}) {
+        const env = opts.env ?? process.env;
+        const url6 = opts.url ?? env["SBR_ROUTER_URL"];
+        if (!url6) throw new SandboxRouterError("invalid", "no router URL: pass { url } or set SBR_ROUTER_URL (the hosted router is https://mcp.sandboxrouting.com)");
+        this.url = url6.replace(/\/+$/, "").replace(/\/v1$/, "");
+        this.auth = opts.auth ?? authFromEnv(env, { token: opts.token, url: this.url, fetch: opts.fetch });
+        this.fetch = opts.fetch ?? fetch;
+        this.attempts = opts.attempts ?? 4;
+        this.retryDelayMs = opts.retryDelayMs ?? 500;
+        this.env = env;
+      }
+      // ------------------------------------------------------------------ transport
+      /** One request, with auth (refreshed once on an expired token) and the retries its kind allows. */
+      async request(call8) {
+        let refreshed = false;
+        for (let attempt = 1; ; attempt++) {
+          let res;
+          try {
+            const token5 = await this.auth.token();
+            res = await this.fetch(`${this.url}/v1${call8.path}`, {
+              method: call8.method,
+              headers: {
+                "user-agent": `sandboxrouting/${packageVersion()}`,
+                ...token5 ? { authorization: `Bearer ${token5}` } : {},
+                ...call8.body !== void 0 ? { "content-type": "application/json" } : {},
+                ...call8.raw !== void 0 ? { "content-type": "application/octet-stream" } : {},
+                ...call8.headers
+              },
+              ...call8.body !== void 0 ? { body: JSON.stringify(call8.body) } : {},
+              ...call8.raw !== void 0 ? { body: call8.raw } : {}
+            });
+          } catch (err) {
+            if (call8.retry !== "never" && attempt < this.attempts) {
+              await this.pause(attempt);
+              continue;
+            }
+            throw new SandboxRouterError("transient", `couldn't reach the router at ${this.url}: ${err.message}`, void 0, { cause: err });
+          }
+          if (res.status === 401 && !refreshed && this.auth.refresh) {
+            await res.body?.cancel();
+            refreshed = true;
+            await this.auth.refresh();
+            attempt--;
+            continue;
+          }
+          const answered = res.status === 503 && Array.isArray((await res.clone().json().catch(() => ({}))).attempts);
+          const again = attempt < this.attempts && (call8.retry !== "never" && RETRY_STATUS.has(res.status) && !answered || // The first try of this create is still choosing a provider: its answer is coming.
+          call8.retry === "create" && res.status === 409);
+          if (again) {
+            await res.body?.cancel();
+            await this.pause(attempt, res.headers.get("retry-after"));
+            continue;
+          }
+          if (res.status === 404 && call8.goneOnRetry && attempt > 1) return res;
+          if (!res.ok) throw await errorFrom(res);
+          return res;
+        }
+      }
+      pause(attempt, retryAfter2) {
+        const header = Number(retryAfter2);
+        const ms5 = Number.isFinite(header) && header > 0 ? Math.min(header, 30) * 1e3 : this.retryDelayMs * 2 ** (attempt - 1);
+        return new Promise((r) => setTimeout(r, ms5));
+      }
+      async json(call8) {
+        return await (await this.request(call8)).json();
+      }
+      // ------------------------------------------------------------------ RouterApi
+      status(opts = {}) {
+        return this.json({ method: "GET", path: `/providers${opts.refreshUsage ? "?refresh=1" : ""}`, retry: "safe" });
+      }
+      listStrategies() {
+        return this.json({ method: "GET", path: "/strategies", retry: "safe" });
+      }
+      plan(spec2 = {}) {
+        return this.json({ method: "POST", path: "/route", body: spec2, retry: "safe" });
+      }
+      planAll(spec2 = {}) {
+        return this.json({ method: "POST", path: "/route?compare=1", body: spec2, retry: "safe" });
+      }
+      async create(spec2 = {}, opts = {}) {
+        const key4 = opts.idempotencyKey ?? randomUUID();
+        const body2 = { ...spec2, metadata: withRunMetadata(spec2.metadata, this.env) };
+        const res = await this.request({ method: "POST", path: "/sandboxes", body: body2, headers: { "idempotency-key": key4 }, retry: "create" });
+        const view = await res.json();
+        return this.handle(view, view.route ?? [], res.status === 200);
+      }
+      async connect(id2) {
+        const view = await this.get(id2);
+        if (!view) throw new SandboxRouterError("not_found", `no sandbox ${id2}`);
+        if (!view.providerSandboxId) throw new SandboxRouterError(view.state === "creating" ? "invalid" : "not_found", `${id2} ${view.state === "creating" ? "is still being created" : `never started (${view.state})`}`);
+        const sbx2 = this.handle(view, [], false);
+        if (Array.isArray(view.warnings)) {
+          sbx2.warnings.push(...view.warnings.filter((w) => typeof w === "string"));
+          if (sbx2.warnings.length && !this.warned.has(view.id)) {
+            this.warned.add(view.id);
+            for (const w of sbx2.warnings) process.emitWarning(`sandboxrouting: ${view.id}: ${w}`);
+          }
+        }
+        return sbx2;
+      }
+      async get(id2) {
+        try {
+          return await this.json({ method: "GET", path: `/sandboxes/${encodeURIComponent(id2)}`, retry: "safe" });
+        } catch (err) {
+          if (err instanceof SandboxRouterError && err.kind === "not_found") return void 0;
+          throw err;
+        }
+      }
+      list(opts = {}) {
+        const q = new URLSearchParams();
+        if (opts.all) q.set("all", "1");
+        for (const [k, v] of Object.entries(opts.metadata ?? {})) q.append(`metadata.${k}`, v);
+        const query = q.toString();
+        return this.json({ method: "GET", path: `/sandboxes${query ? `?${query}` : ""}`, retry: "safe" });
+      }
+      async kill(id2) {
+        await this.request({ method: "DELETE", path: `/sandboxes/${encodeURIComponent(id2)}`, retry: "safe" });
+      }
+      async move(id2, opts = {}) {
+        const view = await this.json({ method: "POST", path: `/sandboxes/${encodeURIComponent(id2)}/move`, body: opts, retry: "never" });
+        return this.handle(view, view.route ?? [], false);
+      }
+      /** The server decides whether a switch may widen (environments.restWrites); `mayWiden: false` asks it not to. */
+      switchNetwork(id2, target2, opts = {}) {
+        const body2 = typeof target2 === "string" ? { environment: target2 } : target2;
+        return this.json({ method: "POST", path: `/sandboxes/${encodeURIComponent(id2)}/network`, body: { ...body2, ...opts.mayWiden === false ? { widen: false } : {} }, retry: "never" });
+      }
+      /**
+       * Named environments on the server: definitions, versions and per-provider plans. Writes need
+       * the server to take them (config `environments.restWrites`); a create names one with
+       * `create({ environment: "name" })`.
+       */
+      get environments() {
+        const path = (name2) => `/environments/${encodeURIComponent(name2)}`;
+        return {
+          list: () => this.json({ method: "GET", path: "/environments", retry: "safe" }),
+          get: async (ref2) => {
+            const at3 = ref2.indexOf("@");
+            const name2 = at3 < 0 ? ref2 : ref2.slice(0, at3);
+            const query = at3 < 0 ? "" : `?version=${encodeURIComponent(ref2.slice(at3 + 1))}`;
+            try {
+              return await this.json({ method: "GET", path: `${path(name2)}${query}`, retry: "safe" });
+            } catch (err) {
+              if (err instanceof SandboxRouterError && err.kind === "not_found") return void 0;
+              throw err;
+            }
+          },
+          plan: (name2, spec2) => this.json({ method: "POST", path: `${path(name2)}/plan`, body: spec2 === void 0 ? {} : { spec: spec2 }, retry: "safe" }),
+          // Not retried: a retry of a save that landed would answer 409 against its own version.
+          save: (name2, spec2, opts) => this.json({ method: "PUT", path: path(name2), body: { spec: spec2, baseVersion: opts.baseVersion }, retry: "never" }),
+          delete: async (name2, opts = {}) => {
+            try {
+              await this.request({ method: "DELETE", path: `${path(name2)}${opts.baseVersion ? `?baseVersion=${encodeURIComponent(opts.baseVersion)}` : ""}`, retry: "safe", goneOnRetry: true });
+              return true;
+            } catch (err) {
+              if (err instanceof SandboxRouterError && err.kind === "not_found") return false;
+              throw err;
+            }
+          },
+          draft: async (name2) => {
+            try {
+              return await this.json({ method: "GET", path: `${path(name2)}/draft`, retry: "safe" });
+            } catch (err) {
+              if (err instanceof SandboxRouterError && err.kind === "not_found") return void 0;
+              throw err;
+            }
+          },
+          // Not retried: a retry of a promote that landed would find no draft (404).
+          promote: (name2, opts = {}) => this.json({ method: "POST", path: `${path(name2)}/promote`, body: opts.draft === void 0 ? {} : { draft: opts.draft }, retry: "never" }),
+          // Not retried: each try makes a box per provider, and the server refuses a second check box on a provider while one lives.
+          check: (ref2, opts = {}) => this.json({
+            method: "POST",
+            path: `${path(ref2)}/check`,
+            body: { ...opts.providers?.length ? { providers: opts.providers } : {}, ...opts.record === false ? { record: false } : {} },
+            retry: "never"
+          }),
+          checks: (opts = {}) => {
+            const q = new URLSearchParams();
+            if (opts.provider) q.set("provider", opts.provider);
+            if (opts.environment) q.set("environment", opts.environment);
+            const query = q.toString();
+            return this.json({ method: "GET", path: `/environments/checks${query ? `?${query}` : ""}`, retry: "safe" });
+          }
+        };
+      }
+      /** Reconciles the server's ledger with its providers. */
+      sweep() {
+        return this.json({ method: "POST", path: "/sweep", retry: "safe" });
+      }
+      handle(view, route, reused) {
+        if (!view.providerSandboxId) throw new SandboxRouterError("transient", `the router answered without a provider id for ${view.id}`);
+        return new RemoteSandbox(this, view.id, view.provider, view.providerSandboxId, route, reused);
+      }
+    };
+    RemoteSandbox = class {
+      constructor(router2, id2, provider, providerSandboxId, route, reused = false) {
+        this.router = router2;
+        this.id = id2;
+        this.provider = provider;
+        this.providerSandboxId = providerSandboxId;
+        this.route = route;
+        this.reused = reused;
+        this.commands = { run: (c, o) => this.run(c, o) };
+        this.files = {
+          read: async (p) => new TextDecoder().decode(await this.readBytes(p)),
+          readBytes: (p) => this.readBytes(p),
+          write: (p, c) => this.write(p, typeof c === "string" ? new TextEncoder().encode(c) : c),
+          list: (p = ".") => this.router.json({ method: "GET", path: `${this.base}/files/list?path=${encodeURIComponent(p)}`, retry: "safe" })
+        };
+      }
+      router;
+      id;
+      provider;
+      providerSandboxId;
+      route;
+      reused;
+      commands;
+      files;
+      /** What the server's `connect` found wrong with the box (the sandbox object's `warnings`); empty otherwise. */
+      warnings = [];
+      get base() {
+        return `/sandboxes/${encodeURIComponent(this.id)}`;
+      }
+      info() {
+        return this.router.get(this.id);
+      }
+      /**
+       * Runs a command, with its output streamed to `onStdout`/`onStderr` as it comes. Resolves only on
+       * the server's exit line: a stream cut off before it is an error, since the outcome is unknown.
+       */
+      async run(command, opts = {}) {
+        const res = await this.router.request({
+          method: "POST",
+          path: `${this.base}/exec`,
+          body: { command, cwd: opts.cwd, env: opts.env, timeoutSec: opts.timeoutSec },
+          headers: { accept: "application/x-ndjson" },
+          retry: "never"
+        });
+        if (!(res.headers.get("content-type") ?? "").includes("application/x-ndjson")) {
+          const r = await res.json();
+          if (r.stdout) opts.onStdout?.(r.stdout);
+          if (r.stderr) opts.onStderr?.(r.stderr);
+          return r;
+        }
+        let stdout = "";
+        let stderr = "";
+        let end;
+        const take = (line) => {
+          if (!line.trim()) return;
+          const l = JSON.parse(line);
+          if (l.t === "out") {
+            stdout += l.d;
+            opts.onStdout?.(l.d);
+          } else if (l.t === "err") {
+            stderr += l.d;
+            opts.onStderr?.(l.d);
+          } else if (l.t === "exit") {
+            end = { stdout, stderr, exitCode: l.code };
+          } else if (l.t === "error") {
+            const kind = ERROR_KINDS.includes(l.kind) ? l.kind : "transient";
+            end = new SandboxRouterError(kind, l.message, l.provider);
+          }
+        };
+        const decoder = new TextDecoder();
+        let buffered = "";
+        try {
+          for await (const chunk of res.body) {
+            buffered += decoder.decode(chunk, { stream: true });
+            let nl;
+            while ((nl = buffered.indexOf("\n")) >= 0) {
+              take(buffered.slice(0, nl));
+              buffered = buffered.slice(nl + 1);
+            }
+          }
+          take(buffered + decoder.decode());
+        } catch (err) {
+          if (end === void 0) throw new SandboxRouterError("transient", `the connection to the router dropped while ${this.id} ran the command; whether it finished is unknown (${err.message})`, this.provider, { cause: err });
+        }
+        if (end === void 0) throw new SandboxRouterError("transient", `the router's answer ended before the command did; whether it finished on ${this.id} is unknown`, this.provider);
+        if (end instanceof SandboxRouterError) throw end;
+        return end;
+      }
+      async readBytes(path) {
+        const res = await this.router.request({ method: "GET", path: `${this.base}/files?path=${encodeURIComponent(path)}`, retry: "safe" });
+        return new Uint8Array(await res.arrayBuffer());
+      }
+      async write(path, data3) {
+        if (data3.byteLength > MAX_BODY_BYTES) {
+          throw new SandboxRouterError("invalid", `${path} is ${data3.byteLength} bytes; one write takes at most ${MAX_BODY_BYTES} (use pushFiles for more)`);
+        }
+        await this.router.request({ method: "PUT", path: `${this.base}/files?path=${encodeURIComponent(path)}`, raw: data3, retry: "safe" });
+      }
+      async getUrl(port2) {
+        return (await this.router.json({ method: "GET", path: `${this.base}/url?port=${port2}`, retry: "safe" })).url;
+      }
+      async setTimeout(timeoutSec) {
+        await this.router.request({ method: "POST", path: `${this.base}/timeout`, body: { timeoutSec }, retry: "safe" });
+      }
+      async pause() {
+        await this.router.request({ method: "POST", path: `${this.base}/pause`, retry: "never" });
+      }
+      async resume() {
+        await this.router.request({ method: "POST", path: `${this.base}/resume`, retry: "never" });
+      }
+      kill() {
+        return this.router.kill(this.id);
+      }
+    };
+  }
+});
+
+// ../src/client/transfer.ts
+import { spawn as spawn3 } from "node:child_process";
+import { createHash as createHash4, randomBytes as randomBytes7 } from "node:crypto";
+import { mkdir as mkdir4 } from "node:fs/promises";
+function local(cmd, args, opts = {}) {
+  return new Promise((resolve4, reject) => {
+    const child = spawn3(cmd, args, { cwd: opts.cwd, stdio: ["pipe", "pipe", "pipe"] });
+    const out2 = [];
+    let err = "";
+    child.stdout.on("data", (b) => out2.push(b));
+    child.stderr.on("data", (b) => err += b.toString());
+    child.on("error", reject);
+    child.on("close", (code) => code === 0 ? resolve4(Buffer.concat(out2)) : reject(new Error(`${cmd} ${args[0] ?? ""} exited ${code}: ${err.trim()}`)));
+    child.stdin.end(opts.input);
+  });
+}
+async function filesOf(dir) {
+  try {
+    return await local("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: dir });
+  } catch {
+    return void 0;
+  }
+}
+async function must(sbx2, command, what) {
+  const r = await sbx2.commands.run(command);
+  if (r.exitCode !== 0) throw new SandboxRouterError("transient", `${what} failed in ${sbx2.id} (exit ${r.exitCode}): ${(r.stderr || r.stdout).trim().slice(-500)}`, sbx2.provider);
+  return r.stdout;
+}
+async function pushDir(sbx2, dir, opts = {}) {
+  const list2 = await filesOf(dir);
+  const archive = list2 ? await local("tar", ["-czf", "-", "--null", "-T", "-"], { cwd: dir, input: list2 }) : await local("tar", ["-czf", "-", "."], { cwd: dir });
+  const max = opts.maxBytes ?? 512 * 1024 * 1024;
+  if (archive.byteLength > max) throw new SandboxRouterError("invalid", `${dir} packs to ${archive.byteLength} bytes, over the ${max}-byte limit`);
+  return pushArchive(sbx2, archive, opts);
+}
+async function pushArchive(sbx2, archive, opts = {}) {
+  const max = opts.maxBytes ?? 512 * 1024 * 1024;
+  if (archive.byteLength > max) throw new SandboxRouterError("invalid", `the archive is ${archive.byteLength} bytes, over the ${max}-byte limit`);
+  const size = opts.partBytes ?? MAX_BODY_BYTES;
+  const scratch = `/tmp/sbr-xfer/${randomBytes7(6).toString("hex")}`;
+  const parts = Math.max(1, Math.ceil(archive.byteLength / size));
+  const strip = opts.stripComponents ? ` --strip-components=${Math.floor(opts.stripComponents)}` : "";
+  try {
+    for (let i = 0; i < parts; i++) {
+      await sbx2.files.write(`${scratch}/part-${String(i).padStart(4, "0")}`, archive.subarray(i * size, (i + 1) * size));
+    }
+    const dest = boxPath2(opts.to ?? "work");
+    const sum = sha2562(archive);
+    await must(
+      sbx2,
+      `set -e; cd ${shellQuote(scratch)}; cat part-* > all.tgz; got=$(${SHA_CMD} < all.tgz | cut -d' ' -f1); if [ "$got" != unchecked ] && [ "$got" != ${sum} ]; then echo "archive arrived corrupt (sha256 $got)" >&2; exit 1; fi; mkdir -p ${dest}; tar -xzf all.tgz -C ${dest}${strip}`,
+      "unpacking the upload"
+    );
+  } finally {
+    await sbx2.commands.run(`rm -rf ${shellQuote(scratch)}`).catch(() => void 0);
+  }
+  return { bytes: archive.byteLength, parts };
+}
+async function pullPaths(sbx2, paths, outDir, opts = {}) {
+  if (!paths.length) throw new SandboxRouterError("invalid", "name at least one path to pull");
+  const size = opts.partBytes ?? MAX_BODY_BYTES;
+  const max = opts.maxBytes ?? 512 * 1024 * 1024;
+  const scratch = `/tmp/sbr-xfer/${randomBytes7(6).toString("hex")}`;
+  const patterns = paths.map((p) => p.replace(/[^A-Za-z0-9_.\-/*?[\]]/g, (c) => `\\${c}`)).join(" ");
+  try {
+    const listing = await must(
+      sbx2,
+      `set -e; mkdir -p ${shellQuote(scratch)}; cd ${boxPath2(opts.from ?? "work")} 2>/dev/null || { echo none; exit 0; }; set -- ; for p in ${patterns}; do [ -e "$p" ] && set -- "$@" "$p"; done; if [ $# -eq 0 ]; then echo none; exit 0; fi; tar -czf ${shellQuote(`${scratch}/all.tgz`)} -- "$@"; cd ${shellQuote(scratch)}; wc -c < all.tgz; ${SHA_CMD} < all.tgz | cut -d' ' -f1; split -b ${size} -a 4 all.tgz part-; ls part-*`,
+      "packing the files to pull"
+    );
+    const lines = listing.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (lines[0] === "none") return { bytes: 0, parts: 0 };
+    const [bytesLine, sum, ...names] = lines;
+    const bytes = Number(bytesLine);
+    if (!(bytes <= max)) throw new SandboxRouterError("invalid", `the files to pull pack to ${bytesLine} bytes, over the ${max}-byte limit`);
+    const chunks = [];
+    for (const name2 of names) chunks.push(await sbx2.files.readBytes(`${scratch}/${name2}`));
+    const archive = Buffer.concat(chunks);
+    if (sum !== "unchecked" && sha2562(archive) !== sum) throw new SandboxRouterError("transient", `the files pulled from ${sbx2.id} arrived corrupt`, sbx2.provider);
+    await mkdir4(outDir, { recursive: true });
+    await local("tar", ["-xzf", "-", "-C", outDir], { input: archive });
+    return { bytes: archive.byteLength, parts: names.length };
+  } finally {
+    await sbx2.commands.run(`rm -rf ${shellQuote(scratch)}`).catch(() => void 0);
+  }
+}
+var sha2562, boxPath2, SHA_CMD;
+var init_transfer = __esm({
+  "../src/client/transfer.ts"() {
+    "use strict";
+    init_errors2();
+    init_sandbox();
+    init_remote();
+    sha2562 = (b) => createHash4("sha256").update(b).digest("hex");
+    boxPath2 = (p) => p.startsWith("/") ? shellQuote(p) : `"$HOME"/${shellQuote(p)}`;
+    SHA_CMD = `if command -v sha256sum >/dev/null 2>&1; then sha256sum; elif command -v shasum >/dev/null 2>&1; then shasum -a 256; else echo unchecked; fi`;
+  }
+});
+
+// ../src/core/environments/bringup.ts
+function bringUpTimeoutSec(applied) {
+  const s2 = applied.setup;
+  const setup = s2?.script !== void 0 ? s2.timeoutSec ?? DEFAULT_SETUP_TIMEOUT_SEC : 0;
+  const ready2 = s2?.ready ? s2.ready.timeoutSec ?? DEFAULT_READY_TIMEOUT_SEC : 0;
+  return 300 + (applied.repos?.length ?? 0) * REPO_BRING_UP_SEC + setup + ready2;
+}
+function needsBringUp(applied) {
+  if (!applied) return false;
+  return Boolean(applied.repos?.length || applied.files && Object.keys(applied.files).length || applied.setup?.script !== void 0 || applied.setup?.ready);
+}
+function asFault(err) {
+  if (err instanceof BringUpError) return err;
+  const kind = err instanceof SandboxRouterError ? err.kind : "transient";
+  const msg = err instanceof Error ? err.message : String(err);
+  return new BringUpError(kind === "invalid" ? "environment" : "infrastructure", msg, void 0, {}, { cause: err });
+}
+async function bringUp(input) {
+  try {
+    return await steps(input);
+  } catch (err) {
+    throw asFault(err);
+  }
+}
+async function steps(input) {
+  const { sbx: sbx2, info, applied } = input;
+  const t = input.transport ?? {};
+  const now = t.now ?? Date.now;
+  const sleep2 = t.sleep ?? ((ms5) => new Promise((r) => setTimeout(r, ms5)));
+  const shortSec = Math.max(1, Math.min(30, info.maxExecSec ?? 30));
+  await input.network?.afterCreate?.();
+  await input.network?.bootstrap?.(sbx2);
+  const homeR = await sbx2.commands.run(`printf '%s' "$HOME"`, { timeoutSec: shortSec });
+  const home = homeR.stdout.trim();
+  if (homeR.exitCode !== 0 || !home.startsWith("/")) throw new BringUpError("infrastructure", `couldn't read the box's $HOME (exit ${homeR.exitCode}): ${tail2(homeR.stderr)}`);
+  const abs = (p) => p.startsWith("/") ? p : `${home}/${p}`;
+  for (const repo of applied.repos ?? []) {
+    const dest = abs(repo.path ?? repoName(repo.url));
+    if (input.replaceRepos) {
+      const r2 = await sbx2.commands.run(`rm -rf ${shellQuote(dest)}`, { timeoutSec: shortSec });
+      if (r2.exitCode !== 0) throw new BringUpError("infrastructure", `emptying ${dest} for a fresh ${repo.url} failed (exit ${r2.exitCode}): ${tail2(r2.stderr.trim())}`);
+    }
+    if (repoVia(repo) === "archive") {
+      await pushArchive(sbx2, await input.archive(repo), { to: dest, stripComponents: 1 });
+      continue;
+    }
+    const q = shellQuote(dest);
+    const depth = repo.depth ?? 1;
+    const d = depth > 0 ? ` --depth ${depth}` : "";
+    const url6 = shellQuote(repo.url);
+    const cmd = repo.ref ? `set -e; mkdir -p ${q}; cd ${q}; git init -q; git remote add origin ${url6}; git fetch -q${d} origin ${shellQuote(repo.ref)}; git checkout -q FETCH_HEAD` : `git clone -q${d} ${url6} ${q}`;
+    const r = await sbx2.commands.run(cmd, { timeoutSec: Math.max(1, Math.min(600, info.maxExecSec ?? 600)) });
+    if (r.exitCode !== 0) throw new BringUpError("environment", `cloning ${repo.url}${repo.ref ? `@${repo.ref}` : ""} failed (exit ${r.exitCode}): ${tail2((r.stderr || r.stdout).trim())}`);
+  }
+  const chmods = [];
+  for (const [to, f] of Object.entries(applied.files ?? {})) {
+    if (!("content" in f)) throw new BringUpError("environment", `files[${JSON.stringify(to)}]: a path that was never read in (load the environment first)`);
+    const path = abs(to);
+    await sbx2.files.write(path, f.encoding === "base64" ? Buffer.from(f.content, "base64") : new TextEncoder().encode(f.content));
+    if (f.mode !== void 0) chmods.push(`chmod ${f.mode.toString(8)} ${shellQuote(path)}`);
+  }
+  if (chmods.length) {
+    const r = await sbx2.commands.run(chmods.join(" && "), { timeoutSec: shortSec });
+    if (r.exitCode !== 0) throw new BringUpError("environment", `setting file modes failed: ${tail2(r.stderr.trim())}`);
+  }
+  const out2 = {};
+  const setup = applied.setup;
+  const firstRepo = applied.repos?.[0];
+  const cwd = setup?.cwd ? abs(setup.cwd) : firstRepo ? abs(firstRepo.path ?? repoName(firstRepo.url)) : home;
+  if (setup?.script !== void 0) {
+    const dir = `/tmp/sbr-env/${input.id}`;
+    const qd = shellQuote(dir);
+    const timeoutSec = setup.timeoutSec ?? DEFAULT_SETUP_TIMEOUT_SEC;
+    let sudo = "";
+    if (setup.asRoot !== false) {
+      const who = await sbx2.commands.run(`if [ "$(id -u 2>/dev/null)" = 0 ]; then echo root; elif sudo -n true >/dev/null 2>&1; then echo sudo; else echo user; fi`, { timeoutSec: shortSec });
+      const w = who.stdout.trim();
+      out2.asRoot = w === "root" ? "root" : w === "sudo" ? "sudo" : "user";
+      if (w === "sudo") sudo = `sudo -n sh -c 'eval "$1"; shift; exec "$@"' sbr-setup "$(export -p)" `;
+    }
+    await sbx2.files.write(`${dir}/setup.sh`, new TextEncoder().encode(setup.script));
+    const run8 = [
+      "#!/bin/sh",
+      "# sandboxrouting: runs an environment's setup script; its output goes to setup.log, its exit code to setup.exit.",
+      `d=${qd}`,
+      `echo $$ > "$d/setup.pid"`,
+      `if cd ${shellQuote(cwd)} 2>>"$d/setup.log"; then`,
+      `  if command -v bash >/dev/null 2>&1; then ${sudo}bash -euo pipefail "$d/setup.sh"; else ${sudo}sh -eu "$d/setup.sh"; fi >>"$d/setup.log" 2>&1`,
+      "  code=$?",
+      "else",
+      "  code=97",
+      "fi",
+      `echo "$code" > "$d/setup.exit.tmp" && mv "$d/setup.exit.tmp" "$d/setup.exit"`,
+      ""
+    ].join("\n");
+    await sbx2.files.write(`${dir}/run.sh`, new TextEncoder().encode(run8));
+    const started = now();
+    const readTail = async () => {
+      const r = await sbx2.commands.run(`tail -c ${LOG_TAIL_BYTES} ${qd}/setup.log 2>/dev/null || true`, { timeoutSec: shortSec }).catch(() => void 0);
+      return r ? input.mask(r.stdout) : void 0;
+    };
+    const exitCode = async () => {
+      const r = await sbx2.commands.run(`cat ${qd}/setup.exit 2>/dev/null || true`, { timeoutSec: shortSec });
+      const s2 = r.stdout.trim();
+      return /^\d+$/.test(s2) ? Number(s2) : void 0;
+    };
+    let code;
+    if (info.detached === false) {
+      await sbx2.commands.run(`rm -f ${qd}/setup.exit; sh ${qd}/run.sh`, { timeoutSec });
+      code = await exitCode();
+    } else {
+      const start2 = await sbx2.commands.run(
+        `rm -f ${qd}/setup.exit ${qd}/setup.log; if command -v setsid >/dev/null 2>&1; then setsid sh ${qd}/run.sh </dev/null >/dev/null 2>&1 & else nohup sh ${qd}/run.sh </dev/null >/dev/null 2>&1 & fi; echo started`,
+        { timeoutSec: shortSec }
+      );
+      if (start2.exitCode !== 0 || !start2.stdout.includes("started")) throw new BringUpError("infrastructure", `starting the setup failed (exit ${start2.exitCode}): ${tail2(start2.stderr.trim())}`);
+      const deadline = started + timeoutSec * 1e3;
+      let failures = 0;
+      for (; ; ) {
+        await sleep2(Math.min(t.pollMs ?? 2e3, Math.max(0, deadline - now())));
+        try {
+          code = await exitCode();
+          failures = 0;
+        } catch (err) {
+          if (++failures >= POLL_FAILURES) throw err;
+        }
+        if (code !== void 0 || now() >= deadline) break;
+      }
+    }
+    out2.setupMs = Math.max(0, now() - started);
+    const logTail = await readTail();
+    if (logTail !== void 0) out2.logTail = logTail;
+    if (code === void 0) {
+      await sbx2.commands.run(`kill -TERM -"$(cat ${qd}/setup.pid)" 2>/dev/null || true`, { timeoutSec: shortSec }).catch(() => void 0);
+      throw new BringUpError("environment", `setup didn't finish in ${timeoutSec}s`, out2.logTail, { setupMs: out2.setupMs, ...out2.asRoot ? { asRoot: out2.asRoot } : {} });
+    }
+    if (code !== 0) {
+      const why = code === 97 ? `its working directory ${cwd} doesn't exist` : `exited ${code}`;
+      throw new BringUpError("environment", `setup ${why}`, out2.logTail, { setupMs: out2.setupMs, ...out2.asRoot ? { asRoot: out2.asRoot } : {} });
+    }
+  }
+  const ready2 = setup?.ready;
+  if (ready2) {
+    const started = now();
+    const timeoutSec = ready2.timeoutSec ?? DEFAULT_READY_TIMEOUT_SEC;
+    const deadline = started + timeoutSec * 1e3;
+    const interval = (ready2.intervalSec ?? 2) * 1e3;
+    let last = "";
+    let failures = 0;
+    for (; ; ) {
+      try {
+        const r = await sbx2.commands.run(`cd ${shellQuote(cwd)} && ${ready2.command}`, { timeoutSec: Math.max(1, Math.min(shortSec, Math.ceil(timeoutSec))) });
+        failures = 0;
+        if (r.exitCode === 0) break;
+        last = `exit ${r.exitCode}: ${(r.stderr || r.stdout).trim()}`;
+      } catch (err) {
+        if (++failures >= POLL_FAILURES) throw err;
+      }
+      if (now() >= deadline) {
+        throw new BringUpError("environment", `ready check didn't pass in ${timeoutSec}s${last ? ` (last: ${tail2(input.mask(last))})` : ""}`, out2.logTail, {
+          ...out2.setupMs === void 0 ? {} : { setupMs: out2.setupMs },
+          ...out2.asRoot ? { asRoot: out2.asRoot } : {}
+        });
+      }
+      await sleep2(Math.min(interval, Math.max(0, deadline - now())));
+    }
+    out2.readyMs = Math.max(0, now() - started);
+  }
+  await input.network?.afterSetup?.();
+  return out2;
+}
+function proxyVariables(proxyUrl) {
+  const noProxy = "localhost,127.0.0.1,::1";
+  return {
+    HTTPS_PROXY: proxyUrl,
+    HTTP_PROXY: proxyUrl,
+    https_proxy: proxyUrl,
+    http_proxy: proxyUrl,
+    NO_PROXY: noProxy,
+    no_proxy: noProxy,
+    // Node 24 and later honour the proxy variables only with this.
+    NODE_USE_ENV_PROXY: "1",
+    SSL_CERT_FILE: PROXY_CA_BUNDLE,
+    REQUESTS_CA_BUNDLE: PROXY_CA_BUNDLE,
+    CURL_CA_BUNDLE: PROXY_CA_BUNDLE,
+    GIT_SSL_CAINFO: PROXY_CA_BUNDLE,
+    PIP_CERT: PROXY_CA_BUNDLE,
+    AWS_CA_BUNDLE: PROXY_CA_BUNDLE,
+    DENO_CERT: PROXY_CA_BUNDLE,
+    // Added to Node's own roots, so the CA alone.
+    NODE_EXTRA_CA_CERTS: PROXY_CA_FILE
+  };
+}
+async function installProxyCa(sbx2, ca, timeoutSec = 30) {
+  await sbx2.files.write(PROXY_CA_FILE, new TextEncoder().encode(ca));
+  const script = [
+    `ca=${PROXY_CA_FILE}; bundle=${PROXY_CA_BUNDLE}; sys=""`,
+    `run() { if [ "$(id -u 2>/dev/null)" = 0 ]; then "$@"; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then sudo -n "$@"; else return 126; fi; }`,
+    `store=bundle`,
+    `if command -v update-ca-certificates >/dev/null 2>&1; then run sh -c "mkdir -p /usr/local/share/ca-certificates && cp $ca /usr/local/share/ca-certificates/sandboxrouting.crt && update-ca-certificates >/dev/null 2>&1" && store=system;`,
+    `elif command -v update-ca-trust >/dev/null 2>&1; then run sh -c "cp $ca /etc/pki/ca-trust/source/anchors/sandboxrouting.crt && update-ca-trust extract" && store=system; fi`,
+    `for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do if [ -s "$f" ]; then sys=$f; break; fi; done`,
+    `{ if [ -n "$sys" ]; then cat "$sys"; echo; fi; cat "$ca"; } > "$bundle.tmp" && mv "$bundle.tmp" "$bundle" && chmod 644 "$bundle" "$ca" && echo "ca:$store"`
+  ].join("\n");
+  const r = await sbx2.commands.run(script, { timeoutSec });
+  const m4 = /ca:(system|bundle)/.exec(r.stdout);
+  if (r.exitCode !== 0 || !m4) throw new BringUpError("infrastructure", `putting the router's proxy CA in the box failed (exit ${r.exitCode}): ${tail2((r.stderr || r.stdout).trim())}`);
+  return m4[1];
+}
+async function fetchRepoArchive(repo, token5, fetchFn = fetch) {
+  const u = new URL(repo.url);
+  const [owner2, nameRaw] = u.pathname.split("/").filter(Boolean);
+  const name2 = (nameRaw ?? "").replace(/\.git$/, "");
+  const ref2 = repo.ref;
+  const url6 = token5 ? `https://api.github.com/repos/${owner2}/${name2}/tarball${ref2 ? `/${ref2}` : ""}` : `https://codeload.github.com/${owner2}/${name2}/tar.gz/${ref2 ?? "HEAD"}`;
+  const headers9 = { "user-agent": "sandboxrouting" };
+  if (token5) {
+    headers9["authorization"] = `Bearer ${token5}`;
+    headers9["accept"] = "application/vnd.github+json";
+  }
+  const what = `${repo.url}${ref2 ? `@${ref2}` : ""}`;
+  let res;
+  try {
+    res = await fetchFn(url6, { headers: headers9, redirect: "follow" });
+  } catch (err) {
+    throw new BringUpError("environment", `fetching ${what}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!res.ok) {
+    const hint = res.status === 404 && !token5 ? " (a private repository needs auth.secret)" : "";
+    throw new BringUpError("environment", `fetching ${what}: HTTP ${res.status}${hint}`);
+  }
+  const length = Number(res.headers.get("content-length") ?? 0);
+  if (length > MAX_ARCHIVE_BYTES) throw new BringUpError("environment", `${what} is ${length} bytes, over the ${MAX_ARCHIVE_BYTES}-byte limit`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.byteLength > MAX_ARCHIVE_BYTES) throw new BringUpError("environment", `${what} is ${bytes.byteLength} bytes, over the ${MAX_ARCHIVE_BYTES}-byte limit`);
+  return bytes;
+}
+var BringUpError, REPO_BRING_UP_SEC, LOG_TAIL_BYTES, POLL_FAILURES, MAX_ARCHIVE_BYTES, tail2, PROXY_CA_FILE, PROXY_CA_BUNDLE;
+var init_bringup = __esm({
+  "../src/core/environments/bringup.ts"() {
+    "use strict";
+    init_errors2();
+    init_sandbox();
+    init_transfer();
+    init_plan();
+    init_schema();
+    BringUpError = class extends Error {
+      constructor(fault, message, logTail, detail = {}, options) {
+        super(message, options);
+        this.fault = fault;
+        this.logTail = logTail;
+        this.detail = detail;
+        this.name = "BringUpError";
+      }
+      fault;
+      logTail;
+      detail;
+    };
+    REPO_BRING_UP_SEC = 600;
+    LOG_TAIL_BYTES = 4096;
+    POLL_FAILURES = 3;
+    MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
+    tail2 = (s2, n = 500) => s2.length > n ? `\u2026${s2.slice(-n)}` : s2;
+    PROXY_CA_FILE = "/tmp/sbr-ca.crt";
+    PROXY_CA_BUNDLE = "/tmp/sbr-ca-bundle.pem";
   }
 });
 
@@ -7929,10 +11538,10 @@ var init_util2 = __esm({
 });
 
 // ../src/providers/rest-helpers.ts
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 function sbrName(spec2, length = 16) {
   const seed = spec2.metadata["sandboxrouting.id"] ?? `${Date.now()}-${Math.random()}`;
-  return `sbr-${createHash2("sha256").update(seed).digest("hex").slice(0, length)}`;
+  return `sbr-${createHash5("sha256").update(seed).digest("hex").slice(0, length)}`;
 }
 function inline(command, opts) {
   const env = Object.entries(opts.env ?? {}).map(([k, v]) => `export ${k}=${shq(v)}; `).join("");
@@ -7984,7 +11593,7 @@ var init_rest_helpers = __esm({
   "../src/providers/rest-helpers.ts"() {
     "use strict";
     init_errors2();
-    sleep = (ms4) => new Promise((r) => setTimeout(r, ms4));
+    sleep = (ms5) => new Promise((r) => setTimeout(r, ms5));
     pollMs = (ctx, fallback) => Number(ctx.options["pollMs"] ?? fallback);
     shq = (s2) => `'${s2.replace(/'/g, `'\\''`)}'`;
     ENV_FILE = "/tmp/.sbr-env";
@@ -7994,13 +11603,43 @@ var init_rest_helpers = __esm({
   }
 });
 
+// ../src/providers/egress.ts
+function hostNames(entries) {
+  return entries.flatMap((e) => e.kind === "host" ? [e.host] : e.kind === "wildcard" ? [`*.${e.suffix}`] : []);
+}
+function cidrs(entries, opts = {}) {
+  const out2 = [];
+  for (const e of entries) {
+    if (e.kind === "ipv4") out2.push(`${addressText(e)}/32`);
+    else if (e.kind === "cidr4") out2.push(e.text);
+    else if (!opts.v4 && e.kind === "ipv6") out2.push(`${addressText(e)}/128`);
+    else if (!opts.v4 && e.kind === "cidr6") out2.push(e.text);
+  }
+  return out2;
+}
+function addresses(entries) {
+  return entries.flatMap((e) => e.kind === "ipv4" || e.kind === "ipv6" ? [addressText(e)] : []);
+}
+var init_egress2 = __esm({
+  "../src/providers/egress.ts"() {
+    "use strict";
+    init_compile();
+  }
+});
+
 // ../src/providers/agent37.ts
+function agent37Network(n) {
+  if (n.mode === "none") return "deny-all";
+  if (n.mode === "open") return "allow-all";
+  return { allow: [...hostNames(n.allow), ...cidrs(n.allow, { v4: true })] };
+}
 var control, execBase, key, agent37Provider;
 var init_agent37 = __esm({
   "../src/providers/agent37.ts"() {
     "use strict";
     init_util2();
     init_rest_helpers();
+    init_egress2();
     control = (ctx) => String(ctx.env["AGENT37_API_URL"] ?? "https://api.agent37.com/v1").replace(/\/+$/, "");
     execBase = (ctx) => String(ctx.env["AGENT37_EXEC_URL"] ?? "https://sandbox.agent37.app").replace(/\/+$/, "");
     key = (ctx) => String(ctx.env["AGENT37_API_KEY"]);
@@ -8022,7 +11661,20 @@ var init_agent37 = __esm({
           checked: "2026-11-11"
         },
         pricing: { vcpuSecondUsd: 11e-4 / 3600, gibSecondUsd: 96e-5 / 3600, defaultCpu: 1, defaultMemoryMiB: 2048, source: "https://www.agent37.com/docs/agents-api/billing.md" },
-        surfaces: { rest: "https://api.agent37.com/v1 + https://sandbox.agent37.app", sdk: ["agent37.py (single file)"], cli: "agent37 (npm, UNVERIFIED)" }
+        surfaces: { rest: "https://api.agent37.com/v1 + https://sandbox.agent37.app", sdk: ["agent37.py (single file)"], cli: "agent37 (npm, UNVERIFIED)" },
+        // `network`: deny-all, or up to 100 allowed IPs and CIDRs (every port) and names (HTTPS on 443).
+        egress: {
+          control: "allowlist",
+          match: ["host", "ip", "cidr4"],
+          hostPorts: [443],
+          maxEntries: 100,
+          setAt: "create",
+          liveUpdate: true,
+          dnsWithAllowlist: "blocked",
+          enforced: "outside",
+          source: "https://www.agent37.com/docs/agents-api/instance-network",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const inst2 = await httpJson(`${control(ctx)}/instances`, {
@@ -8032,7 +11684,8 @@ var init_agent37 = __esm({
             resources: { cpu: Math.max(1, Math.round(spec2.cpu)), memory: Math.max(1, Math.round(spec2.memoryMiB / 1024)) },
             env: spec2.env,
             region: spec2.region,
-            auto_sleep: false
+            auto_sleep: false,
+            ...spec2.compiledNetwork ? { network: agent37Network(spec2.compiledNetwork) } : {}
           },
           timeoutMs: 3e5
         });
@@ -8048,12 +11701,20 @@ var init_agent37 = __esm({
         if (r.stderr) o.onStderr?.(r.stderr);
         return { stdout: r.stdout, stderr: r.stderr, exitCode: r.exit_code };
       },
-      async getUrl(id2, port, ctx) {
+      async getUrl(id2, port2, ctx) {
         const r = await httpJson(`${control(ctx)}/instances/${encodeURIComponent(id2)}/signed-url`, {
           headers: { authorization: `Bearer ${key(ctx)}` },
-          body: { port }
+          body: { port: port2 }
         });
-        return r.url ?? `https://${id2}-${port}.agent37.app`;
+        return r.url ?? `https://${id2}-${port2}.agent37.app`;
+      },
+      async setNetwork(id2, network, ctx) {
+        const want = agent37Network(network);
+        const url6 = `${control(ctx)}/instances/${encodeURIComponent(id2)}`;
+        await http(url6, { method: "PATCH", headers: { authorization: `Bearer ${key(ctx)}` }, body: { network: want } });
+        const got = (await httpJson(url6, { headers: { authorization: `Bearer ${key(ctx)}` } })).network;
+        if (got === void 0) throw new Error(`agent37 instance ${id2} doesn't report its network policy, so the change can't be confirmed`);
+        if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`agent37 instance ${id2} didn't take the network policy`);
       },
       async kill(id2, ctx) {
         await http(`${control(ctx)}/instances/${encodeURIComponent(id2)}`, { method: "DELETE", headers: { authorization: `Bearer ${key(ctx)}` } });
@@ -8120,7 +11781,7 @@ function azureCreateBody(spec2, ctx) {
     body: {
       sourcesRef: { diskImage },
       resources: { cpu: tier.cpu, memory: tier.memory },
-      labels: { [LABEL]: "sbr", ...routerId ? { "sandboxrouting-id": routerId } : {} },
+      labels: { [LABEL2]: "sbr", ...routerId ? { "sandboxrouting-id": routerId } : {} },
       environment: spec2.env,
       // Idle for the whole lifetime → suspended (no compute charge); deleted a day after it stops.
       // The router deletes it at the deadline; these only bound what a lost router leaves behind.
@@ -8154,7 +11815,7 @@ async function remove(ctx, id2) {
     throw err;
   }
 }
-var ID, RESOURCE, LABEL, base2, group, apiVersion, url, box, auth, TIERS, azureSandboxesProvider;
+var ID, RESOURCE, LABEL2, base2, group, apiVersion, url, box, auth, TIERS, azureSandboxesProvider;
 var init_azure_sandboxes = __esm({
   "../src/providers/azure-sandboxes.ts"() {
     "use strict";
@@ -8164,7 +11825,7 @@ var init_azure_sandboxes = __esm({
     init_azure_auth();
     ID = "azure-sandboxes";
     RESOURCE = "https://dynamicsessions.io";
-    LABEL = "sandboxrouting";
+    LABEL2 = "sandboxrouting";
     base2 = (ctx) => String(ctx.env["AZURE_SANDBOX_API_URL"] ?? `https://management.${ctx.env["AZURE_REGION"]}.azuredevcompute.io`).replace(/\/+$/, "");
     group = (ctx) => `/subscriptions/${ctx.env["AZURE_SUBSCRIPTION_ID"]}/resourceGroups/${ctx.env["AZURE_RESOURCE_GROUP"]}/sandboxGroups/${ctx.env["AZURE_SANDBOX_GROUP"]}`;
     apiVersion = (ctx) => String(ctx.options["apiVersion"] ?? "2026-02-01-preview");
@@ -8204,6 +11865,24 @@ var init_azure_sandboxes = __esm({
           rest: "https://management.{region}.azuredevcompute.io",
           sdk: ["@azure/containerapps-sandbox (npm)", "azure-containerapps-sandbox (PyPI)", ".NET"],
           cli: "az containerapp sandbox"
+        },
+        // The egress policy (api-version 2026-09-01-preview) can't express a policy exactly yet, so the
+        // router never hands this adapter one: an allowlist goes through a TLS-inspecting proxy with
+        // host globs of unconfirmed semantics, transport rules need a port each, and DNS answers still
+        // arrive when everything is denied.
+        egress: {
+          control: "allowlist",
+          match: ["host", "wildcard", "cidr4", "port"],
+          setAt: "create",
+          liveUpdate: true,
+          dnsWithAllowlist: "allowed",
+          enforced: "outside",
+          inexact: {
+            limited: "azure-sandboxes' allowlist inspects TLS with its own CA and its host globs' depth isn't documented, so it isn't exact",
+            none: "azure-sandboxes still answers DNS when all egress is denied, which leaves a channel out"
+          },
+          source: "https://learn.microsoft.com/en-us/azure/container-apps/sandboxes-egress-policies",
+          checked: "2026-12-19"
         }
       },
       isConfigured(ctx) {
@@ -8252,13 +11931,13 @@ var init_azure_sandboxes = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return (r.entries ?? []).map((e) => ({ name: e.name, path: e.path ?? `${dir}${e.name}`, isDir: Boolean(e.isDirectory), size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
+      async getUrl(id2, port2, ctx) {
         const r = await httpJson(url(ctx, box(id2, "/ports/add")), {
           headers: await auth(ctx),
-          body: { port, auth: { anonymous: true } }
+          body: { port: port2, auth: { anonymous: true } }
         });
-        const found = r.url ?? r.ports?.find((p) => p.port === port)?.url ?? (await get(ctx, id2)).ports?.find((p) => p.port === port)?.url;
-        if (!found) throw new Error(`${ID} sandbox ${id2} returned no URL for port ${port}`);
+        const found = r.url ?? r.ports?.find((p) => p.port === port2)?.url ?? (await get(ctx, id2)).ports?.find((p) => p.port === port2)?.url;
+        if (!found) throw new Error(`${ID} sandbox ${id2} returned no URL for port ${port2}`);
         return found;
       },
       async pause(id2, ctx) {
@@ -8274,11 +11953,11 @@ var init_azure_sandboxes = __esm({
       },
       async listAlive(ctx) {
         const ids = [];
-        let next = url(ctx, "/sandboxes", { labels: `${LABEL}=sbr` });
+        let next = url(ctx, "/sandboxes", { labels: `${LABEL2}=sbr` });
         const origin = new URL(base2(ctx)).origin;
         while (next) {
           const page = await httpJson(next, { headers: await auth(ctx) });
-          for (const s2 of page.value ?? []) if (s2.labels?.[LABEL] === "sbr" && !/delet/i.test(s2.state ?? "")) ids.push(s2.id);
+          for (const s2 of page.value ?? []) if (s2.labels?.[LABEL2] === "sbr" && !/delet/i.test(s2.state ?? "")) ids.push(s2.id);
           next = page.nextLink && new URL(page.nextLink, origin).origin === origin ? new URL(page.nextLink, origin).toString() : void 0;
         }
         return ids;
@@ -8288,9 +11967,9 @@ var init_azure_sandboxes = __esm({
 });
 
 // ../src/providers/agentbay.ts
-import { randomUUID } from "node:crypto";
+import { randomUUID as randomUUID2 } from "node:crypto";
 async function rpc(ctx, action, params) {
-  const query = new URLSearchParams({ Action: action, Format: "json", Version: VERSION, Timestamp: (/* @__PURE__ */ new Date()).toISOString().replace(/\.\d{3}Z$/, "Z"), SignatureNonce: randomUUID() });
+  const query = new URLSearchParams({ Action: action, Format: "json", Version: VERSION, Timestamp: (/* @__PURE__ */ new Date()).toISOString().replace(/\.\d{3}Z$/, "Z"), SignatureNonce: randomUUID2() });
   const form = new URLSearchParams({ Authorization: `Bearer ${ctx.env["AGENTBAY_API_KEY"]}` });
   for (const [k, v] of Object.entries(params)) if (v !== void 0) form.set(k, String(v));
   const res = await http(`${base3(ctx)}/?${query}`, {
@@ -8336,6 +12015,8 @@ var init_agentbay = __esm({
     agentbayProvider = defineProvider({
       info: {
         id: "agentbay",
+        // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+        envAtCreate: false,
         name: "Alibaba Cloud AgentBay",
         homepage: "https://www.alibabacloud.com/product/agentbay",
         env: ["AGENTBAY_API_KEY"],
@@ -8439,6 +12120,11 @@ async function beam(ctx) {
   if (ctx.env["BEAM_GATEWAY_URL"]) sdk.beamOpts.gatewayUrl = ctx.env["BEAM_GATEWAY_URL"];
   return sdk;
 }
+function beamNetwork(n) {
+  if (n.mode === "none") return { blockNetwork: true };
+  if (n.mode === "open") return {};
+  return { allowList: cidrs(n.allow, { v4: true }) };
+}
 async function get2(id2, ctx) {
   const hit = instances.get(id2);
   if (hit && !hit.terminated) return hit;
@@ -8452,6 +12138,7 @@ var init_beam = __esm({
     "use strict";
     init_util2();
     init_rest_helpers();
+    init_egress2();
     instances = /* @__PURE__ */ new Map();
     beamProvider = defineProvider({
       info: {
@@ -8469,7 +12156,20 @@ var init_beam = __esm({
           checked: "2026-11-12"
         },
         pricing: { vcpuSecondUsd: 0.05 / 3600, gibSecondUsd: 0.01 / 3600, defaultCpu: 1, defaultMemoryMiB: 1024, source: "https://docs.beam.cloud/v2/resources/pricing-and-billing.md" },
-        surfaces: { rest: "https://app.beam.cloud/api/v1/gateway (partial)", sdk: ["@beamcloud/beam-js (npm)", "beam-client (PyPI)"], cli: "beam", mcp: "https://app.beam.cloud/api/v1/mcp" }
+        surfaces: { rest: "https://app.beam.cloud/api/v1/gateway (partial)", sdk: ["@beamcloud/beam-js (npm)", "beam-client (PyPI)"], cli: "beam", mcp: "https://app.beam.cloud/api/v1/mcp" },
+        // `blockNetwork`, or an `allowList` of CIDRs (every port), on the constructor;
+        // `updateNetworkPermissions` replaces it on a running sandbox.
+        egress: {
+          control: "allowlist",
+          match: ["ip", "cidr4"],
+          maxEntries: 10,
+          setAt: "create",
+          // setNetwork can't read the policy back: the API only accepts it.
+          liveUpdate: "unconfirmed",
+          enforced: "outside",
+          source: "https://docs.beam.cloud/v2/sandbox/networking",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const sdk = await beam(ctx);
@@ -8482,7 +12182,8 @@ var init_beam = __esm({
           env: Object.entries(spec2.env).map(([k, v]) => `${k}=${v}`),
           // The SDK's default lifetime is 60 seconds.
           keepWarmSeconds: Math.max(1, Math.ceil(spec2.timeoutSec)),
-          gpu: ctx.options["gpu"]
+          gpu: ctx.options["gpu"],
+          ...spec2.compiledNetwork ? beamNetwork(spec2.compiledNetwork) : {}
         });
         const instance2 = await sandbox.create();
         instances.set(instance2.sandboxId, instance2);
@@ -8508,11 +12209,17 @@ var init_beam = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return files.map((f) => ({ name: f.name, path: `${dir}${f.name}`, isDir: f.isDir, size: f.size }));
       },
-      async getUrl(id2, port, ctx) {
-        return (await get2(id2, ctx)).exposePort(port);
+      async getUrl(id2, port2, ctx) {
+        return (await get2(id2, ctx)).exposePort(port2);
       },
       async setTimeout(id2, timeoutSec, ctx) {
         await (await get2(id2, ctx)).updateTtl(Math.max(1, Math.ceil(timeoutSec)));
+      },
+      async setNetwork(id2, network, ctx) {
+        const want = beamNetwork(network);
+        const instance2 = await get2(id2, ctx);
+        if ("blockNetwork" in want) await instance2.updateNetworkPermissions(true);
+        else await instance2.updateNetworkPermissions(false, "allowList" in want ? want.allowList : []);
       },
       async kill(id2, ctx) {
         const sdk = await beam(ctx);
@@ -8524,7 +12231,7 @@ var init_beam = __esm({
 });
 
 // ../src/providers/blaxel.ts
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash6 } from "node:crypto";
 function urls(ctx) {
   const dev = (ctx.env["BL_ENV"] || "prod") !== "prod";
   const api13 = ctx.env["BL_API_URL"] || (dev ? "https://api.blaxel.dev/v0" : "https://api.blaxel.ai/v0");
@@ -8559,13 +12266,13 @@ async function idempotent(ctx, fn, resets = 5) {
     }
   }
 }
-function remember(name, record2, ctx) {
-  const url6 = (record2.metadata?.url || `${urls(ctx).run}/${ctx.env["BL_WORKSPACE"] ?? ""}/sandboxes/${name}`).replace(/\/+$/, "");
-  sandboxUrls.set(name, url6);
+function remember(name2, record2, ctx) {
+  const url6 = (record2.metadata?.url || `${urls(ctx).run}/${ctx.env["BL_WORKSPACE"] ?? ""}/sandboxes/${name2}`).replace(/\/+$/, "");
+  sandboxUrls.set(name2, url6);
   return url6;
 }
-async function sandboxUrl(name, ctx) {
-  return sandboxUrls.get(name) ?? remember(name, await api(ctx, sbxPath(name)), ctx);
+async function sandboxUrl(name2, ctx) {
+  return sandboxUrls.get(name2) ?? remember(name2, await api(ctx, sbxPath(name2)), ctx);
 }
 async function sendCreate(body2, ctx) {
   for (let attempt = 1; ; attempt++) {
@@ -8577,19 +12284,19 @@ async function sendCreate(body2, ctx) {
     }
   }
 }
-async function waitAfterGatewayTimeout(name, cause, ctx) {
+async function waitAfterGatewayTimeout(name2, cause, ctx) {
   const deadline = Date.now() + CREATE_504_WAIT_MS;
   for (let attempt = 1; Date.now() < deadline; attempt++) {
     await sleep(backoff(attempt, pollMs(ctx, 1e3), pollMs(ctx, 1e3) * 5));
     let record2;
     try {
-      record2 = await api(ctx, sbxPath(name));
+      record2 = await api(ctx, sbxPath(name2));
     } catch (err) {
       if (err instanceof HttpError && err.status === 404) continue;
       throw err;
     }
     if (record2.status === "DEPLOYED") return record2;
-    if (record2.status === "FAILED") throw new Error(`Sandbox ${name} failed to deploy after the create timed out at the edge (504).`);
+    if (record2.status === "FAILED") throw new Error(`Sandbox ${name2} failed to deploy after the create timed out at the edge (504).`);
   }
   throw cause;
 }
@@ -8634,7 +12341,28 @@ async function uploadParts(base74, path, data3, ctx) {
     throw err;
   }
 }
-var API_VERSION, DEFAULT_IMAGE, DEFAULT_MEMORY_MIB, PART_BYTES, PART_WORKERS, CREATE_504_WAIT_MS, CREATE_AUTH_RETRIES, headers, sbxPath, backoff, sandboxUrls, transientAuthRefusal, blaxelProvider;
+async function forkPrepared(ref2, name2, envs, ctx) {
+  const r = await api(ctx, `/snapshots/${encodeURIComponent(ref2)}/fork`, {
+    method: "POST",
+    body: { targetName: name2, targetType: "sandbox", ...envs.length ? { envs } : {} }
+  });
+  const id2 = r.name || name2;
+  const deadline = Date.now() + FORK_WAIT_MS;
+  for (; ; ) {
+    const record2 = await api(ctx, sbxPath(id2)).catch((err) => {
+      if (err instanceof HttpError && err.status === 404) return void 0;
+      throw err;
+    });
+    if (record2?.status === "DEPLOYED") {
+      remember(id2, record2, ctx);
+      return id2;
+    }
+    if (record2?.status === "FAILED") throw new Error(`blaxel: sandbox ${id2} forked from snapshot ${ref2} failed to deploy`);
+    if (Date.now() > deadline) throw new Error(`blaxel: sandbox ${id2} forked from snapshot ${ref2} not deployed after ${FORK_WAIT_MS / 1e3} s`);
+    await sleep(pollMs(ctx, 1e3));
+  }
+}
+var API_VERSION, DEFAULT_IMAGE, DEFAULT_MEMORY_MIB, PART_BYTES, PART_WORKERS, CREATE_504_WAIT_MS, CREATE_AUTH_RETRIES, headers, sbxPath, backoff, sandboxUrls, transientAuthRefusal, SNAPSHOT_WAIT_MS, FORK_WAIT_MS, blaxelProvider;
 var init_blaxel = __esm({
   "../src/providers/blaxel.ts"() {
     "use strict";
@@ -8652,10 +12380,12 @@ var init_blaxel = __esm({
       "x-blaxel-workspace": ctx.env["BL_WORKSPACE"] ?? "",
       "blaxel-version": ctx.env["BL_API_VERSION"] || API_VERSION
     });
-    sbxPath = (name) => `/sandboxes/${encodeURIComponent(name)}`;
+    sbxPath = (name2) => `/sandboxes/${encodeURIComponent(name2)}`;
     backoff = (attempt, base74, max) => Math.min(base74 * 2 ** (attempt - 1), max) + Math.floor(Math.random() * base74);
     sandboxUrls = /* @__PURE__ */ new Map();
     transientAuthRefusal = (err) => err instanceof HttpError && (err.status === 403 && /"code"\s*:\s*"UNAUTHORIZED"/.test(err.message) || err.status === 503 && /"code"\s*:\s*"AUTHENTICATION_UNAVAILABLE"/.test(err.message));
+    SNAPSHOT_WAIT_MS = 9e5;
+    FORK_WAIT_MS = 3e5;
     blaxelProvider = defineProvider({
       info: {
         id: "blaxel",
@@ -8675,14 +12405,16 @@ var init_blaxel = __esm({
           checked: "2026-11-11"
         },
         pricing: { vcpuSecondUsd: 0, gibSecondUsd: 115e-7, defaultCpu: 2, defaultMemoryMiB: 2048, source: "https://blaxel.ai/pricing" },
-        surfaces: { rest: "https://api.blaxel.ai/v0", sdk: ["@blaxel/core (npm)", "blaxel (PyPI)"], cli: "bl", mcp: "per-sandbox MCP server" }
+        surfaces: { rest: "https://api.blaxel.ai/v0", sdk: ["@blaxel/core (npm)", "blaxel (PyPI)"], cli: "bl", mcp: "per-sandbox MCP server" },
+        prepareVersion: "1"
       },
       async create(spec2, ctx) {
-        const name = `sbr-${createHash3("sha256").update(spec2.metadata["sandboxrouting.id"] ?? String(Date.now())).digest("hex").slice(0, 16)}`;
+        const name2 = `sbr-${createHash6("sha256").update(spec2.metadata["sandboxrouting.id"] ?? String(Date.now())).digest("hex").slice(0, 16)}`;
         const ports = ctx.options["ports"] ?? [];
-        const envs = Object.entries(spec2.env).map(([name2, value]) => ({ name: name2, value }));
+        const envs = Object.entries(spec2.env).map(([name3, value]) => ({ name: name3, value }));
+        if (spec2.prepared) return { providerSandboxId: await forkPrepared(spec2.prepared.ref, name2, envs, ctx) };
         const body2 = {
-          metadata: { name },
+          metadata: { name: name2 },
           spec: {
             region: spec2.region ?? ctx.env["BL_REGION"],
             runtime: {
@@ -8700,9 +12432,9 @@ var init_blaxel = __esm({
           record2 = await sendCreate(body2, ctx);
         } catch (err) {
           if (!(err instanceof HttpError && err.status === 504)) throw err;
-          record2 = await waitAfterGatewayTimeout(name, err, ctx);
+          record2 = await waitAfterGatewayTimeout(name2, err, ctx);
         }
-        const id2 = record2.metadata?.name ?? name;
+        const id2 = record2.metadata?.name ?? name2;
         remember(id2, record2, ctx);
         return { providerSandboxId: id2 };
       },
@@ -8757,10 +12489,10 @@ var init_blaxel = __esm({
           ...(dir.files ?? []).map((f) => ({ name: f.name, path: f.path, isDir: false, size: f.size }))
         ];
       },
-      async getUrl(id2, port, ctx) {
-        const name = `p${port}`;
+      async getUrl(id2, port2, ctx) {
+        const name2 = `p${port2}`;
         const previews = `${sbxPath(id2)}/previews`;
-        const one3 = () => api(ctx, `${previews}/${encodeURIComponent(name)}`);
+        const one3 = () => api(ctx, `${previews}/${encodeURIComponent(name2)}`);
         const is = (err, status2) => err instanceof HttpError && err.status === status2;
         let preview;
         try {
@@ -8768,7 +12500,7 @@ var init_blaxel = __esm({
         } catch (err) {
           if (!is(err, 404)) throw err;
           try {
-            preview = await api(ctx, previews, { method: "POST", body: { metadata: { name }, spec: { port, public: true } } });
+            preview = await api(ctx, previews, { method: "POST", body: { metadata: { name: name2 }, spec: { port: port2, public: true } } });
           } catch (err2) {
             if (!is(err2, 409)) throw err2;
             preview = await one3();
@@ -8784,13 +12516,45 @@ var init_blaxel = __esm({
       async kill(id2, ctx) {
         sandboxUrls.delete(id2);
         await api(ctx, sbxPath(id2), { method: "DELETE" });
+      },
+      // Preparation: the SDK's `Snapshot.create({name, source: {name, kind: "sandbox"}})` (POST
+      // /snapshots), a workspace snapshot that outlives its source, polled until `ready`. Names are
+      // unique only per source sandbox, so the id is the ref.
+      async snapshotForReuse(id2, name2, ctx) {
+        let snap = await api(ctx, "/snapshots", { method: "POST", body: { name: name2, source: { name: id2, kind: "sandbox" } } });
+        const deadline = Date.now() + SNAPSHOT_WAIT_MS;
+        while (snap.status !== "ready") {
+          if (snap.status === "failed") throw new Error(`blaxel: snapshot ${name2} of ${id2} failed`);
+          if (Date.now() > deadline) throw new Error(`blaxel: snapshot ${name2} of ${id2} not ready after ${SNAPSHOT_WAIT_MS / 1e3} s (status ${snap.status})`);
+          await sleep(pollMs(ctx, 2e3));
+          snap = await api(ctx, `/snapshots/${encodeURIComponent(snap.id)}`);
+        }
+        return { ref: snap.id };
+      },
+      async deletePrepared(ref2, ctx) {
+        try {
+          await api(ctx, `/snapshots/${encodeURIComponent(ref2)}`, { method: "DELETE" });
+        } catch (err) {
+          if (!(err instanceof HttpError && err.status === 404)) throw err;
+        }
+      },
+      async listPrepared(prefix, ctx) {
+        const out2 = [];
+        let cursor;
+        do {
+          const q = new URLSearchParams({ limit: "100", ...cursor ? { cursor } : {} });
+          const page = await api(ctx, `/snapshots?${q}`);
+          for (const snap of page.data ?? []) if (snap.name.startsWith(prefix)) out2.push({ ref: snap.id, name: snap.name });
+          cursor = page.meta?.nextCursor || void 0;
+        } while (cursor);
+        return out2;
       }
     });
   }
 });
 
 // ../src/providers/boat.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 function boatType(cpu) {
   if (cpu <= 2) return { type: "small", cpu: 2, memoryMiB: 4096 };
   if (cpu <= 4) return { type: "default", cpu: 4, memoryMiB: 8192 };
@@ -8831,7 +12595,7 @@ var init_boat = __esm({
       async create(spec2, ctx) {
         const size = boatType(spec2.cpu);
         const r = await httpJson(`${base4(ctx)}/sandboxes`, {
-          headers: { ...auth2(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID2() },
+          headers: { ...auth2(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID3() },
           body: {
             type: size.type,
             ttlSeconds: spec2.timeoutSec,
@@ -8884,8 +12648,8 @@ var init_boat = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return entries.map((e) => ({ name: e.name, path: `${dir}${e.name}`, isDir: e.isDir ?? /dir/i.test(e.type ?? ""), size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(s(ctx, id2, "/host"), { headers: auth2(ctx), body: { port, public: true } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(s(ctx, id2, "/host"), { headers: auth2(ctx), body: { port: port2, public: true } })).url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         await http(s(ctx, id2), { method: "PATCH", headers: auth2(ctx), body: { ttlSeconds: timeoutSec } });
@@ -8917,13 +12681,13 @@ var init_boat = __esm({
 });
 
 // ../src/providers/boxcompute.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
+import { randomUUID as randomUUID4 } from "node:crypto";
 function boxcomputeSize(cpu, memoryMiB) {
   return SIZES.find((s2) => s2.cpu >= cpu && s2.memoryMiB >= memoryMiB) ?? SIZES[SIZES.length - 1];
 }
 async function workspace(ctx) {
-  const set = ctx.options["workspaceId"] ?? ctx.env["BOXCOMPUTE_WORKSPACE_ID"];
-  if (set) return String(set);
+  const set2 = ctx.options["workspaceId"] ?? ctx.env["BOXCOMPUTE_WORKSPACE_ID"];
+  if (set2) return String(set2);
   const { workspaces } = await httpJson(`${base5(ctx)}/workspaces`, { headers: auth3(ctx) });
   if (workspaces[0]) return workspaces[0].id;
   const made = await httpJson(`${base5(ctx)}/workspaces`, {
@@ -8954,6 +12718,8 @@ var init_boxcompute = __esm({
     boxcomputeProvider = defineProvider({
       info: {
         id: "boxcompute",
+        // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+        envAtCreate: false,
         name: "BoxCompute",
         homepage: "https://boxcompute.ai",
         env: ["BOXCOMPUTE_API_KEY"],
@@ -8977,7 +12743,7 @@ var init_boxcompute = __esm({
         const size = boxcomputeSize(spec2.cpu, spec2.memoryMiB);
         const metadata3 = Object.fromEntries(Object.entries(spec2.metadata).slice(0, 16));
         let { sandbox } = await httpJson(`${base5(ctx)}/sandboxes`, {
-          headers: { ...auth3(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID3() },
+          headers: { ...auth3(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID4() },
           body: { workspaceId: await workspace(ctx), name: sbrName(spec2), size: size.size, metadata: metadata3 }
         });
         try {
@@ -9045,8 +12811,8 @@ var init_boxcompute = __esm({
         } while (cursor);
         return out2;
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box2(ctx, id2, "/previews"), { headers: auth3(ctx), body: { port } })).preview.url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box2(ctx, id2, "/previews"), { headers: auth3(ctx), body: { port: port2 } })).preview.url;
       },
       async pause(id2, ctx) {
         await http(box2(ctx, id2, "/stop"), { headers: auth3(ctx), body: {} });
@@ -9168,16 +12934,16 @@ var init_boxd = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return entries.map((e) => ({ name: e.name, path: `${dir}${e.name}`, isDir: e.isDir, size: e.sizeBytes }));
       },
-      async getUrl(id2, port, ctx) {
+      async getUrl(id2, port2, ctx) {
         const client2 = await boxd(ctx);
-        const name = `p${port}`;
-        const find = async () => (await client2.machines.proxies.list(id2)).find((p) => p.name === name && p.port === port);
+        const name2 = `p${port2}`;
+        const find = async () => (await client2.machines.proxies.list(id2)).find((p) => p.name === name2 && p.port === port2);
         let proxy2 = await find();
         if (!proxy2) {
-          await client2.machines.proxies.create(id2, name, port);
+          await client2.machines.proxies.create(id2, name2, port2);
           proxy2 = await find();
         }
-        if (!proxy2) throw new Error(`boxd made no route for port ${port}`);
+        if (!proxy2) throw new Error(`boxd made no route for port ${port2}`);
         return `https://${proxy2.domain}`;
       },
       async setTimeout(id2, timeoutSec, ctx) {
@@ -9201,9 +12967,9 @@ var init_boxd = __esm({
 });
 
 // ../src/providers/boxlite.ts
-import { mkdtemp, readFile as readFile4, rm as rm3, writeFile as writeFile2 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join as join4 } from "node:path";
+import { mkdtemp as mkdtemp2, readFile as readFile6, rm as rm5, writeFile as writeFile4 } from "node:fs/promises";
+import { tmpdir as tmpdir2 } from "node:os";
+import { join as join6 } from "node:path";
 async function rt(ctx) {
   if (runtime) return runtime;
   const sdk = await loadSdk("@boxlite-ai/boxlite", "boxlite");
@@ -9223,6 +12989,11 @@ async function get3(id2, ctx) {
   cache.set(id2, box47);
   return box47;
 }
+function boxliteOutbound(n) {
+  if (n.mode === "none") return { mode: "disabled" };
+  if (n.mode === "open") return { mode: "enabled" };
+  return { mode: "enabled", allowNet: [...hostNames(n.allow), ...cidrs(n.allow, { v4: true })] };
+}
 async function drain(stream, onChunk) {
   let out2 = "";
   for (let chunk = await stream.next(); chunk !== null; chunk = await stream.next()) {
@@ -9236,6 +13007,7 @@ var init_boxlite = __esm({
   "../src/providers/boxlite.ts"() {
     "use strict";
     init_util2();
+    init_egress2();
     cache = /* @__PURE__ */ new Map();
     boxliteProvider = defineProvider({
       info: {
@@ -9255,7 +13027,19 @@ var init_boxlite = __esm({
           checked: "2026-11-11"
         },
         pricing: { vcpuSecondUsd: 0.0504 / 3600, gibSecondUsd: 0.0144 / 3600, defaultCpu: 1, defaultMemoryMiB: 1024, source: "https://docs.boxlite.ai/cloud/pricing" },
-        surfaces: { rest: "https://api.boxlite.ai", sdk: ["@boxlite-ai/boxlite (npm)", "boxlite (PyPI)"], cli: "boxlite", mcp: "boxlite MCP server" }
+        surfaces: { rest: "https://api.boxlite.ai", sdk: ["@boxlite-ai/boxlite (npm)", "boxlite (PyPI)"], cli: "boxlite", mcp: "boxlite MCP server" },
+        // network.outbound: disabled, or enabled with allowNet (names, IPv4 and IPv4 CIDRs, no ports);
+        // replaced on a running box by box.network.updateOutbound.
+        egress: {
+          control: "allowlist",
+          match: ["host", "ip", "cidr4"],
+          setAt: "create",
+          liveUpdate: true,
+          enforced: "outside",
+          refused: { wildcard: "boxlite takes wildcard host names but doesn't say whether they match the apex or every depth" },
+          source: "https://github.com/boxlite-ai/boxlite",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const box47 = await (await rt(ctx)).create({
@@ -9264,7 +13048,8 @@ var init_boxlite = __esm({
           memoryMib: spec2.memoryMiB,
           env: Object.entries(spec2.env).map(([key4, value]) => ({ key: key4, value })),
           // Idle auto-stop would pause a box while the caller still holds it; keep it up until the deadline.
-          autoStop: spec2.timeoutSec
+          autoStop: spec2.timeoutSec,
+          ...spec2.compiledNetwork ? { network: { outbound: boxliteOutbound(spec2.compiledNetwork) } } : {}
         });
         const info = await box47.info();
         cache.set(info.id, box47);
@@ -9281,24 +13066,32 @@ var init_boxlite = __esm({
         ]);
         return { stdout, stderr, exitCode: result.exitCode };
       },
+      async setNetwork(id2, network, ctx) {
+        const box47 = await get3(id2, ctx);
+        const want = boxliteOutbound(network);
+        await box47.network.updateOutbound(want);
+        const got = (await box47.info()).network?.outbound;
+        const same2 = got && got.mode === want.mode && (want.mode === "disabled" || JSON.stringify([...got.allowNet].sort()) === JSON.stringify([...want.allowNet ?? []].sort()));
+        if (!same2) throw new Error(`boxlite box ${id2} didn't take the network policy`);
+      },
       async readFile(id2, path, ctx) {
-        const dir = await mkdtemp(join4(tmpdir(), "sbr-boxlite-"));
+        const dir = await mkdtemp2(join6(tmpdir2(), "sbr-boxlite-"));
         try {
-          const local2 = join4(dir, "file");
+          const local2 = join6(dir, "file");
           await (await get3(id2, ctx)).copyOut(path, local2);
-          return new Uint8Array(await readFile4(local2));
+          return new Uint8Array(await readFile6(local2));
         } finally {
-          await rm3(dir, { recursive: true, force: true });
+          await rm5(dir, { recursive: true, force: true });
         }
       },
       async writeFile(id2, path, data3, ctx) {
-        const dir = await mkdtemp(join4(tmpdir(), "sbr-boxlite-"));
+        const dir = await mkdtemp2(join6(tmpdir2(), "sbr-boxlite-"));
         try {
-          const local2 = join4(dir, "file");
-          await writeFile2(local2, data3);
+          const local2 = join6(dir, "file");
+          await writeFile4(local2, data3);
           await (await get3(id2, ctx)).copyIn(local2, path);
         } finally {
-          await rm3(dir, { recursive: true, force: true });
+          await rm5(dir, { recursive: true, force: true });
         }
       },
       async kill(id2, ctx) {
@@ -9313,7 +13106,7 @@ var init_boxlite = __esm({
 });
 
 // ../src/providers/briq.ts
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 function briqSize(cpu, memoryMiB) {
   return SIZES2.find((s2) => s2.cpu >= cpu && s2.memoryMiB >= memoryMiB) ?? SIZES2[SIZES2.length - 1];
 }
@@ -9363,7 +13156,7 @@ var init_briq = __esm({
         let r;
         try {
           r = await httpJson(`${base6(ctx)}/v1/briqs`, {
-            headers: { ...auth4(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID4() },
+            headers: { ...auth4(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID5() },
             body: {
               recipe: "sandbox",
               name: sbrName(spec2),
@@ -9445,8 +13238,8 @@ var init_briq = __esm({
       async writeFile(id2, path, data3, ctx) {
         await http(`${box3(ctx, id2, "/files")}?path=${encodeURIComponent(path)}`, { method: "PUT", headers: { ...auth4(ctx), "content-type": "application/octet-stream" }, raw: data3 });
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box3(ctx, id2, "/expose"), { headers: auth4(ctx), body: { port, mode: "public", additional: true } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box3(ctx, id2, "/expose"), { headers: auth4(ctx), body: { port: port2, mode: "public", additional: true } })).url;
       },
       async pause(id2, ctx) {
         await http(box3(ctx, id2, "/stop"), { method: "POST", headers: auth4(ctx), body: {} });
@@ -9468,7 +13261,7 @@ var init_briq = __esm({
 });
 
 // ../src/providers/buddy.ts
-import { randomUUID as randomUUID5 } from "node:crypto";
+import { randomUUID as randomUUID6 } from "node:crypto";
 function buddyResources(cpu, memoryMiB) {
   const n = Math.min(12, Math.max(1, Math.ceil(cpu), Math.ceil(memoryMiB / 2048)));
   return { resources: `${n}x${n * 2}`, cpu: n, memoryMiB: n * 2048 };
@@ -9518,12 +13311,12 @@ var init_buddy = __esm({
       },
       async create(spec2, ctx) {
         const size = buddyResources(spec2.cpu, spec2.memoryMiB);
-        const name = sbrName(spec2);
+        const name2 = sbrName(spec2);
         const sandbox = await httpJson(`${all(ctx)}?project_name=${encodeURIComponent(String(ctx.env["BUDDY_PROJECT"]))}`, {
           headers: auth5(ctx),
           body: {
-            name,
-            identifier: name,
+            name: name2,
+            identifier: name2,
             os: String(ctx.options["os"] ?? "ubuntu:24.04"),
             resources: size.resources,
             tags: ["sandboxrouting"],
@@ -9540,7 +13333,7 @@ var init_buddy = __esm({
         return { providerSandboxId: sandbox.id, cpu: size.cpu, memoryMiB: size.memoryMiB };
       },
       async exec(id2, command, o, ctx) {
-        const errFile = `/tmp/.sbr-${randomUUID5()}.err`;
+        const errFile = `/tmp/.sbr-${randomUUID6()}.err`;
         const limit = Math.min(EXEC_LIMIT_SEC3, o.timeoutSec ?? EXEC_LIMIT_SEC3);
         const started = await httpJson(box4(ctx, id2, "/execs"), {
           headers: auth5(ctx),
@@ -9593,18 +13386,18 @@ var init_buddy = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return (r.contents ?? []).map((e) => ({ name: e.name, path: `${dir}${e.name}`, isDir: e.type === "DIR", size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
-        const name = `sbr-${port}`;
+      async getUrl(id2, port2, ctx) {
+        const name2 = `sbr-${port2}`;
         const urlOf = (s2) => {
-          const e = (s2.endpoints ?? []).find((x) => x.name === name);
+          const e = (s2.endpoints ?? []).find((x) => x.name === name2);
           return e?.endpoint_url ?? e?.http?.endpoint_url;
         };
         const cur = await httpJson(box4(ctx, id2), { headers: auth5(ctx) });
         const have = urlOf(cur);
         if (have) return have;
-        const endpoints3 = [...(cur.endpoints ?? []).filter((e) => e.name !== name), { name, endpoint: String(port), type: "HTTP" }];
+        const endpoints3 = [...(cur.endpoints ?? []).filter((e) => e.name !== name2), { name: name2, endpoint: String(port2), type: "HTTP" }];
         const url6 = urlOf(await httpJson(box4(ctx, id2), { method: "PATCH", headers: auth5(ctx), body: { endpoints: endpoints3 } }));
-        if (!url6) throw new Error(`buddy returned no URL for port ${port}`);
+        if (!url6) throw new Error(`buddy returned no URL for port ${port2}`);
         return url6;
       },
       async pause(id2, ctx) {
@@ -9627,7 +13420,7 @@ var init_buddy = __esm({
 });
 
 // ../src/providers/cathedral.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 function cathedralTemplate(cpu, memoryMiB) {
   const n = [2, 4, 8].find((c) => c >= cpu && c * 2048 >= memoryMiB) ?? 8;
   return { template: `sealed-${n}x${n * 2}`, cpu: n, memoryMiB: n * 2048 };
@@ -9640,7 +13433,7 @@ var init_cathedral = __esm({
     init_rest_helpers();
     base8 = (ctx) => String(ctx.env["CATHEDRAL_API_URL"] ?? "https://cathedral.computer").replace(/\/+$/, "");
     auth6 = (ctx) => ({ authorization: `Bearer ${ctx.env["CATHEDRAL_API_KEY"]}` });
-    once = (ctx) => ({ ...auth6(ctx), "idempotency-key": randomUUID6() });
+    once = (ctx) => ({ ...auth6(ctx), "idempotency-key": randomUUID7() });
     box5 = (ctx, id2, path = "") => `${base8(ctx)}/v1/sandboxes/${encodeURIComponent(id2)}${path}`;
     ROOTS2 = ["/work"];
     MAX_LIFETIME_SEC = 86400;
@@ -9672,7 +13465,7 @@ var init_cathedral = __esm({
         const cap = Number(ctx.options["maxSpendUsd"] ?? Math.max(1, Math.ceil(size.cpu / 2 * HOURLY_PER_UNIT_USD * 24 * 100) / 100));
         let sandbox = await httpJson(`${base8(ctx)}/v1/sandboxes`, {
           // The router's id is the key: a retried create returns the same sandbox.
-          headers: { ...auth6(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID6() },
+          headers: { ...auth6(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID7() },
           body: {
             required_hardware: "amd_sev_snp",
             template: spec2.nativeTemplate ?? size.template,
@@ -9805,9 +13598,9 @@ var init_celesto = __esm({
         if (r.stderr) o.onStderr?.(r.stderr);
         return { stdout: r.stdout, stderr: r.stderr, exitCode: r.exit_code };
       },
-      async getUrl(id2, port, ctx) {
-        const p = await api2(ctx, `${one(id2)}/published-ports`, { method: "POST", body: { port } });
-        if (!p.url) throw new Error(`celesto did not return a URL for port ${port}`);
+      async getUrl(id2, port2, ctx) {
+        const p = await api2(ctx, `${one(id2)}/published-ports`, { method: "POST", body: { port: port2 } });
+        if (!p.url) throw new Error(`celesto did not return a URL for port ${port2}`);
         return p.url;
       },
       async pause(id2, ctx) {
@@ -9829,7 +13622,7 @@ var init_celesto = __esm({
 });
 
 // ../src/providers/cloudflare.ts
-import { createHash as createHash4 } from "node:crypto";
+import { createHash as createHash7 } from "node:crypto";
 var base10, auth7, at, INCLUDED_USD, cloudflareProvider;
 var init_cloudflare = __esm({
   "../src/providers/cloudflare.ts"() {
@@ -9864,7 +13657,7 @@ var init_cloudflare = __esm({
         return Boolean((ctx.options["url"] || ctx.env["CLOUDFLARE_SANDBOX_URL"]) && ctx.env["CLOUDFLARE_SANDBOX_TOKEN"]);
       },
       async create(spec2, ctx) {
-        const id2 = `sbr-${createHash4("sha256").update(spec2.metadata["sandboxrouting.id"] ?? String(Date.now())).digest("hex").slice(0, 16)}`;
+        const id2 = `sbr-${createHash7("sha256").update(spec2.metadata["sandboxrouting.id"] ?? String(Date.now())).digest("hex").slice(0, 16)}`;
         await http(`${base10(ctx)}/sandboxes`, {
           headers: auth7(ctx),
           body: { id: id2, env: spec2.env, timeoutSec: spec2.timeoutSec, internet: ctx.options["internet"] ?? true }
@@ -9994,7 +13787,7 @@ var init_google_auth = __esm({
 });
 
 // ../src/providers/cloudrun.ts
-import { randomBytes as randomBytes6 } from "node:crypto";
+import { randomBytes as randomBytes8 } from "node:crypto";
 function cloudRunSize(cpu, memoryMiB) {
   const c = [1, 2, 4, 8].find((n) => n >= cpu) ?? 8;
   const floor = c >= 8 ? 4096 : c >= 4 ? 2048 : 512;
@@ -10013,7 +13806,7 @@ function cloudRunInstanceBody(spec2, ctx, token5) {
   const serviceAccount = ctx.options["serviceAccount"] ?? ctx.env["CLOUD_RUN_SERVICE_ACCOUNT"];
   return {
     body: {
-      labels: { [LABEL2]: "sbr" },
+      labels: { [LABEL3]: "sbr" },
       launchStage: "BETA",
       ingress: "INGRESS_TRAFFIC_ALL",
       invokerIamDisabled: !iam,
@@ -10025,7 +13818,7 @@ function cloudRunInstanceBody(spec2, ctx, token5) {
           image: spec2.nativeTemplate ?? String(ctx.options["image"] ?? ctx.env["CLOUD_RUN_SANDBOX_IMAGE"]),
           sandboxLauncher: true,
           ports: [{ containerPort: 8080 }],
-          env: Object.entries(env).map(([name, value]) => ({ name, value })),
+          env: Object.entries(env).map(([name2, value]) => ({ name: name2, value })),
           resources: { limits: { cpu: String(size.cpu), memory: `${size.memoryMiB}Mi` }, cpuIdle: false }
         }
       ]
@@ -10080,7 +13873,7 @@ async function remove2(ctx, id2) {
     throw err;
   }
 }
-var ID2, LABEL2, api3, parent, instances2, instance, auth8, access, cloudrunProvider;
+var ID2, LABEL3, api3, parent, instances2, instance, auth8, access, cloudrunProvider;
 var init_cloudrun = __esm({
   "../src/providers/cloudrun.ts"() {
     "use strict";
@@ -10089,7 +13882,7 @@ var init_cloudrun = __esm({
     init_rest_helpers();
     init_google_auth();
     ID2 = "cloudrun";
-    LABEL2 = "sandboxrouting";
+    LABEL3 = "sandboxrouting";
     api3 = (ctx) => String(ctx.env["CLOUD_RUN_API_URL"] ?? "https://run.googleapis.com").replace(/\/+$/, "");
     parent = (ctx) => `projects/${ctx.env["GOOGLE_CLOUD_PROJECT"]}/locations/${ctx.env["CLOUD_RUN_REGION"]}`;
     instances2 = (ctx) => `${api3(ctx)}/v2/${parent(ctx)}/instances`;
@@ -10123,7 +13916,7 @@ var init_cloudrun = __esm({
       },
       async create(spec2, ctx) {
         const id2 = sbrName(spec2);
-        const { body: body2, size } = cloudRunInstanceBody(spec2, ctx, randomBytes6(24).toString("hex"));
+        const { body: body2, size } = cloudRunInstanceBody(spec2, ctx, randomBytes8(24).toString("hex"));
         let op;
         try {
           op = await httpJson(`${instances2(ctx)}?instanceId=${encodeURIComponent(id2)}`, { headers: await auth8(ctx), body: body2 });
@@ -10162,7 +13955,7 @@ var init_cloudrun = __esm({
             { headers: await auth8(ctx) }
           );
           for (const inst2 of page.instances ?? []) {
-            if (inst2.labels?.[LABEL2] === "sbr" && !inst2.deleteTime) ids.push(inst2.name.split("/").pop());
+            if (inst2.labels?.[LABEL3] === "sbr" && !inst2.deleteTime) ids.push(inst2.name.split("/").pop());
           }
           pageToken = page.nextPageToken ?? "";
         } while (pageToken);
@@ -10187,12 +13980,23 @@ function createosShape(cpu, memoryMiB) {
   ];
   return shapes.find((s2) => s2.cpu >= cpu && s2.memoryMiB >= memoryMiB) ?? shapes[shapes.length - 1];
 }
+function createosEgress(n) {
+  const out2 = [];
+  for (const e of n.allow) {
+    const name2 = e.kind === "host" ? e.host : e.kind === "ipv4" ? addressText(e) : void 0;
+    if (name2 === void 0) continue;
+    const port2 = "port" in e ? e.port : void 0;
+    for (const p of port2 === void 0 ? [80, 443] : [port2]) out2.push(`${name2}:${p}`);
+  }
+  return out2;
+}
 var base11, auth9, sb, createosProvider;
 var init_createos = __esm({
   "../src/providers/createos.ts"() {
     "use strict";
     init_util2();
     init_rest_helpers();
+    init_compile();
     base11 = (ctx) => String(ctx.env["CREATEOS_SANDBOX_BASE_URL"] ?? "https://api.sb.createos.sh/v1").replace(/\/+$/, "");
     auth9 = (ctx) => ({ "x-api-key": String(ctx.env["CREATEOS_SANDBOX_API_KEY"]) });
     sb = (ctx, id2, path = "") => `${base11(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
@@ -10213,7 +14017,20 @@ var init_createos = __esm({
           checked: "2026-11-11"
         },
         pricing: { vcpuSecondUsd: 100455e-10, gibSecondUsd: 0.01159 / 3600, defaultCpu: 1, defaultMemoryMiB: 1024, source: "https://createos.sh/pricing/sandbox" },
-        surfaces: { rest: "https://api.sb.createos.sh/v1", sdk: ["@nodeops-createos/sandbox (npm)"], cli: "createos sb" }
+        surfaces: { rest: "https://api.sb.createos.sh/v1", sdk: ["@nodeops-createos/sandbox (npm)"], cli: "createos sb" },
+        // egress: ["host:port", "ip:port", …] at create; names by SNI and Host on 80 and 443 (outside the
+        // VM: a host-side chain and a transparent proxy, per CreateOS); no deny-all. Wildcards' depth and
+        // apex aren't documented, so they aren't claimed. DNS under the list: unknown.
+        egress: {
+          control: "allowlist",
+          match: ["host", "ip", "port"],
+          hostPorts: [80, 443],
+          setAt: "create",
+          enforced: "outside",
+          inexact: { none: "createos has no deny-all: an empty egress list allows everything" },
+          source: "https://nodeops.network/createos/docs/Sandbox/REST-API/Egress",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const size = createosShape(spec2.cpu, spec2.memoryMiB);
@@ -10222,7 +14039,8 @@ var init_createos = __esm({
           body: {
             shape: size.shape,
             rootfs: spec2.nativeTemplate ?? spec2.image ?? String(ctx.options["rootfs"] ?? "ubuntu:26.04"),
-            envs: spec2.env
+            envs: spec2.env,
+            ...spec2.compiledNetwork?.mode === "limited" ? { egress: createosEgress(spec2.compiledNetwork) } : {}
           }
         });
         for (let i = 0; i < 300; i++) {
@@ -10266,15 +14084,15 @@ var init_createos = __esm({
       },
       async listAlive(ctx) {
         const data3 = await jsend(`${base11(ctx)}/sandboxes?limit=500`, { headers: auth9(ctx) });
-        const list = Array.isArray(data3) ? data3 : data3.sandboxes;
-        return list.filter((s2) => !/destroy|delet|fail/i.test(s2.status)).map((s2) => s2.id);
+        const list2 = Array.isArray(data3) ? data3 : data3.sandboxes;
+        return list2.filter((s2) => !/destroy|delet|fail/i.test(s2.status)).map((s2) => s2.id);
       }
     });
   }
 });
 
 // ../src/providers/daytona.ts
-import { createHash as createHash5 } from "node:crypto";
+import { createHash as createHash8 } from "node:crypto";
 function api4(ctx, path, init = {}) {
   return httpJson(`${apiUrl(ctx)}${path}`, { ...init, headers: headers2(ctx), timeoutMs: init.timeoutMs ?? 6e4 });
 }
@@ -10299,7 +14117,15 @@ async function waitFor2(id2, ctx, want, dto) {
   }
   return s2;
 }
-var LANGUAGE_LABEL, WAIT_SEC, apiUrl, headers2, toolboxes, toolboxKey, daytonaProvider;
+async function snapshotsNamed(ctx, name2) {
+  const out2 = [];
+  for (let page = 1; ; page++) {
+    const r = await api4(ctx, `/snapshots?${new URLSearchParams({ page: String(page), limit: "100", name: name2 })}`);
+    out2.push(...r.items);
+    if (!r.items.length || page >= (r.totalPages ?? 1)) return out2;
+  }
+}
+var LANGUAGE_LABEL, WAIT_SEC, apiUrl, headers2, toolboxes, toolboxKey, SNAPSHOT_WAIT_SEC, daytonaProvider;
 var init_daytona = __esm({
   "../src/providers/daytona.ts"() {
     "use strict";
@@ -10310,7 +14136,8 @@ var init_daytona = __esm({
     apiUrl = (ctx) => (ctx.env["DAYTONA_API_URL"] || "https://app.daytona.io/api").replace(/\/+$/, "");
     headers2 = (ctx) => ({ Authorization: `Bearer ${ctx.env["DAYTONA_API_KEY"] ?? ""}` });
     toolboxes = /* @__PURE__ */ new Map();
-    toolboxKey = (id2, ctx) => `${apiUrl(ctx)}\0${createHash5("sha256").update(ctx.env["DAYTONA_API_KEY"] ?? "").digest("hex")}\0${id2}`;
+    toolboxKey = (id2, ctx) => `${apiUrl(ctx)}\0${createHash8("sha256").update(ctx.env["DAYTONA_API_KEY"] ?? "").digest("hex")}\0${id2}`;
+    SNAPSHOT_WAIT_SEC = 900;
     daytonaProvider = defineProvider({
       info: {
         id: "daytona",
@@ -10335,14 +14162,28 @@ var init_daytona = __esm({
           defaultMemoryMiB: 1024,
           source: "https://www.daytona.io/pricing"
         },
-        surfaces: { rest: "https://app.daytona.io/api", sdk: ["@daytona/sdk (npm)", "daytona (PyPI)"], cli: "daytona", mcp: "daytona mcp start" }
+        surfaces: { rest: "https://app.daytona.io/api", sdk: ["@daytona/sdk (npm)", "daytona (PyPI)"], cli: "daytona", mcp: "daytona mcp start" },
+        prepareVersion: "1",
+        // networkBlockAll cuts a sandbox off; networkAllowList / domainAllowList allow a list, but its
+        // own services and package registries stay reachable beside it, so `limited` isn't exact.
+        egress: {
+          control: "allowlist",
+          match: ["host", "wildcard", "cidr4"],
+          setAt: "create",
+          liveUpdate: true,
+          enforced: "outside",
+          inexact: { limited: "daytona keeps its own services and package registries reachable beside an allowlist, so it would allow more than the policy" },
+          source: "https://www.daytona.io/docs/en/network-limits",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
-        const custom3 = !spec2.nativeTemplate && spec2.image;
+        const custom3 = !spec2.prepared && !spec2.nativeTemplate && spec2.image;
         const dto = await api4(ctx, "/sandbox", {
           method: "POST",
           body: {
-            snapshot: spec2.nativeTemplate,
+            // A prepared environment starts from the snapshot of its build box, by name.
+            snapshot: spec2.prepared?.ref ?? spec2.nativeTemplate,
             // An image by name is built from a one-line Dockerfile, as the SDK's Image.base does.
             buildInfo: custom3 ? { dockerfileContent: `FROM ${spec2.image}
 ` } : void 0,
@@ -10355,13 +14196,21 @@ var init_daytona = __esm({
             ttlMinutes: Math.max(1, Math.ceil(spec2.timeoutSec / 60)),
             autoStopInterval: 0,
             // Ephemeral: deleted as soon as it stops.
-            autoDeleteInterval: 0
+            autoDeleteInterval: 0,
+            // Only `none` is ever handed over (info.egress).
+            networkBlockAll: spec2.compiledNetwork?.mode === "none" ? true : void 0
           },
           timeoutMs: WAIT_SEC * 1e3
         });
         await toolbox(dto.id, ctx, dto);
         await waitFor2(dto.id, ctx, ["started"], dto);
         return { providerSandboxId: dto.id };
+      },
+      async setNetwork(id2, network, ctx) {
+        if (network.mode !== "none") throw new Error(`daytona can only cut a sandbox off, not apply a ${network.mode} policy`);
+        await api4(ctx, `/sandbox/${encodeURIComponent(id2)}/network-settings`, { method: "PUT", body: { networkBlockAll: true } });
+        const s2 = await api4(ctx, `/sandbox/${encodeURIComponent(id2)}`);
+        if (s2.networkBlockAll !== true) throw new Error(`daytona sandbox ${id2} still has network access after blocking it`);
       },
       async exec(id2, command, o, ctx) {
         const base74 = await toolbox(id2, ctx);
@@ -10394,8 +14243,8 @@ var init_daytona = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return items.map((f) => ({ name: f.name, path: `${dir}${f.name}`, isDir: Boolean(f.isDir), size: f.size }));
       },
-      async getUrl(id2, port, ctx) {
-        return (await api4(ctx, `/sandbox/${encodeURIComponent(id2)}/ports/${port}/preview-url`)).url;
+      async getUrl(id2, port2, ctx) {
+        return (await api4(ctx, `/sandbox/${encodeURIComponent(id2)}/ports/${port2}/preview-url`)).url;
       },
       async setTimeout(id2, _timeoutSec, ctx) {
         await api4(ctx, `/sandbox/${encodeURIComponent(id2)}/last-activity`, { method: "POST" });
@@ -10421,13 +14270,46 @@ var init_daytona = __esm({
           cursor = page.nextCursor ?? void 0;
         } while (cursor);
         return ids;
+      },
+      // Preparation: the SDK's `sandbox.createSnapshot(name)` (POST /sandbox/{id}/snapshot, the
+      // sandbox goes `snapshotting` and back), then the snapshot builds until `active`. A snapshot
+      // name is unique in the organization, and create takes it by name. Delete takes the id.
+      async snapshotForReuse(id2, name2, ctx) {
+        const path = `/sandbox/${encodeURIComponent(id2)}`;
+        const deadline = Date.now() + SNAPSHOT_WAIT_SEC * 1e3;
+        let s2 = await api4(ctx, `${path}/snapshot`, { method: "POST", body: { name: name2 }, timeoutMs: WAIT_SEC * 1e3 });
+        while (s2.state === "snapshotting") {
+          if (Date.now() > deadline) throw new Error(`daytona sandbox ${id2} still snapshotting after ${SNAPSHOT_WAIT_SEC} s`);
+          await sleep(pollMs(ctx, 2e3));
+          s2 = await api4(ctx, path);
+        }
+        if (s2.state === "error" || s2.state === "build_failed") throw new Error(`daytona snapshot of ${id2} failed: ${s2.errorReason ?? s2.state}`);
+        for (; ; ) {
+          const snap = (await snapshotsNamed(ctx, name2)).find((x) => x.name === name2);
+          if (snap?.state === "active") return { ref: snap.name };
+          if (snap && (snap.state === "error" || snap.state === "build_failed")) throw new Error(`daytona snapshot ${name2} is ${snap.state}${snap.errorReason ? `: ${snap.errorReason}` : ""}`);
+          if (Date.now() > deadline) throw new Error(`daytona snapshot ${name2} not active after ${SNAPSHOT_WAIT_SEC} s (state ${snap?.state ?? "missing"})`);
+          await sleep(pollMs(ctx, 2e3));
+        }
+      },
+      async deletePrepared(ref2, ctx) {
+        for (const snap of (await snapshotsNamed(ctx, ref2)).filter((x) => x.name === ref2)) {
+          try {
+            await api4(ctx, `/snapshots/${encodeURIComponent(snap.id)}`, { method: "DELETE" });
+          } catch (err) {
+            if (!(err instanceof HttpError && err.status === 404)) throw err;
+          }
+        }
+      },
+      async listPrepared(prefix, ctx) {
+        return (await snapshotsNamed(ctx, prefix)).filter((x) => x.name.startsWith(prefix)).map((x) => ({ ref: x.name, name: x.name }));
       }
     });
   }
 });
 
 // ../src/providers/dedalus.ts
-import { randomUUID as randomUUID7 } from "node:crypto";
+import { randomUUID as randomUUID8 } from "node:crypto";
 var base12, auth10, m, mutate, phaseOf, DONE, dedalusProvider;
 var init_dedalus = __esm({
   "../src/providers/dedalus.ts"() {
@@ -10437,12 +14319,14 @@ var init_dedalus = __esm({
     base12 = (ctx) => String(ctx.env["DEDALUS_BASE_URL"] ?? "https://dcs.dedaluslabs.ai").replace(/\/+$/, "");
     auth10 = (ctx) => ({ authorization: `Bearer ${ctx.env["DEDALUS_API_KEY"]}` });
     m = (ctx, id2, path = "") => `${base12(ctx)}/v1/machines/${encodeURIComponent(id2)}${path}`;
-    mutate = (ctx) => ({ ...auth10(ctx), "idempotency-key": randomUUID7() });
+    mutate = (ctx) => ({ ...auth10(ctx), "idempotency-key": randomUUID8() });
     phaseOf = (x) => x.status?.phase ?? x.phase ?? "";
     DONE = /* @__PURE__ */ new Set(["succeeded", "failed", "cancelled", "expired"]);
     dedalusProvider = defineProvider({
       info: {
         id: "dedalus",
+        // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+        envAtCreate: false,
         name: "Dedalus Machines",
         homepage: "https://www.dedaluslabs.ai",
         env: ["DEDALUS_API_KEY"],
@@ -10462,7 +14346,7 @@ var init_dedalus = __esm({
       },
       async create(spec2, ctx) {
         const created = await httpJson(`${base12(ctx)}/v1/machines`, {
-          headers: { ...auth10(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID7() },
+          headers: { ...auth10(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID8() },
           body: { vcpu: spec2.cpu, memory_mib: spec2.memoryMiB, storage_gib: Number(ctx.options["storageGiB"] ?? 10), autosleep: "never" }
         });
         for (let i = 0; i < 300; i++) {
@@ -10562,10 +14446,10 @@ async function* connectStream(baseUrl5, method, request, opts = {}) {
     buf = next;
     while (buf.length >= 5) {
       const flags = buf[0];
-      const len = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(1);
-      if (buf.length < 5 + len) break;
-      const body2 = dec.decode(buf.subarray(5, 5 + len));
-      buf = buf.subarray(5 + len);
+      const len2 = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(1);
+      if (buf.length < 5 + len2) break;
+      const body2 = dec.decode(buf.subarray(5, 5 + len2));
+      buf = buf.subarray(5 + len2);
       if (flags & 1) throw new Error(`${method}: a compressed message, which was not asked for`);
       if (flags & 2) {
         const end = body2 ? JSON.parse(body2) : {};
@@ -10629,9 +14513,9 @@ async function connectClientStream(ctx, method, requests, timeoutMs) {
   const body2 = Buffer.from(await res.arrayBuffer());
   for (let i = 0; i + 5 <= body2.length; ) {
     const flags = body2[i];
-    const len = body2.readUInt32BE(i + 1);
-    const json3 = body2.subarray(i + 5, i + 5 + len).toString();
-    i += 5 + len;
+    const len2 = body2.readUInt32BE(i + 1);
+    const json3 = body2.subarray(i + 5, i + 5 + len2).toString();
+    i += 5 + len2;
     if (flags & 2) {
       const end = json3 ? JSON.parse(json3) : {};
       if (end.error) throw connectError(`${SERVICE}/${method}`, end.error);
@@ -10762,10 +14646,12 @@ var init_depot = __esm({
 function digitaloceanSize(cpu, memoryMiB) {
   return SIZES3.find((s2) => s2.cpu >= cpu && s2.memoryMiB >= memoryMiB) ?? SIZES3[SIZES3.length - 1];
 }
-function digitaloceanSpec(name, size, labels2, template) {
+function digitaloceanSpec(name2, size, labels2, template, network) {
   const q = (s2) => JSON.stringify(s2);
-  const lines = [`name: ${q(name)}`, "harness: none", `size: ${q(size)}`];
+  const lines = [`name: ${q(name2)}`, "harness: none", `size: ${q(size)}`];
   if (template) lines.push(`template: ${q(template)}`);
+  if (network?.mode === "none") lines.push("egress: none");
+  else if (network?.mode === "limited") lines.push("egress:", "  allow_ips:", ...addresses(network.allow).map((a) => `    - ${q(a)}`));
   const pairs2 = Object.entries(labels2);
   if (pairs2.length) lines.push("labels:", ...pairs2.map(([k, v]) => `  ${q(k)}: ${q(v)}`));
   return `${lines.join("\n")}
@@ -10791,6 +14677,7 @@ var init_digitalocean = __esm({
     "use strict";
     init_util2();
     init_rest_helpers();
+    init_egress2();
     base13 = (ctx) => String(ctx.env["DIGITALOCEAN_API_URL"] ?? "https://api.digitalocean.com").replace(/\/+$/, "");
     auth11 = (ctx) => ({ authorization: `Bearer ${ctx.env["DIGITALOCEAN_TOKEN"]}` });
     api5 = (ctx, path) => `${base13(ctx)}/v2/harness-runtime${path}`;
@@ -10827,20 +14714,31 @@ var init_digitalocean = __esm({
           checked: "2026-11-21"
         },
         pricing: { billing: "active-cpu", vcpuSecondUsd: 0.044 / 3600, gibSecondUsd: 95e-4 / 3600, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/details/pricing/" },
-        surfaces: { rest: "https://api.digitalocean.com/v2/harness-runtime", sdk: ["pydo (PyPI)", "@digitalocean/dots (npm)", "godo (Go)"], cli: "doctl harness-runtime" }
+        surfaces: { rest: "https://api.digitalocean.com/v2/harness-runtime", sdk: ["pydo (PyPI)", "@digitalocean/dots (npm)", "godo (Go)"], cli: "doctl harness-runtime" },
+        // The spec's `egress`: none, or allow_ips (exact IPv4 and IPv6 addresses). allow_hosts is
+        // refused: the platform unions its own default hosts into a host list.
+        egress: {
+          control: "allowlist",
+          match: ["ip", "ipv6"],
+          setAt: "create",
+          enforced: "outside",
+          refused: { host: "digitalocean adds its own default hosts (GitHub, its registry, model endpoints) to a host list, so only addresses are exact" },
+          source: "https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/concepts/egress/",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const size = digitaloceanSize(spec2.cpu, spec2.memoryMiB);
-        const name = sbrName(spec2);
+        const name2 = sbrName(spec2);
         let made;
         try {
           made = (await httpJson(api5(ctx, "/sessions"), {
             headers: { ...auth11(ctx), "content-type": "application/x-yaml" },
-            raw: digitaloceanSpec(name, size.size, spec2.metadata, spec2.nativeTemplate)
+            raw: digitaloceanSpec(name2, size.size, spec2.metadata, spec2.nativeTemplate, spec2.compiledNetwork)
           })).session;
         } catch (err) {
           if (!(err instanceof HttpError && err.status === 409)) throw err;
-          const found = await httpJson(`${api5(ctx, "/sessions")}?name=${encodeURIComponent(name)}`, { headers: auth11(ctx) });
+          const found = await httpJson(`${api5(ctx, "/sessions")}?name=${encodeURIComponent(name2)}`, { headers: auth11(ctx) });
           const first = found.sessions?.[0];
           if (!first) throw err;
           made = first;
@@ -10919,7 +14817,7 @@ var init_digitalocean = __esm({
 });
 
 // ../src/providers/docker-cloud.ts
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomUUID as randomUUID9 } from "node:crypto";
 function dockerCloudSize(cpu, memoryMiB) {
   return SIZES4.find((s2) => s2.cpu >= cpu && s2.memoryMiB >= memoryMiB) ?? SIZES4[SIZES4.length - 1];
 }
@@ -10933,7 +14831,7 @@ async function remove3(ctx, id2) {
       throw err;
     }
     try {
-      await http(`${box6(ctx, id2)}?force=true`, { method: "DELETE", headers: { ...await management(ctx), "if-match": etag, "idempotency-key": randomUUID8() } });
+      await http(`${box6(ctx, id2)}?force=true`, { method: "DELETE", headers: { ...await management(ctx), "if-match": etag, "idempotency-key": randomUUID9() } });
       endpoints.drop(`${base14(ctx)}|${id2}`);
       return;
     } catch (err) {
@@ -11007,7 +14905,7 @@ var init_docker_cloud = __esm({
         const size = dockerCloudSize(spec2.cpu, spec2.memoryMiB);
         const imageSource = spec2.nativeTemplate?.startsWith("images/") ? { image: spec2.nativeTemplate } : { imageRef: spec2.nativeTemplate ?? spec2.image ?? String(ctx.options["image"] ?? "ubuntu:24.04"), resources: { cpus: size.cpu, memoryMib: size.memoryMiB } };
         const made = await httpJson(`${base14(ctx)}/v1/sandboxes`, {
-          headers: { ...await management(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID8() },
+          headers: { ...await management(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID9() },
           body: {
             ...imageSource,
             labels: spec2.metadata,
@@ -11064,12 +14962,12 @@ var init_docker_cloud = __esm({
         } while (token5);
         return out2;
       },
-      async getUrl(id2, port, ctx) {
+      async getUrl(id2, port2, ctx) {
         try {
-          return (await httpJson(box6(ctx, id2, "/ports"), { headers: { ...await management(ctx), "idempotency-key": randomUUID8() }, body: { port: { number: port } } })).url;
+          return (await httpJson(box6(ctx, id2, "/ports"), { headers: { ...await management(ctx), "idempotency-key": randomUUID9() }, body: { port: { number: port2 } } })).url;
         } catch (err) {
           if (!(err instanceof HttpError && err.status === 409)) throw err;
-          return (await httpJson(box6(ctx, id2, `/ports/${port}`), { headers: await management(ctx) })).url;
+          return (await httpJson(box6(ctx, id2, `/ports/${port2}`), { headers: await management(ctx) })).url;
         }
       },
       async setTimeout(id2, timeoutSec, ctx) {
@@ -11077,11 +14975,11 @@ var init_docker_cloud = __esm({
       },
       async pause(id2, ctx) {
         const etag = (await httpJson(box6(ctx, id2), { headers: await management(ctx) })).core.etag;
-        await http(box6(ctx, id2, "/stop"), { headers: { ...await management(ctx), "if-match": etag, "idempotency-key": randomUUID8() }, body: {} });
+        await http(box6(ctx, id2, "/stop"), { headers: { ...await management(ctx), "if-match": etag, "idempotency-key": randomUUID9() }, body: {} });
       },
       async resume(id2, ctx) {
         const etag = (await httpJson(box6(ctx, id2), { headers: await management(ctx) })).core.etag;
-        await http(box6(ctx, id2, "/start"), { headers: { ...await management(ctx), "if-match": etag, "idempotency-key": randomUUID8() }, body: {} });
+        await http(box6(ctx, id2, "/start"), { headers: { ...await management(ctx), "if-match": etag, "idempotency-key": randomUUID9() }, body: {} });
       },
       async kill(id2, ctx) {
         await remove3(ctx, id2);
@@ -11101,11 +14999,168 @@ var init_docker_cloud = __esm({
   }
 });
 
+// ../src/providers/docker-egress.ts
+function proxyEntry(e) {
+  switch (e.kind) {
+    case "host":
+      return e.port === void 0 ? { kind: "host", host: e.host } : { kind: "host", host: e.host, port: e.port };
+    case "wildcard":
+      return e.port === void 0 ? { kind: "wildcard", suffix: e.suffix } : { kind: "wildcard", suffix: e.suffix, port: e.port };
+    case "ipv4":
+    case "ipv6":
+      return e.port === void 0 ? { kind: e.kind, ip: addressText(e) } : { kind: e.kind, ip: addressText(e), port: e.port };
+    case "cidr4":
+    case "cidr6":
+      return { kind: e.kind, net: addressText(e), bits: e.bits };
+  }
+}
+function proxyPolicy(n) {
+  return { mode: n.mode, allow: n.allow.map(proxyEntry), deny: n.deny.map(proxyEntry) };
+}
+function proxyEnv(bypass = []) {
+  const url6 = `http://${PROXY_ALIAS}:${PROXY_PORT}`;
+  const noProxy = ["localhost", "127.0.0.1", "::1", ...bypass].join(",");
+  return { HTTP_PROXY: url6, HTTPS_PROXY: url6, http_proxy: url6, https_proxy: url6, NO_PROXY: noProxy, no_proxy: noProxy };
+}
+var PROXY_ALIAS, PROXY_PORT, RECHECK_PATH, POLICY_FILE, PROXY_SCRIPT;
+var init_docker_egress = __esm({
+  "../src/providers/docker-egress.ts"() {
+    "use strict";
+    init_compile();
+    PROXY_ALIAS = "sbr-egress";
+    PROXY_PORT = 3128;
+    RECHECK_PATH = "/.sbr/recheck";
+    POLICY_FILE = "/tmp/sbr-policy.json";
+    PROXY_SCRIPT = String.raw`
+"use strict";
+const http = require("http"), net = require("net"), dns = require("dns").promises, fs = require("fs");
+const FILE = process.env.SBR_POLICY_FILE || "/tmp/sbr-policy.json";
+if (process.env.SBR_POLICY && !fs.existsSync(FILE)) fs.writeFileSync(FILE, process.env.SBR_POLICY);
+const HOSTS = JSON.parse(process.env.SBR_PROXY_HOSTS || "{}");
+function entry(e) {
+  if (e.kind === "ipv4" || e.kind === "ipv6" || e.kind === "cidr4" || e.kind === "cidr6") {
+    const b = new net.BlockList(), fam = e.kind.endsWith("4") ? "ipv4" : "ipv6";
+    if (e.ip !== undefined) b.addAddress(e.ip, fam); else b.addSubnet(e.net, e.bits, fam);
+    return Object.assign({}, e, { block: b });
+  }
+  return e;
+}
+function policy() {
+  const p = JSON.parse(fs.readFileSync(FILE, "utf8"));
+  return { mode: p.mode, allow: (p.allow || []).map(entry), deny: (p.deny || []).map(entry) };
+}
+function portOk(e, port, named) {
+  return e.port !== undefined ? e.port === port : !named || port === 80 || port === 443;
+}
+function nameMatch(e, name, port) {
+  if (e.kind === "host") return e.host === name && portOk(e, port, true);
+  if (e.kind === "wildcard") return name.endsWith("." + e.suffix) && portOk(e, port, true);
+  return false;
+}
+function ipMatch(e, ip, fam, port) {
+  return e.block !== undefined && e.block.check(ip, fam) && portOk(e, port, false);
+}
+const clean = (rawHost) => rawHost.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+/** Whether the policy lets host:port through at this address (the one the connection goes to). */
+function allowed(p, host, port, addr) {
+  if (p.mode === "none") return false;
+  const fam = net.isIP(host);
+  if (!fam && p.deny.some((e) => nameMatch(e, host, port))) return false;
+  const f = net.isIP(addr) === 6 ? "ipv6" : "ipv4";
+  if (p.deny.some((e) => ipMatch(e, addr, f, port))) return false;
+  return p.mode === "open" || (!fam && p.allow.some((e) => nameMatch(e, host, port))) || p.allow.some((e) => ipMatch(e, addr, f, port));
+}
+async function decide(rawHost, port) {
+  const p = policy();
+  const host = clean(rawHost);
+  if (p.mode === "none") return { ok: false };
+  const fam = net.isIP(host);
+  if (!fam && p.deny.some((e) => nameMatch(e, host, port))) return { ok: false };
+  // A name no entry could allow is refused before it is looked up: a lookup is a way out (a query
+  // for <data>.attacker.example reaches that domain's servers), and only an address entry could
+  // allow what a name nothing covers resolves to.
+  if (!fam && p.mode !== "open" && !p.allow.some((e) => nameMatch(e, host, port)) && !p.allow.some((e) => e.block !== undefined)) return { ok: false };
+  let addrs;
+  if (fam) addrs = [{ address: host, family: fam }];
+  else if (HOSTS[host]) addrs = [{ address: HOSTS[host], family: net.isIP(HOSTS[host]) }];
+  else {
+    try { addrs = await dns.lookup(host, { all: true }); } catch { return { ok: false }; }
+  }
+  for (const a of addrs) if (allowed(p, host, port, a.address)) return { ok: true, addr: a.address };
+  return { ok: false };
+}
+// Open connections (tunnels, and plain-HTTP forwards in flight). A new policy is checked against
+// each of them (GET /.sbr/recheck from this container, which setNetwork sends after replacing the
+// file): what it refuses is cut, so nothing opened under a wider policy outlives it.
+const live = new Set();
+function track(rawHost, port, addr, cut, closer) {
+  const host = clean(rawHost);
+  // Checked again under the policy as it is now: one replaced while the name was being looked up applies.
+  if (!allowed(policy(), host, port, addr)) return false;
+  const c = { host, port, addr, cut };
+  live.add(c);
+  closer.once("close", () => live.delete(c));
+  return true;
+}
+function recheck() {
+  const p = policy();
+  let n = 0;
+  for (const c of [...live]) if (!allowed(p, c.host, c.port, c.addr)) { live.delete(c); c.cut(); n++; }
+  return n;
+}
+const loopback = (a) => a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
+const DENIED = "blocked by the sandbox's egress policy\n";
+const srv = http.createServer(async (req, res) => {
+  if (req.url === "/.sbr/recheck" && loopback(req.socket.remoteAddress)) { const n = recheck(); res.writeHead(200); res.end(String(n)); return; }
+  let u;
+  try { u = new URL(req.url); } catch { res.writeHead(400); res.end(); return; }
+  if (u.protocol !== "http:") { res.writeHead(400); res.end(); return; }
+  const port = Number(u.port || 80);
+  const d = await decide(u.hostname, port).catch(() => ({ ok: false }));
+  if (!d.ok) { res.writeHead(403, { "x-sbr-egress": "denied" }); res.end(DENIED); return; }
+  const headers = Object.assign({}, req.headers);
+  delete headers["proxy-connection"]; delete headers["proxy-authorization"];
+  let up;
+  if (!track(u.hostname, port, d.addr, () => { if (up) up.destroy(); res.destroy(); }, res)) { res.writeHead(403, { "x-sbr-egress": "denied" }); res.end(DENIED); return; }
+  up = http.request({ host: d.addr, port, method: req.method, path: u.pathname + u.search, headers }, (r) => {
+    res.writeHead(r.statusCode || 502, r.headers);
+    r.pipe(res);
+  });
+  up.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+  req.pipe(up);
+});
+srv.on("connect", async (req, sock, head) => {
+  sock.on("error", () => {});
+  const m = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(req.url || "");
+  if (!m) { sock.end("HTTP/1.1 400 Bad Request\r\n\r\n"); return; }
+  const port = Number(m[2]);
+  const d = await decide(m[1], port).catch(() => ({ ok: false }));
+  if (!d.ok) { sock.end("HTTP/1.1 403 Forbidden\r\nx-sbr-egress: denied\r\ncontent-length: " + DENIED.length + "\r\n\r\n" + DENIED); return; }
+  if (!track(m[1], port, d.addr, () => sock.destroy(), sock)) { sock.end("HTTP/1.1 403 Forbidden\r\nx-sbr-egress: denied\r\ncontent-length: " + DENIED.length + "\r\n\r\n" + DENIED); return; }
+  let open = false;
+  const up = net.connect(port, d.addr, () => {
+    open = true;
+    sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head && head.length) up.write(head);
+    up.pipe(sock); sock.pipe(up);
+  });
+  up.on("error", () => { if (open) sock.destroy(); else sock.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"); });
+  sock.on("close", () => up.destroy());
+});
+srv.listen(Number(process.env.SBR_PROXY_PORT || 3128), "0.0.0.0");
+// Run as PID 1 under busybox timeout, which signals it at the box's deadline: exit on it.
+process.on("SIGTERM", () => process.exit(0));
+// One bad connection must not take the proxy down (and every box's way out with it).
+process.on("uncaughtException", (err) => console.error("sbr-egress:", err && err.message));
+`;
+  }
+});
+
 // ../src/providers/docker.ts
-import { spawn as spawn2 } from "node:child_process";
+import { spawn as spawn4 } from "node:child_process";
 function docker(args, opts = {}) {
-  return new Promise((resolve2, reject) => {
-    const child = spawn2(process.env["SBR_DOCKER_BIN"] ?? "docker", args, { stdio: ["pipe", "pipe", "pipe"] });
+  return new Promise((resolve4, reject) => {
+    const child = spawn4(process.env["SBR_DOCKER_BIN"] ?? "docker", args, { stdio: ["pipe", "pipe", "pipe"] });
     const out2 = [];
     let stderr = "";
     let timer;
@@ -11127,12 +15182,12 @@ function docker(args, opts = {}) {
     child.on("close", (code) => {
       if (timer) clearTimeout(timer);
       const stdoutBytes = Buffer.concat(out2);
-      resolve2({ stdout: stdoutBytes.toString(), stdoutBytes, stderr, exitCode: code ?? 137 });
+      resolve4({ stdout: stdoutBytes.toString(), stdoutBytes, stderr, exitCode: code ?? 137 });
     });
     child.stdin.end(opts.input);
   });
 }
-async function must(args, opts = {}) {
+async function must2(args, opts = {}) {
   const r = await docker(args, opts);
   if (r.exitCode !== 0) {
     const msg = r.stderr.trim();
@@ -11140,55 +15195,93 @@ async function must(args, opts = {}) {
   }
   return r;
 }
-async function seal(id2, origin, timeoutSec, relayImage) {
+async function boxNetwork(id2) {
+  const network = netName(id2);
+  await docker(["network", "prune", "-f", "--filter", `label=${NET_LABEL}=1`, "--filter", "until=10m"]);
+  await must2(["network", "create", "--internal", "-o", "com.docker.network.bridge.inhibit_ipv4=true", "--label", `${NET_LABEL}=1`, network]);
+  return network;
+}
+async function seal(network, origin, timeoutSec, relayImage) {
   const u = new URL(origin);
-  const port = u.port || (u.protocol === "https:" ? "443" : "80");
+  const port2 = u.port || (u.protocol === "https:" ? "443" : "80");
   const local2 = LOOPBACK.has(u.hostname);
   const alias = local2 ? "sbr-broker" : u.hostname;
   const target2 = local2 ? "host.docker.internal" : u.hostname;
-  const name = id2.replace(/[^A-Za-z0-9_.-]/g, "-");
-  const network = `sbr-net-${name}`;
-  await docker(["network", "prune", "-f", "--filter", `label=${NET_LABEL}=1`]);
-  await must(["network", "create", "--internal", "-o", "com.docker.network.bridge.inhibit_ipv4=true", "--label", `${NET_LABEL}=1`, network]);
-  try {
-    await must([
-      "run",
-      "-d",
-      "--rm",
-      "--name",
-      relayName(network),
-      "--label",
-      `${NET_LABEL}.relay=1`,
-      "--add-host",
-      "host.docker.internal:host-gateway",
-      "--entrypoint",
-      "sh",
-      relayImage,
-      "-c",
-      `exec timeout ${Math.ceil(timeoutSec) + 60} socat TCP-LISTEN:${port},fork,reuseaddr TCP:${target2}:${port}`
-    ], { timeoutMs: 5 * 6e4 });
-    await must(["network", "connect", "--alias", alias, network, relayName(network)]);
-  } catch (err) {
-    await unseal(network);
-    throw err;
+  await must2([
+    "run",
+    "-d",
+    "--rm",
+    "--name",
+    relayName(network),
+    "--label",
+    `${NET_LABEL}.relay=1`,
+    "--add-host",
+    "host.docker.internal:host-gateway",
+    "--entrypoint",
+    "sh",
+    relayImage,
+    "-c",
+    `exec timeout ${Math.ceil(timeoutSec) + 60} socat TCP-LISTEN:${port2},fork,reuseaddr TCP:${target2}:${port2}`
+  ], { timeoutMs: 5 * 6e4 });
+  await must2(["network", "connect", "--alias", alias, network, relayName(network)]);
+  return { network, from: u.origin, to: local2 ? `${u.protocol}//${alias}:${port2}` : u.origin, alias };
+}
+async function startProxy(network, n, o) {
+  const hosts = Object.entries(o.hosts).flatMap(([name2, addr]) => ["--add-host", `${name2}:${addr}`]);
+  await must2([
+    "run",
+    "-d",
+    "--rm",
+    "--init",
+    "--name",
+    proxyName(network),
+    "--label",
+    `${NET_LABEL}.proxy=1`,
+    ...hosts,
+    "-e",
+    `SBR_POLICY=${JSON.stringify(proxyPolicy(n))}`,
+    "-e",
+    `SBR_POLICY_FILE=${POLICY_FILE}`,
+    "-e",
+    `SBR_PROXY_PORT=${PROXY_PORT}`,
+    "-e",
+    `SBR_PROXY_SCRIPT=${PROXY_SCRIPT}`,
+    "--entrypoint",
+    "sh",
+    o.image,
+    "-c",
+    `exec timeout ${Math.ceil(o.timeoutSec) + 60} node -e "$SBR_PROXY_SCRIPT"`
+  ], { timeoutMs: 5 * 6e4 });
+  await must2(["network", "connect", "--alias", PROXY_ALIAS, network, proxyName(network)]);
+  for (let i = 0; i < 100; i++) {
+    const r = await docker(["exec", proxyName(network), "node", "-e", `require("net").connect(${PROXY_PORT},"127.0.0.1").on("connect",()=>process.exit(0)).on("error",()=>process.exit(1))`]);
+    if (r.exitCode === 0) return;
+    await new Promise((res) => setTimeout(res, 100));
   }
-  return { network, from: u.origin, to: local2 ? `${u.protocol}//${alias}:${port}` : u.origin };
+  throw new SandboxRouterError("transient", "docker: the egress proxy didn't start listening", "docker");
 }
 async function unseal(network) {
-  await docker(["rm", "-f", relayName(network)]);
+  await docker(["rm", "-f", relayName(network), proxyName(network)]);
   await docker(["network", "rm", network]);
 }
-var LABEL3, NET_LABEL, RELAY_IMAGE, LOOPBACK, relayName, dockerProvider;
+var LABEL4, PREPARED_LABEL, PREPARED_TAG, NET_LABEL, RELAY_IMAGE, LOOPBACK, PROXY_IMAGE, netName, relayName, proxyName, proxyOpts, dockerProvider;
 var init_docker = __esm({
   "../src/providers/docker.ts"() {
     "use strict";
     init_util2();
     init_errors2();
-    LABEL3 = "sandboxrouting=1";
+    init_docker_egress();
+    LABEL4 = "sandboxrouting=1";
+    PREPARED_LABEL = "sandboxrouting.prepared";
+    PREPARED_TAG = "prepared";
     NET_LABEL = "sandboxrouting.net";
     RELAY_IMAGE = "alpine/socat:latest";
     LOOPBACK = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+    PROXY_IMAGE = "node:22-alpine";
+    netName = (id2) => `sbr-net-${id2.replace(/[^A-Za-z0-9_.-]/g, "-")}`;
     relayName = (network) => network.replace(/^sbr-net-/, "sbr-relay-");
+    proxyName = (network) => network.replace(/^sbr-net-/, "sbr-egress-");
+    proxyOpts = /* @__PURE__ */ new Map();
     dockerProvider = defineProvider({
       info: {
         id: "docker",
@@ -11201,22 +15294,57 @@ var init_docker = __esm({
         freeTier: { tier: { kind: "unlimited" }, notes: "Runs on this machine; costs nothing but your CPU." },
         pricing: { vcpuSecondUsd: 0, gibSecondUsd: 0, defaultCpu: 1, defaultMemoryMiB: 1024 },
         surfaces: { cli: "docker", rest: "Docker Engine API (unix socket)" },
-        // Brokered secrets: an internal network whose only way out is a relay to the broker.
-        egressLock: true
+        // The box's own internal network, whose only ways out are a relay to the broker (sealed
+        // brokered secrets) and an egress proxy that enforces the network policy. That is the router's
+        // own enforcement, not a provider's ("router" in the network facet).
+        egress: {
+          control: "force-proxy",
+          match: ["host", "wildcard", "ip", "ipv6", "cidr4", "cidr6", "port"],
+          denylist: ["host", "wildcard", "ip", "ipv6", "cidr4", "cidr6"],
+          denyWins: true,
+          setAt: "create",
+          liveUpdate: true,
+          dnsWithAllowlist: "proxy",
+          enforced: "outside",
+          source: "https://docs.docker.com/reference/cli/docker/network/create/",
+          checked: "2026-12-19"
+        },
+        // Prepared environments: `docker commit` of the set-up container, a local image.
+        prepareVersion: "1"
       },
       isConfigured(ctx) {
         return ctx.env["SBR_DOCKER"] !== "0";
       },
       async create(spec2, ctx) {
-        const image = spec2.nativeTemplate ?? spec2.image ?? String(ctx.options["image"] ?? "python:3.12-slim");
-        const args = ["run", "-d", "--rm", "--init", "--label", LABEL3, "--label", `sandboxrouting.id=${spec2.metadata["sandboxrouting.id"]}`];
+        const image = spec2.prepared?.ref ?? spec2.nativeTemplate ?? spec2.image ?? String(ctx.options["image"] ?? "python:3.12-slim");
+        const args = ["run", "-d", "--rm", "--init", "--label", LABEL4, "--label", `sandboxrouting.id=${spec2.metadata["sandboxrouting.id"]}`];
         args.push("--cpus", String(spec2.cpu), "--memory", `${spec2.memoryMiB}m`);
         let env = spec2.env;
-        let sealed;
-        if (spec2.egressAllow?.length) {
-          sealed = await seal(String(spec2.metadata["sandboxrouting.id"]), spec2.egressAllow[0], spec2.timeoutSec, String(ctx.options["relayImage"] ?? RELAY_IMAGE));
-          args.push("--network", sealed.network, "--label", `${NET_LABEL}=${sealed.network}`, "--cap-drop", "NET_RAW", "--cap-drop", "NET_ADMIN", "--security-opt", "no-new-privileges");
-          env = Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.startsWith(sealed.from) ? sealed.to + v.slice(sealed.from.length) : v]));
+        let network;
+        const net2 = spec2.compiledNetwork;
+        const opts = {
+          image: String(ctx.options["egressProxyImage"] ?? PROXY_IMAGE),
+          timeoutSec: spec2.timeoutSec,
+          hosts: ctx.options["egressProxyHosts"] ?? {}
+        };
+        if (spec2.egressAllow?.length || net2) {
+          network = await boxNetwork(String(spec2.metadata["sandboxrouting.id"]));
+          try {
+            let bypass = [];
+            if (spec2.egressAllow?.length) {
+              const sealed = await seal(network, spec2.egressAllow[0], spec2.timeoutSec, String(ctx.options["relayImage"] ?? RELAY_IMAGE));
+              env = Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.startsWith(sealed.from) ? sealed.to + v.slice(sealed.from.length) : v]));
+              bypass = [sealed.alias];
+            }
+            if (net2) {
+              if (net2.mode !== "none") await startProxy(network, net2, opts);
+              env = { ...env, ...proxyEnv(bypass) };
+            }
+          } catch (err) {
+            await unseal(network);
+            throw err;
+          }
+          args.push("--network", network, "--label", `${NET_LABEL}=${network}`, "--cap-drop", "NET_RAW", "--cap-drop", "NET_ADMIN", "--security-opt", "no-new-privileges");
         }
         if (ctx.options["runtime"]) args.push("--runtime", String(ctx.options["runtime"]));
         if (spec2.needs?.includes("ports") || ctx.options["publishAll"]) args.push("-P");
@@ -11225,12 +15353,36 @@ var init_docker = __esm({
         args.push(image, "sh", "-c", `sleep ${spec2.timeoutSec}`);
         let r;
         try {
-          r = await must(args, { timeoutMs: 10 * 6e4 });
+          r = await must2(args, { timeoutMs: 10 * 6e4 });
         } catch (err) {
-          if (sealed) await unseal(sealed.network);
+          if (network) await unseal(network);
           throw err;
         }
-        return { providerSandboxId: r.stdout.trim().slice(0, 12), cpu: spec2.cpu, memoryMiB: spec2.memoryMiB };
+        const id2 = r.stdout.trim().slice(0, 12);
+        if (net2) proxyOpts.set(id2, opts);
+        return { providerSandboxId: id2, cpu: spec2.cpu, memoryMiB: spec2.memoryMiB };
+      },
+      async setNetwork(id2, n) {
+        const network = (await must2(["inspect", "-f", `{{index .Config.Labels "${NET_LABEL}"}}`, id2])).stdout.trim();
+        if (!network || network === "<no value>") throw new SandboxRouterError("unsupported", `docker box ${id2} was created without a network policy, so it has none to change`, "docker");
+        const proxy2 = proxyName(network);
+        const running = (await docker(["inspect", "-f", "{{.State.Running}}", proxy2])).stdout.trim() === "true";
+        if (n.mode === "none") {
+          if (running) await must2(["rm", "-f", proxy2]);
+          if ((await docker(["inspect", proxy2])).exitCode === 0) throw new SandboxRouterError("transient", `docker: the egress proxy of ${id2} is still there`, "docker");
+          return;
+        }
+        if (!running) {
+          const opts = proxyOpts.get(id2);
+          if (!opts) throw new SandboxRouterError("unsupported", `docker box ${id2} has no egress proxy and this process didn't create it`, "docker");
+          await startProxy(network, n, opts);
+        }
+        const want = JSON.stringify(proxyPolicy(n));
+        await must2(["exec", "-i", proxy2, "sh", "-c", `cat > ${POLICY_FILE}.new && mv ${POLICY_FILE}.new ${POLICY_FILE}`], { input: Buffer.from(want) });
+        const got = (await must2(["exec", proxy2, "cat", POLICY_FILE])).stdout;
+        if (got !== want) throw new SandboxRouterError("transient", `docker: the egress proxy of ${id2} didn't take the policy`, "docker");
+        const cut2 = await docker(["exec", proxy2, "node", "-e", `require("http").get("http://127.0.0.1:${PROXY_PORT}${RECHECK_PATH}",(r)=>process.exit(r.statusCode===200?0:1)).on("error",()=>process.exit(1))`]);
+        if (cut2.exitCode !== 0) throw new SandboxRouterError("transient", `docker: the egress proxy of ${id2} didn't check its open connections against the policy`, "docker");
       },
       async exec(id2, command, opts) {
         const args = ["exec", "-i"];
@@ -11248,36 +15400,64 @@ var init_docker = __esm({
         return { stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode };
       },
       async readFile(id2, path) {
-        const r = await must(["exec", id2, "cat", path]);
+        const r = await must2(["exec", id2, "cat", path]);
         return new Uint8Array(r.stdoutBytes);
       },
       async writeFile(id2, path, data3) {
-        await must(["exec", "-i", id2, "sh", "-c", withCwdEnv(`mkdir -p "$(dirname "$P")" && cat > "$P"`, { env: { P: path } })], {
+        await must2(["exec", "-i", id2, "sh", "-c", withCwdEnv(`mkdir -p "$(dirname "$P")" && cat > "$P"`, { env: { P: path } })], {
           input: Buffer.from(data3)
         });
       },
-      async getUrl(id2, port) {
-        const r = await must(["port", id2, String(port)]);
+      async getUrl(id2, port2) {
+        const r = await must2(["port", id2, String(port2)]);
         const first = r.stdout.trim().split("\n")[0] ?? "";
-        if (!first) throw new SandboxRouterError("unsupported", `port ${port} is not published (create with needs: ["ports"])`, "docker");
+        if (!first) throw new SandboxRouterError("unsupported", `port ${port2} is not published (create with needs: ["ports"])`, "docker");
         return `http://${first.replace("0.0.0.0", "127.0.0.1")}`;
       },
       async pause(id2) {
-        await must(["pause", id2]);
+        await must2(["pause", id2]);
       },
       async resume(id2) {
-        await must(["unpause", id2]);
+        await must2(["unpause", id2]);
       },
       async kill(id2) {
-        const net = (await docker(["inspect", "-f", `{{index .Config.Labels "${NET_LABEL}"}}`, id2])).stdout.trim();
+        proxyOpts.delete(id2);
+        const net2 = (await docker(["inspect", "-f", `{{index .Config.Labels "${NET_LABEL}"}}`, id2])).stdout.trim();
         try {
-          await must(["rm", "-f", id2]);
+          await must2(["rm", "-f", id2]);
         } finally {
-          if (net && net !== "<no value>") await unseal(net);
+          if (net2 && net2 !== "<no value>") await unseal(net2);
         }
       },
+      // A prepared environment is the set-up container committed to a local image (filesystem only:
+      // no processes or memory). The router passes a build box's variables per exec, so what the
+      // container got at create is only this adapter's own (the egress proxy's variables): each is put
+      // back to the base image's value, or emptied, as is its network label. A box started from the
+      // image gets its own network and variables at create.
+      async snapshotForReuse(id2, name2) {
+        const ref2 = `${name2}:${PREPARED_TAG}`;
+        const changes = ["--change", `LABEL ${PREPARED_LABEL}=1`, "--change", `LABEL ${NET_LABEL}=""`];
+        const box47 = JSON.parse((await must2(["inspect", "-f", "{{json .Config}}", id2])).stdout);
+        const base74 = box47.Image ? JSON.parse((await must2(["image", "inspect", "-f", "{{json .Config.Env}}", box47.Image])).stdout) : [];
+        const baseEnv = new Map((base74 ?? []).map((e) => [e.slice(0, e.indexOf("=")), e.slice(e.indexOf("=") + 1)]));
+        for (const e of box47.Env ?? []) {
+          const k = e.slice(0, e.indexOf("="));
+          if (baseEnv.get(k) !== e.slice(k.length + 1)) changes.push("--change", `ENV ${k}=${JSON.stringify(baseEnv.get(k) ?? "")}`);
+        }
+        await must2(["commit", ...changes, id2, ref2], { timeoutMs: 30 * 6e4 });
+        const size = Number((await docker(["image", "inspect", "-f", "{{.Size}}", ref2])).stdout.trim());
+        return { ref: ref2, ...Number.isFinite(size) && size > 0 ? { bytes: size } : {} };
+      },
+      async deletePrepared(ref2) {
+        const r = await docker(["rmi", "-f", ref2]);
+        if (r.exitCode !== 0 && !/No such image/i.test(r.stderr)) throw new SandboxRouterError("transient", `docker rmi: ${r.stderr.trim()}`, "docker");
+      },
+      async listPrepared(prefix) {
+        const r = await must2(["images", "--filter", `label=${PREPARED_LABEL}=1`, "--format", "{{.Repository}}:{{.Tag}}"]);
+        return r.stdout.split("\n").filter((l) => l.startsWith(prefix) && l.endsWith(`:${PREPARED_TAG}`)).map((ref2) => ({ ref: ref2, name: ref2.slice(0, -PREPARED_TAG.length - 1) }));
+      },
       async listAlive() {
-        const r = await must(["ps", "-q", "--no-trunc", "--filter", `label=${LABEL3}`]);
+        const r = await must2(["ps", "-q", "--no-trunc", "--filter", `label=${LABEL4}`]);
         return r.stdout.split("\n").filter(Boolean).map((s2) => s2.slice(0, 12));
       }
     });
@@ -11285,7 +15465,7 @@ var init_docker = __esm({
 });
 
 // ../src/providers/dory.ts
-import { randomUUID as randomUUID9 } from "node:crypto";
+import { randomUUID as randomUUID10 } from "node:crypto";
 function dorySize(cpu, memoryMiB) {
   const n = [2, 4, 8, 16, 32, 64].find((c) => c >= cpu && c * 2048 >= memoryMiB) ?? 64;
   return { size: `ac-${n}`, cpu: n, memoryMiB: n * 2048 };
@@ -11339,7 +15519,7 @@ var init_dory = __esm({
       async create(spec2, ctx) {
         const size = dorySize(spec2.cpu, spec2.memoryMiB);
         const r = await httpJson(`${base15(ctx)}/computers?wait=${ctx.options["pollMs"] === void 0 ? 60 : 0}&wait_for=ready`, {
-          headers: { ...auth12(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID9() },
+          headers: { ...auth12(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID10() },
           body: {
             size: size.size,
             name: sbrName(spec2),
@@ -11433,9 +15613,25 @@ function e2bSecretNetwork(secrets) {
   for (const [h, headers9] of byHost) rules[h] = [{ transform: { headers: headers9 } }];
   return { allowOut: [...byHost.keys()], rules };
 }
+function e2bNetworkFields(n, secrets = []) {
+  const s2 = secrets.length ? e2bSecretNetwork(secrets) : void 0;
+  if (n.mode === "none") return { allow_internet_access: false };
+  const deny = cidrs(n.deny, { v4: true });
+  if (n.mode === "open") return { network: { ...s2 ? { allowOut: s2.allowOut, rules: s2.rules } : {}, denyOut: deny } };
+  return {
+    allow_internet_access: true,
+    network: {
+      allowOut: [...hostNames(n.allow), ...cidrs(n.allow, { v4: true })],
+      denyOut: [ALL_TRAFFIC, ...deny],
+      ...n.dns ? {} : { dnsServers: [] },
+      ...s2 ? { rules: s2.rules } : {}
+    }
+  };
+}
 function e2bCompatible(o) {
   const id2 = o.info.id;
   const cache4 = /* @__PURE__ */ new Map();
+  const secretRules = /* @__PURE__ */ new Map();
   const reconnect = o.reconnect ?? true;
   function conn(ctx) {
     const c = o.connection(ctx);
@@ -11475,17 +15671,20 @@ function e2bCompatible(o) {
   const adapter = {
     info: o.info,
     async create(spec2, ctx) {
+      const native = o.info.secretInjection && spec2.nativeSecrets?.length ? spec2.nativeSecrets : void 0;
+      const net2 = o.info.egress && spec2.compiledNetwork ? e2bNetworkFields(spec2.compiledNetwork, native) : native ? { network: e2bSecretNetwork(native) } : {};
       const r = await api13(ctx, "/v2/sandboxes", {
         method: "POST",
         body: {
-          templateID: spec2.nativeTemplate ?? o.template?.(ctx) ?? DEFAULT_TEMPLATE,
+          // A prepared environment is a snapshot template: a create names it like any template.
+          templateID: spec2.prepared?.ref ?? spec2.nativeTemplate ?? o.template?.(ctx) ?? DEFAULT_TEMPLATE,
           metadata: spec2.metadata,
           envVars: spec2.env,
           timeout: Math.ceil(spec2.timeoutSec),
-          // Only E2B itself says it injects (info.secretInjection); its clones never get these.
-          ...o.info.secretInjection && spec2.nativeSecrets?.length ? { network: e2bSecretNetwork(spec2.nativeSecrets) } : {}
+          ...net2
         }
       });
+      if (native) secretRules.set(r.sandboxID, native);
       if (compareVersions(r.envdVersion, "0.1.0") < 0) {
         await adapter.kill(r.sandboxID, ctx);
         throw new Error(`${id2}: the template runs envd ${r.envdVersion}, older than 0.1.0; rebuild it`);
@@ -11536,6 +15735,7 @@ function e2bCompatible(o) {
     },
     async kill(sandboxId, ctx) {
       cache4.delete(sandboxId);
+      secretRules.delete(sandboxId);
       try {
         await api13(ctx, `/sandboxes/${encodeURIComponent(sandboxId)}`, { method: "DELETE" });
       } catch (err) {
@@ -11543,8 +15743,20 @@ function e2bCompatible(o) {
       }
     }
   };
+  if (o.info.egress?.liveUpdate) {
+    adapter.setNetwork = async (sandboxId, n, ctx) => {
+      const f = e2bNetworkFields(n, secretRules.get(sandboxId));
+      const body2 = n.mode === "none" ? { allow_internet_access: false, allowOut: [], denyOut: [ALL_TRAFFIC] } : { ...f.network ?? {}, ...f.allow_internet_access === void 0 ? {} : { allow_internet_access: f.allow_internet_access } };
+      await api13(ctx, `/sandboxes/${encodeURIComponent(sandboxId)}/network`, { method: "PUT", body: body2 });
+      const got = await api13(ctx, `/sandboxes/${encodeURIComponent(sandboxId)}`);
+      const sameList = (want = [], have = []) => new Set(want).size === new Set(have).size && want.every((x) => have.includes(x));
+      const sent = body2;
+      const ok = n.mode === "none" ? got.allowInternetAccess === false : sameList(sent.allowOut, got.network?.allowOut) && sameList(sent.denyOut, got.network?.denyOut) && (sent.allow_internet_access !== true || got.allowInternetAccess !== false);
+      if (!ok) throw new Error(`${id2}: sandbox ${sandboxId} doesn't show the network policy just set`);
+    };
+  }
   if (o.ports) {
-    adapter.getUrl = async (sandboxId, port, ctx) => `https://${port}-${sandboxId}.${(await get7(sandboxId, ctx)).domain}`;
+    adapter.getUrl = async (sandboxId, port2, ctx) => `https://${port2}-${sandboxId}.${(await get7(sandboxId, ctx)).domain}`;
   }
   if (o.setTimeout) {
     adapter.setTimeout = async (sandboxId, timeoutSec, ctx) => {
@@ -11567,6 +15779,36 @@ function e2bCompatible(o) {
       await get7(sandboxId, ctx);
     };
   }
+  if (o.prepare) {
+    const bareName = (full) => full.replace(/^.*\//, "").replace(/:[^:]*$/, "");
+    adapter.snapshotForReuse = async (sandboxId, name2, ctx) => {
+      const r = await api13(ctx, `/sandboxes/${encodeURIComponent(sandboxId)}/snapshots`, { method: "POST", body: { name: name2 } });
+      return { ref: r.snapshotID };
+    };
+    adapter.deletePrepared = async (ref2, ctx) => {
+      try {
+        await api13(ctx, `/templates/${encodeURIComponent(ref2)}`, { method: "DELETE" });
+      } catch (err) {
+        if (!(err instanceof HttpError && err.status === 404)) throw err;
+      }
+    };
+    adapter.listPrepared = async (prefix, ctx) => {
+      const c = conn(ctx);
+      const out2 = [];
+      let nextToken;
+      do {
+        const q = new URLSearchParams({ limit: "100" });
+        if (nextToken) q.set("nextToken", nextToken);
+        const res = await http(`${c.apiUrl}/snapshots?${q}`, { headers: c.apiKey ? { "X-API-KEY": c.apiKey } : {}, timeoutMs: 6e4 });
+        for (const s2 of await res.json() ?? []) {
+          const name2 = bareName(s2.names?.[0] ?? s2.snapshotID);
+          if (name2.startsWith(prefix)) out2.push({ ref: s2.snapshotID, name: name2 });
+        }
+        nextToken = res.headers.get("x-next-token") || void 0;
+      } while (nextToken);
+      return out2;
+    };
+  }
   if (o.listAlive) {
     const narrow = typeof o.listAlive === "function" ? o.listAlive : void 0;
     adapter.listAlive = async (ctx) => {
@@ -11587,18 +15829,20 @@ function e2bCompatible(o) {
   }
   return defineProvider(adapter);
 }
-var ENVD_PORT, SHARED_HOST_DOMAINS, ENVD_DEFAULT_USER, DEFAULT_TEMPLATE, KEEPALIVE_SEC, NO_EXEC_TIMEOUT_MS2;
+var ENVD_PORT, SHARED_HOST_DOMAINS, ENVD_DEFAULT_USER, DEFAULT_TEMPLATE, KEEPALIVE_SEC, NO_EXEC_TIMEOUT_MS2, ALL_TRAFFIC;
 var init_e2b_compatible = __esm({
   "../src/providers/e2b-compatible.ts"() {
     "use strict";
     init_connect_rpc();
     init_util2();
+    init_egress2();
     ENVD_PORT = 49983;
     SHARED_HOST_DOMAINS = ["e2b.app", "e2b.dev", "e2b.pro", "e2b-staging.dev"];
     ENVD_DEFAULT_USER = "0.4.0";
     DEFAULT_TEMPLATE = "base";
     KEEPALIVE_SEC = 50;
     NO_EXEC_TIMEOUT_MS2 = 24 * 3600 * 1e3;
+    ALL_TRAFFIC = "0.0.0.0/0";
   }
 });
 
@@ -11628,13 +15872,32 @@ var init_e2b = __esm({
         },
         pricing: { vcpuSecondUsd: 14e-6, gibSecondUsd: 45e-7, defaultCpu: 2, defaultMemoryMiB: 512, source: "https://e2b.dev/pricing" },
         surfaces: { rest: "https://api.e2b.app", sdk: ["e2b (npm)", "e2b (PyPI)"], cli: "e2b", mcp: "@e2b/mcp-server" },
-        secretInjection: { source: "https://e2b.dev/docs/sandbox/internet-access", checked: "2026-12-04" }
+        secretInjection: { source: "https://e2b.dev/docs/sandbox/internet-access", checked: "2026-12-04" },
+        // Prepared environments: snapshot templates (e2b SDK 2.68 Sandbox.createSnapshot).
+        prepareVersion: "1",
+        // allowOut/denyOut on create, PUT /sandboxes/{id}/network on a running one. Host names match TLS
+        // SNI (443) and the HTTP Host (80); `*.x` matches any depth but not the apex (the e2b SDK's API
+        // docs); denyOut takes addresses only, and allowOut wins over it.
+        egress: {
+          control: "allowlist",
+          match: ["host", "wildcard", "ip", "cidr4"],
+          hostPorts: [80, 443],
+          denylist: ["ip", "cidr4"],
+          denyWins: false,
+          setAt: "create",
+          liveUpdate: true,
+          dnsWithAllowlist: "configurable",
+          enforced: "outside",
+          source: "https://e2b.dev/docs/sandbox/internet-access (npm e2b 2.68 dist/index.d.ts SandboxNetworkConfig)",
+          checked: "2026-12-19"
+        }
       },
       connection: (ctx) => ({ apiKey: ctx.env["E2B_API_KEY"] }),
       ports: true,
       setTimeout: true,
       pause: true,
-      listAlive: true
+      listAlive: true,
+      prepare: true
     });
   }
 });
@@ -11643,7 +15906,7 @@ var init_e2b = __esm({
 function eqvpsTariff(cpu, memoryMiB) {
   return TARIFFS.find((t) => t.cpu >= cpu && t.memoryMiB >= memoryMiB) ?? TARIFFS[TARIFFS.length - 1];
 }
-var base16, auth13, box8, SYNC_LIMIT_SEC, TARIFFS, refused, eqvpsProvider;
+var base16, auth13, box8, SYNC_LIMIT_SEC, TARIFFS, refused2, eqvpsProvider;
 var init_eqvps = __esm({
   "../src/providers/eqvps.ts"() {
     "use strict";
@@ -11662,7 +15925,7 @@ var init_eqvps = __esm({
       { tariff: "pro", cpu: 4, memoryMiB: 8192 },
       { tariff: "max", cpu: 8, memoryMiB: 16384 }
     ];
-    refused = refusals("eqvps", [{ status: 429, body: /budget_exceeded/, kind: "quota", why: "the account's spending cap is reached" }]);
+    refused2 = refusals("eqvps", [{ status: 429, body: /budget_exceeded/, kind: "quota", why: "the account's spending cap is reached" }]);
     eqvpsProvider = defineProvider({
       info: {
         id: "eqvps",
@@ -11690,7 +15953,7 @@ var init_eqvps = __esm({
           headers: auth13(ctx),
           body: { mode: "ephemeral", tariff: size.tariff, ttl, idle_timeout: Math.min(3600, ttl), env: spec2.env }
         }).catch((err) => {
-          throw refused(err);
+          throw refused2(err);
         });
         const id2 = s2.id;
         try {
@@ -11805,7 +16068,7 @@ async function exe(ctx, line, timeoutSec = EXE_EXEC_LIMIT_SEC) {
   });
   return parseExeNdjson(await res.text());
 }
-async function must2(ctx, line) {
+async function must3(ctx, line) {
   const r = await exe(ctx, line);
   if (r.exitCode !== 0) {
     const msg = (r.stderr || r.stdout).trim();
@@ -11824,6 +16087,8 @@ var init_exedev = __esm({
     exedevProvider = defineProvider({
       info: {
         id: "exedev",
+        // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+        envAtCreate: false,
         name: "exe.dev",
         homepage: "https://exe.dev",
         env: ["EXE_API_TOKEN"],
@@ -11842,10 +16107,10 @@ var init_exedev = __esm({
         surfaces: { rest: "POST https://exe.dev/exec (SSH command in the body)", cli: "ssh exe.dev", mcp: "https://exe.dev/mcp" }
       },
       async create(spec2, ctx) {
-        const name = sbrName(spec2, 12);
+        const name2 = sbrName(spec2, 12);
         const image = spec2.nativeTemplate ?? spec2.image;
-        await must2(ctx, `new --sandbox --name=${name}${image ? ` --image=${shq(image)}` : ""}`);
-        return { providerSandboxId: name };
+        await must3(ctx, `new --sandbox --name=${name2}${image ? ` --image=${shq(image)}` : ""}`);
+        return { providerSandboxId: name2 };
       },
       async exec(id2, command, o, ctx) {
         const r = await exe(ctx, `ssh ${id2} ${shq(`sh -c ${shq(inline(command, o))}`)}`, o.timeoutSec);
@@ -11854,16 +16119,16 @@ var init_exedev = __esm({
         return r;
       },
       async pause(id2, ctx) {
-        await must2(ctx, `pause ${id2}`);
+        await must3(ctx, `pause ${id2}`);
       },
       async resume(id2, ctx) {
-        await must2(ctx, `resume ${id2}`);
+        await must3(ctx, `resume ${id2}`);
       },
       async kill(id2, ctx) {
-        await must2(ctx, `rm ${id2}`);
+        await must3(ctx, `rm ${id2}`);
       },
       async listAlive(ctx) {
-        const out2 = await must2(ctx, "ls");
+        const out2 = await must3(ctx, "ls");
         const parsed = JSON.parse(out2);
         const vms = Array.isArray(parsed) ? parsed : parsed.vms;
         return vms.map((v) => v.vm_name).filter((n) => n.startsWith("sbr-"));
@@ -11952,7 +16217,7 @@ var init_fly = __esm({
 });
 
 // ../src/providers/freestyle.ts
-import { createHash as createHash6 } from "node:crypto";
+import { createHash as createHash9 } from "node:crypto";
 function urlFor(ctx, path, query) {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(query ?? {})) if (v !== void 0) qs.set(k, String(v));
@@ -12053,7 +16318,7 @@ async function putChunk(ctx, upload2, chunk, offset) {
 }
 async function upload(ctx, vm2, path, data3) {
   const size = data3.byteLength;
-  const session4 = await call2(ctx, "POST", `${vm2}/fs/uploads`, { body: { path, size, sha256: sha2562(data3) } });
+  const session4 = await call2(ctx, "POST", `${vm2}/fs/uploads`, { body: { path, size, sha256: sha2563(data3) } });
   const at3 = `${vm2}/fs/uploads/${encodeURIComponent(session4.uploadId)}`;
   try {
     let offset = session4.receivedBytes;
@@ -12065,12 +16330,25 @@ async function upload(ctx, vm2, path, data3) {
     throw err;
   }
 }
-var BACKGROUND_AFTER, BACKGROUND_ID, RESUMABLE_BYTES, CHUNK, CHUNK_ATTEMPTS, BYTES_TIMEOUT_MS, base17, auth14, vmPath, isTimeout, sha2562, MONTHLY_USD, freestyleProvider;
+function freestyleFirewall(n) {
+  if (n.mode === "open") return { rules: [{ action: "allow", source: {}, destination: { public: true } }] };
+  if (n.mode === "none") return { rules: [] };
+  return {
+    rules: n.allow.flatMap((e) => {
+      const cidr = e.kind === "ipv4" ? `${addressText(e)}/32` : e.kind === "cidr4" ? e.text : void 0;
+      if (!cidr) return [];
+      const port2 = e.kind === "ipv4" ? e.port : void 0;
+      return [{ action: "allow", source: {}, destination: port2 === void 0 ? { cidr } : { cidr, port: port2, protocol: "tcp" } }];
+    })
+  };
+}
+var BACKGROUND_AFTER, BACKGROUND_ID, RESUMABLE_BYTES, CHUNK, CHUNK_ATTEMPTS, BYTES_TIMEOUT_MS, base17, auth14, vmPath, isTimeout, sha2563, MONTHLY_USD, freestyleProvider;
 var init_freestyle = __esm({
   "../src/providers/freestyle.ts"() {
     "use strict";
     init_util2();
     init_rest_helpers();
+    init_compile();
     BACKGROUND_AFTER = "x-freestyle-background-after-secs";
     BACKGROUND_ID = "x-freestyle-background-request-id";
     RESUMABLE_BYTES = 8 * 1024 * 1024;
@@ -12081,11 +16359,13 @@ var init_freestyle = __esm({
     auth14 = (ctx) => ({ Authorization: `Bearer ${ctx.env["FREESTYLE_API_KEY"] ?? ""}` });
     vmPath = (id2) => `/v5/vms/${encodeURIComponent(id2)}`;
     isTimeout = (err) => err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-    sha2562 = (data3) => createHash6("sha256").update(data3).digest("hex");
+    sha2563 = (data3) => createHash9("sha256").update(data3).digest("hex");
     MONTHLY_USD = 200 * 0.04032 + 400 * 0.0129;
     freestyleProvider = defineProvider({
       info: {
         id: "freestyle",
+        // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+        envAtCreate: false,
         name: "Freestyle",
         homepage: "https://freestyle.sh",
         env: ["FREESTYLE_API_KEY"],
@@ -12099,18 +16379,22 @@ var init_freestyle = __esm({
           checked: "2026-11-11"
         },
         pricing: { vcpuSecondUsd: 0.04032 / 3600, gibSecondUsd: 0.0129 / 3600, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://freestyle.sh/pricing" },
-        surfaces: { rest: "https://api.freestyle.sh", sdk: ["freestyle (npm)"], cli: "freestyle" }
+        surfaces: { rest: "https://api.freestyle.sh", sdk: ["freestyle (npm)"], cli: "freestyle" },
+        prepareVersion: "1",
+        // The firewall: allow rules by IPv4 CIDR (and TCP port), everything else denied.
+        egress: { control: "allowlist", match: ["ip", "cidr4", "port"], setAt: "create", enforced: "outside", source: "https://www.freestyle.sh/docs/vms/network/firewall", checked: "2026-12-19" }
       },
       async create(spec2, ctx) {
         const vm2 = await call2(ctx, "POST", "/v5/vms", {
           body: {
-            snapshotId: spec2.nativeTemplate ?? null,
+            // A prepared environment boots from the snapshot of its build box.
+            snapshotId: spec2.prepared?.ref ?? spec2.nativeTemplate ?? null,
             metadata: spec2.metadata,
             ttlSeconds: spec2.timeoutSec,
             autoDeleteSeconds: 0,
             // ephemeral: gone once stopped
             // Freestyle VMs get no network unless asked; give outbound Internet like other providers.
-            firewall: ctx.options["firewall"] ?? {
+            firewall: (spec2.compiledNetwork && freestyleFirewall(spec2.compiledNetwork)) ?? ctx.options["firewall"] ?? {
               rules: [{ action: "allow", source: {}, destination: { public: true } }]
             }
           }
@@ -12137,7 +16421,7 @@ var init_freestyle = __esm({
       },
       async writeFile(id2, path, data3, ctx) {
         if (data3.byteLength > RESUMABLE_BYTES) return upload(ctx, vmPath(id2), path, data3);
-        await call2(ctx, "PUT", `${vmPath(id2)}/fs/write`, { raw: data3, query: { path, sha256: sha2562(data3) }, timeoutMs: BYTES_TIMEOUT_MS });
+        await call2(ctx, "PUT", `${vmPath(id2)}/fs/write`, { raw: data3, query: { path, sha256: sha2563(data3) }, timeoutMs: BYTES_TIMEOUT_MS });
       },
       async listFiles(id2, path, ctx) {
         const dir = path.endsWith("/") ? path : `${path}/`;
@@ -12156,13 +16440,34 @@ var init_freestyle = __esm({
       async listAlive(ctx) {
         const { vms } = await call2(ctx, "GET", "/v5/vms", { query: { limit: 1e3 } });
         return vms.filter((v) => v.state !== "stopped").map((v) => v.id);
+      },
+      // Preparation: the SDK's `vm.snapshot({slug, displayName})` (POST /v5/vms/{id}/snapshot),
+      // memory and disk, private, bootable as soon as it resolves; the artifact's name is the slug.
+      async snapshotForReuse(id2, name2, ctx) {
+        const r = await call2(ctx, "POST", `${vmPath(id2)}/snapshot`, { body: { slug: name2, displayName: name2 } });
+        return { ref: r.snapshotId };
+      },
+      async deletePrepared(ref2, ctx) {
+        try {
+          await call2(ctx, "DELETE", `/v5/snapshots/${encodeURIComponent(ref2)}`);
+        } catch (err) {
+          if (!(err instanceof HttpError && err.status === 404)) throw err;
+        }
+      },
+      async listPrepared(prefix, ctx) {
+        const out2 = [];
+        for (let offset = 0; ; offset += 100) {
+          const r = await call2(ctx, "GET", "/v5/snapshots", { query: { limit: 100, offset } });
+          for (const snap of r.snapshots) if (snap.slug?.startsWith(prefix)) out2.push({ ref: snap.id, name: snap.slug });
+          if (r.snapshots.length < 100 || offset + 100 >= (r.totalCount ?? 0)) return out2;
+        }
       }
     });
   }
 });
 
 // ../src/providers/groundbox.ts
-import { randomUUID as randomUUID10 } from "node:crypto";
+import { randomUUID as randomUUID11 } from "node:crypto";
 function groundboxShape(cpu, memoryMiB) {
   const cpus = Math.min(16, Math.max(1, Math.ceil(cpu)));
   return { cpus, memory_gb: Math.min(cpus * 4, Math.max(1, Math.ceil(memoryMiB / 1024))) };
@@ -12176,7 +16481,7 @@ async function settle2(id2, want, ctx) {
   }
   throw new Error(`groundbox sandbox ${id2} is still not ${want}`);
 }
-var base18, auth15, box9, gone5, metadata, DEAD3, MOVING, refused2, groundboxProvider;
+var base18, auth15, box9, gone5, metadata, DEAD3, MOVING, refused3, groundboxProvider;
 var init_groundbox = __esm({
   "../src/providers/groundbox.ts"() {
     "use strict";
@@ -12189,7 +16494,7 @@ var init_groundbox = __esm({
     metadata = (m4) => Object.fromEntries(Object.entries(m4).filter(([k, v]) => k.length >= 1 && k.length <= 64 && v.length <= 512));
     DEAD3 = ["failed", "stopped", "shutting_down", "shut_down", "stopping"];
     MOVING = ["queued", "starting", "pausing", "resuming"];
-    refused2 = refusals("groundbox", [
+    refused3 = refusals("groundbox", [
       { status: 402, body: /(?=[\s\S]*"code":\s*"trial_limit")(?=[\s\S]*"limit":\s*"live_sandboxes")/, kind: "rate_limit", why: "2 sandboxes at a time until a card is on file" },
       { status: 402, body: /"code":\s*"trial_limit"/, kind: "invalid", why: "past a free-plan limit for this request" }
     ]);
@@ -12218,7 +16523,7 @@ var init_groundbox = __esm({
         const shape = groundboxShape(spec2.cpu, spec2.memoryMiB);
         const image = spec2.nativeTemplate ? void 0 : spec2.image;
         const r = await httpJson(`${base18(ctx)}/sandboxes`, {
-          headers: { ...auth15(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID10() },
+          headers: { ...auth15(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID11() },
           body: {
             ...shape,
             timeout_minutes: Math.min(43200, Math.max(1, Math.ceil(spec2.timeoutSec / 60))),
@@ -12230,7 +16535,7 @@ var init_groundbox = __esm({
           },
           timeoutMs: 3e5
         }).catch((err) => {
-          throw refused2(err);
+          throw refused3(err);
         });
         try {
           let state = r;
@@ -12269,8 +16574,8 @@ var init_groundbox = __esm({
         });
         return r.entries.map((e) => ({ name: e.name, path: e.path, isDir: e.type === "dir", size: e.size_bytes }));
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box9(ctx, id2, "/previews"), { headers: auth15(ctx), body: { port, public: true } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box9(ctx, id2, "/previews"), { headers: auth15(ctx), body: { port: port2, public: true } })).url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         const cur = await httpJson(box9(ctx, id2), { headers: auth15(ctx) });
@@ -12285,7 +16590,7 @@ var init_groundbox = __esm({
       },
       async resume(id2, ctx) {
         await http(box9(ctx, id2, "/resume"), { method: "POST", headers: auth15(ctx) }).catch((err) => {
-          throw refused2(err);
+          throw refused3(err);
         });
         await settle2(id2, "running", ctx);
       },
@@ -12331,13 +16636,13 @@ function decode(buf) {
     let value;
     if (wire === 0) value = readVarint();
     else if (wire === 2) {
-      const len = Number(readVarint());
-      value = buf.subarray(i, i + len);
-      i += len;
+      const len2 = Number(readVarint());
+      value = buf.subarray(i, i + len2);
+      i += len2;
     } else if (wire === 1 || wire === 5) {
-      const len = wire === 1 ? 8 : 4;
-      value = buf.subarray(i, i + len);
-      i += len;
+      const len2 = wire === 1 ? 8 : 4;
+      value = buf.subarray(i, i + len2);
+      i += len2;
     } else throw new Error(`protobuf: wire type ${wire} not supported`);
     out2.set(no, [...out2.get(no) ?? [], value]);
   }
@@ -12348,9 +16653,9 @@ function parseGrpcWeb(body2, headers9) {
   const trailers = /* @__PURE__ */ new Map();
   for (let i = 0; i + 5 <= body2.length; ) {
     const flag = body2[i];
-    const len = new DataView(body2.buffer, body2.byteOffset + i + 1, 4).getUint32(0);
-    const frame2 = body2.subarray(i + 5, i + 5 + len);
-    i += 5 + len;
+    const len2 = new DataView(body2.buffer, body2.byteOffset + i + 1, 4).getUint32(0);
+    const frame2 = body2.subarray(i + 5, i + 5 + len2);
+    i += 5 + len2;
     if (flag & 128) {
       for (const line of text.decode(frame2).split(/\r?\n/)) {
         const at3 = line.indexOf(":");
@@ -12413,7 +16718,7 @@ var init_grpc_web = __esm({
       /** A `map<string, string>` field: one entry message (key = 1, value = 2) each. */
       map: (no, m4) => Object.entries(m4 ?? {}).flatMap(([k, v]) => pb.msg(no, [...pb.str(1, k), ...pb.str(2, v)])),
       /** A repeated string field. */
-      strs: (no, list) => (list ?? []).flatMap((s2) => [...key2(no, 2), ...varint(utf8.encode(s2).length), ...utf8.encode(s2)])
+      strs: (no, list2) => (list2 ?? []).flatMap((s2) => [...key2(no, 2), ...varint(utf8.encode(s2).length), ...utf8.encode(s2)])
     };
     text = new TextDecoder();
     get4 = {
@@ -12445,22 +16750,22 @@ function encodeExecuteRequest(argv2, timeLimitSec) {
   if (timeLimitSec && timeLimitSec > 0) fields.push(...pb.msg(4, pb.uint(1, Math.ceil(timeLimitSec))));
   return new Uint8Array(fields);
 }
-async function routed(ctx, sandbox, port) {
-  const h = { "x-sandbox-id": sandbox, "x-sandbox-namespace": ns(ctx), "x-sandbox-port": String(port) };
+async function routed(ctx, sandbox, port2) {
+  const h = { "x-sandbox-id": sandbox, "x-sandbox-namespace": ns(ctx), "x-sandbox-port": String(port2) };
   h["authorization"] = `Bearer ${ctx.env["AGENT_SANDBOX_ROUTER_TOKEN"] ?? await token(ctx)}`;
   if (ctx.env["AGENT_SANDBOX_SANDBOXD_TOKEN"]) h["x-sandboxd-token"] = ctx.env["AGENT_SANDBOX_SANDBOXD_TOKEN"];
   return h;
 }
 async function sandboxOf(ctx, id2) {
   const key4 = `${k8s(ctx)} ${ns(ctx)} ${id2}`;
-  let name = sandboxNames.get(key4);
-  if (!name) {
+  let name2 = sandboxNames.get(key4);
+  if (!name2) {
     const c = await httpJson(claim(ctx, id2), { headers: await kube(ctx) });
-    name = c.status?.sandbox?.name;
-    if (!name) throw new SandboxRouterError("transient", `${ID3} claim ${id2} has no sandbox yet`, ID3);
-    sandboxNames.set(key4, name);
+    name2 = c.status?.sandbox?.name;
+    if (!name2) throw new SandboxRouterError("transient", `${ID3} claim ${id2} has no sandbox yet`, ID3);
+    sandboxNames.set(key4, name2);
   }
-  return name;
+  return name2;
 }
 async function grpcExec(ctx, id2, argv2, timeoutSec) {
   const sandbox = await sandboxOf(ctx, id2);
@@ -12662,7 +16967,7 @@ var init_gke_agent_sandbox = __esm({
 });
 
 // ../src/providers/instabox.ts
-import { randomUUID as randomUUID11 } from "node:crypto";
+import { randomUUID as randomUUID12 } from "node:crypto";
 async function settle3(op, ctx) {
   for (let i = 0; i < 300 && op.state !== "succeeded" && op.state !== "failed"; i++) {
     await sleep(pollMs(ctx, 1e3));
@@ -12704,7 +17009,7 @@ var init_instabox = __esm({
       },
       async create(spec2, ctx) {
         const op = await httpJson(`${base19(ctx)}/v1/machines`, {
-          headers: { ...auth16(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID11() },
+          headers: { ...auth16(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID12() },
           body: {
             templateId: spec2.nativeTemplate ?? ctx.options["template"],
             vcpus: Math.max(1, Math.round(spec2.cpu)),
@@ -12748,19 +17053,19 @@ var init_instabox = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return (r.entries ?? []).map((e) => ({ name: e.name, path: `${dir}${e.name}`, isDir: e.type === "dir", size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(m2(ctx, id2, "/ports"), { headers: auth16(ctx), body: { port, access: "public" } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(m2(ctx, id2, "/ports"), { headers: auth16(ctx), body: { port: port2, access: "public" } })).url;
       },
       async pause(id2, ctx) {
-        await settle3(await httpJson(m2(ctx, id2, "/suspend"), { method: "POST", headers: { ...auth16(ctx), "idempotency-key": randomUUID11() } }), ctx);
+        await settle3(await httpJson(m2(ctx, id2, "/suspend"), { method: "POST", headers: { ...auth16(ctx), "idempotency-key": randomUUID12() } }), ctx);
       },
       async resume(id2, ctx) {
-        await settle3(await httpJson(m2(ctx, id2, "/resume"), { method: "POST", headers: { ...auth16(ctx), "idempotency-key": randomUUID11() } }), ctx);
+        await settle3(await httpJson(m2(ctx, id2, "/resume"), { method: "POST", headers: { ...auth16(ctx), "idempotency-key": randomUUID12() } }), ctx);
       },
       async kill(id2, ctx) {
         const op = await httpJson(m2(ctx, id2), {
           method: "DELETE",
-          headers: { ...auth16(ctx), "idempotency-key": randomUUID11(), "x-confirm-delete": id2 }
+          headers: { ...auth16(ctx), "idempotency-key": randomUUID12(), "x-confirm-delete": id2 }
         });
         await settle3(op, ctx);
       },
@@ -12773,7 +17078,7 @@ var init_instabox = __esm({
 });
 
 // ../src/providers/instavm.ts
-import { randomUUID as randomUUID12 } from "node:crypto";
+import { randomUUID as randomUUID13 } from "node:crypto";
 function instavmSize(cpu, memoryMiB) {
   const vcpu_count = [1, 2, 4, 6, 8].find((c) => c >= cpu) ?? 8;
   const memory_mb = Math.min(8192, Math.max(128, Math.ceil(memoryMiB / 2) * 2));
@@ -12824,7 +17129,7 @@ var init_instavm = __esm({
         });
         try {
           const r = await httpJson(`${base20(ctx)}/v1/vms?wait=true`, {
-            headers: { ...auth17(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID12() },
+            headers: { ...auth17(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID13() },
             body: { session_id, ...size, vm_lifetime_seconds, metadata: spec2.metadata, env: spec2.env, snapshot_id: spec2.nativeTemplate },
             timeoutMs: 3e5
           });
@@ -12876,8 +17181,8 @@ var init_instavm = __esm({
         form.append("session_id", id2);
         await http(`${base20(ctx)}/upload`, { method: "POST", headers: auth17(ctx), raw: form });
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(`${base20(ctx)}/v1/shares`, { headers: auth17(ctx), body: { session_id: id2, port, is_public: true } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(`${base20(ctx)}/v1/shares`, { headers: auth17(ctx), body: { session_id: id2, port: port2, is_public: true } })).url;
       },
       async pause(id2, ctx) {
         await http(`${base20(ctx)}/v1/vms/${encodeURIComponent(await vmOf(ctx, id2))}/suspend`, { method: "POST", headers: auth17(ctx) });
@@ -12901,8 +17206,8 @@ var init_instavm = __esm({
 
 // ../src/providers/isorun.ts
 function isorunBase(ctx) {
-  const explicit = ctx.env["ISORUN_API_URL"];
-  if (explicit) return explicit.replace(/\/+$/, "");
+  const explicit2 = ctx.env["ISORUN_API_URL"];
+  if (explicit2) return explicit2.replace(/\/+$/, "");
   const parts = String(ctx.env["ISORUN_API_KEY"] ?? "").split("_");
   if (parts.length >= 5 && parts[0] === "isorun" && parts[1] === "live") return `https://run-${parts[2]}.isorun.ai`;
   throw new SandboxRouterError("auth", "isorun: the API key names no region; set ISORUN_API_URL", "isorun");
@@ -13012,7 +17317,7 @@ var init_isorun = __esm({
 });
 
 // ../src/providers/koyeb.ts
-import { randomBytes as randomBytes7 } from "node:crypto";
+import { randomBytes as randomBytes9 } from "node:crypto";
 function token2(ctx) {
   const t = ctx.env["KOYEB_API_TOKEN"];
   if (!t) throw new SandboxRouterError("auth", "koyeb: API token is required. Set KOYEB_API_TOKEN", "koyeb");
@@ -13023,9 +17328,9 @@ function api6(ctx, path, init = {}) {
 }
 async function appDomain(ctx, appId) {
   const { app: app2 } = await api6(ctx, `/apps/${encodeURIComponent(appId)}`);
-  const name = app2.domains?.[0]?.name;
-  if (!name) throw new Error(`koyeb: app ${appId} has no domain`);
-  return name;
+  const name2 = app2.domains?.[0]?.name;
+  if (!name2) throw new Error(`koyeb: app ${appId} has no domain`);
+  return name2;
 }
 async function executorFor(ctx, appId, secret, deployment) {
   const a = address(deployment);
@@ -13034,7 +17339,7 @@ async function executorFor(ctx, appId, secret, deployment) {
 }
 function sandboxSecret() {
   const alphabet = "-_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-  return Array.from(randomBytes7(32), (b) => alphabet[b % 64]).join("");
+  return Array.from(randomBytes9(32), (b) => alphabet[b % 64]).join("");
 }
 async function connect(id2, ctx) {
   const service = await getService(ctx, id2);
@@ -13187,13 +17492,18 @@ function instanceType(cpu) {
   if (cpu <= 2) return { type: "medium", cpu: 2, memoryMiB: 2048 };
   return { type: "large", cpu: 4, memoryMiB: 4096 };
 }
-var READY_SEC, READY_POLL_MS, READY_FIRST_POLL_MS, COMMAND_TIMEOUT_SEC, EXECUTOR_RETRIES, IDLE_TIMEOUT_SEC, apiHost, getService, getDeployment, deleteApp, address, executorHeaders, READY, IN_PROGRESS, koyebProvider;
+function koyebNetworkPolicy(n) {
+  if (n.mode !== "limited") return { egress: { mode: "EGRESS_POLICY_MODE_DENY_ALL" } };
+  return { egress: { mode: "EGRESS_POLICY_MODE_DENY_ALL", allow_list: cidrs(n.allow).map((cidr) => ({ cidr })) } };
+}
+var READY_SEC, READY_POLL_MS, READY_FIRST_POLL_MS, COMMAND_TIMEOUT_SEC, EXECUTOR_RETRIES, IDLE_TIMEOUT_SEC, apiHost, getService, getDeployment, deleteApp, address, executorHeaders, READY, IN_PROGRESS, SNAPSHOT_WAIT_SEC2, koyebProvider;
 var init_koyeb = __esm({
   "../src/providers/koyeb.ts"() {
     "use strict";
     init_util2();
     init_rest_helpers();
     init_errors2();
+    init_egress2();
     READY_SEC = 300;
     READY_POLL_MS = 500;
     READY_FIRST_POLL_MS = 100;
@@ -13214,6 +17524,7 @@ var init_koyeb = __esm({
     });
     READY = ["HEALTHY", "DEGRADED"];
     IN_PROGRESS = ["PENDING", "PROVISIONING", "SCHEDULED", "ALLOCATING", "STARTING"];
+    SNAPSHOT_WAIT_SEC2 = 900;
     koyebProvider = defineProvider({
       info: {
         id: "koyeb",
@@ -13233,15 +17544,26 @@ var init_koyeb = __esm({
         // Standard instances are $0.0144/h per vCPU with memory included (1 GB per vCPU, nano to
         // large), which is what `instanceType` creates: medium (2 vCPU / 2 GB) is $0.0288/h.
         pricing: { vcpuSecondUsd: 0.0144 / 3600, gibSecondUsd: 0, defaultCpu: 1, defaultMemoryMiB: 1024, source: "https://www.koyeb.com/docs/reference/instances" },
-        surfaces: { rest: "https://app.koyeb.com/v1", sdk: ["@koyeb/sandbox-sdk (npm)", "koyeb-sdk (PyPI)"], cli: "koyeb" }
+        surfaces: { rest: "https://app.koyeb.com/v1", sdk: ["@koyeb/sandbox-sdk (npm)", "koyeb-sdk (PyPI)"], cli: "koyeb" },
+        prepareVersion: "1",
+        // definition.network_policy: deny all, with an optional allow list of IPs and CIDRs. Changing
+        // it redeploys the service, which restarts the box, so there's no live update.
+        egress: {
+          control: "allowlist",
+          match: ["ip", "ipv6", "cidr4", "cidr6"],
+          setAt: "create",
+          enforced: "outside",
+          source: "https://github.com/koyeb/koyeb-sandbox-sdk-js/blob/main/README.md",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         token2(ctx);
         const size = instanceType(spec2.cpu);
-        const name = `sbr-${(spec2.metadata["sandboxrouting.id"] ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 20)}`;
+        const name2 = `sbr-${(spec2.metadata["sandboxrouting.id"] ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 20)}`;
         const secret = sandboxSecret();
         const definition = {
-          name,
+          name: name2,
           type: "SANDBOX",
           docker: { image: spec2.image ?? "koyeb/sandbox" },
           instance_types: [{ type: size.type }],
@@ -13256,17 +17578,25 @@ var init_koyeb = __esm({
           ],
           env: [{ key: "SANDBOX_SECRET", value: secret }, ...Object.entries(spec2.env ?? {}).map(([key4, value]) => ({ key: key4, value }))],
           mesh: "DEPLOYMENT_MESH_AUTO",
-          scalings: [{ min: 0, max: 1, targets: [{ sleep_idle_delay: { deep_sleep_value: IDLE_TIMEOUT_SEC } }] }]
+          scalings: [{ min: 0, max: 1, targets: [{ sleep_idle_delay: { deep_sleep_value: IDLE_TIMEOUT_SEC } }] }],
+          ...spec2.compiledNetwork && spec2.compiledNetwork.mode !== "open" ? { network_policy: koyebNetworkPolicy(spec2.compiledNetwork) } : {}
         };
         const { app: app2 } = await api6(ctx, "/apps", {
           method: "POST",
-          body: { name: `sandbox-app-${name}-${Date.now()}`, life_cycle: { delete_when_empty: true } }
+          body: { name: `sandbox-app-${name2}-${Date.now()}`, life_cycle: { delete_when_empty: true } }
         });
         let service;
         try {
           ({ service } = await api6(ctx, "/services", {
             method: "POST",
-            body: { app_id: app2.id, definition, life_cycle: { delete_after_create: Math.min(spec2.timeoutSec, 24 * 3600) } }
+            body: {
+              app_id: app2.id,
+              // A prepared environment starts from the filesystem snapshot of its build box; a
+              // FILESYSTEM snapshot still takes the definition, as the SDK sends it.
+              ...spec2.prepared ? { instance_snapshot_id: spec2.prepared.ref } : {},
+              definition,
+              life_cycle: { delete_after_create: Math.min(spec2.timeoutSec, 24 * 3600) }
+            }
           }));
         } catch (err) {
           await deleteApp(ctx, app2.id).catch(() => void 0);
@@ -13293,11 +17623,11 @@ var init_koyeb = __esm({
         const { exe: exe2 } = await connect(id2, ctx);
         checkExecutorError(await executorPost(exe2, "/write_file", { path, content: text5 }, ctx), path, "write_file");
       },
-      async getUrl(id2, port, ctx) {
-        if (!Number.isInteger(port) || port < 1 || port > 65535) throw new SandboxRouterError("invalid", `koyeb: port must be an integer between 1 and 65535, got ${port}`, "koyeb");
+      async getUrl(id2, port2, ctx) {
+        if (!Number.isInteger(port2) || port2 < 1 || port2 > 65535) throw new SandboxRouterError("invalid", `koyeb: port must be an integer between 1 and 65535, got ${port2}`, "koyeb");
         const { exe: exe2, deployment, appId } = await connect(id2, ctx);
         await executorPost(exe2, "/unbind_port", {}, ctx);
-        await executorPost(exe2, "/bind_port", { port: String(port) }, ctx);
+        await executorPost(exe2, "/bind_port", { port: String(port2) }, ctx);
         const a = address(deployment);
         if (!a) return `https://${await appDomain(ctx, appId)}`;
         const url6 = new URL(a.publicUrl.includes("://") ? a.publicUrl : `https://${a.publicUrl}`);
@@ -13307,13 +17637,51 @@ var init_koyeb = __esm({
       async kill(id2, ctx) {
         const service = await getService(ctx, id2);
         await deleteApp(ctx, service.app_id);
+      },
+      // Preparation: the SDK's `sandbox.snapshot(name)` (POST /v1/instance_snapshots {instance_id,
+      // name, type: FILESYSTEM} for the service's running instance), polled until AVAILABLE.
+      async snapshotForReuse(id2, name2, ctx) {
+        const q = new URLSearchParams({ service_id: id2, limit: "1" });
+        for (const st of ["HEALTHY", "STARTING", "ALLOCATING"]) q.append("statuses", st);
+        const instance2 = (await api6(ctx, `/instances?${q}`)).instances?.[0];
+        if (!instance2) throw new Error(`koyeb: no running instance for service ${id2}`);
+        const created = await api6(ctx, "/instance_snapshots", {
+          method: "POST",
+          body: { instance_id: instance2.id, name: name2, type: "INSTANCE_SNAPSHOT_TYPE_FILESYSTEM" }
+        });
+        let snap = created.instance_snapshot;
+        const deadline = Date.now() + SNAPSHOT_WAIT_SEC2 * 1e3;
+        while (!snap.status?.endsWith("AVAILABLE")) {
+          if (snap.status?.endsWith("ERROR")) throw new Error(`koyeb: snapshot ${name2} failed${snap.messages?.length ? `: ${snap.messages.join("; ")}` : ""}`);
+          if (Date.now() > deadline) throw new Error(`koyeb: snapshot ${name2} not available after ${SNAPSHOT_WAIT_SEC2} s (status ${snap.status})`);
+          await sleep(pollMs(ctx, 2e3));
+          snap = (await api6(ctx, `/instance_snapshots/${encodeURIComponent(snap.id)}`)).instance_snapshot;
+        }
+        return { ref: snap.id };
+      },
+      async deletePrepared(ref2, ctx) {
+        try {
+          await api6(ctx, `/instance_snapshots/${encodeURIComponent(ref2)}`, { method: "DELETE" });
+        } catch (err) {
+          if (!(err instanceof HttpError && err.status === 404)) throw err;
+        }
+      },
+      async listPrepared(prefix, ctx) {
+        const out2 = [];
+        for (let offset = 0; ; offset += 100) {
+          const q = new URLSearchParams({ limit: "100", offset: String(offset) });
+          for (const st of ["INSTANCE_SNAPSHOT_STATUS_CREATING", "INSTANCE_SNAPSHOT_STATUS_AVAILABLE", "INSTANCE_SNAPSHOT_STATUS_ERROR"]) q.append("statuses", st);
+          const page = await api6(ctx, `/instance_snapshots?${q}`);
+          for (const snap of page.instance_snapshots ?? []) if (snap.name?.startsWith(prefix)) out2.push({ ref: snap.id, name: snap.name });
+          if (!page.has_next) return out2;
+        }
       }
     });
   }
 });
 
 // ../src/providers/kubi.ts
-import { randomUUID as randomUUID13 } from "node:crypto";
+import { randomUUID as randomUUID14 } from "node:crypto";
 async function settle4(ctx, op) {
   const waitS = ctx.options["pollMs"] === void 0 ? 25 : 0;
   for (let i = 0; i < 300 && op.status !== "succeeded"; i++) {
@@ -13333,7 +17701,7 @@ var init_kubi = __esm({
     auth19 = (ctx) => ({ authorization: `Bearer ${ctx.env["KUBI_API_KEY"]}` });
     screen = (ctx, id2, path = "") => `${base21(ctx)}/screens/${encodeURIComponent(id2)}${path}`;
     gone7 = (err) => err instanceof HttpError && (err.status === 404 || err.status === 410);
-    key3 = (seed) => `sbr-${seed ?? randomUUID13()}`.slice(0, 255);
+    key3 = (seed) => `sbr-${seed ?? randomUUID14()}`.slice(0, 255);
     SIZE = { cpu: 4, memoryMiB: 8192 };
     ENV_FILE2 = "/home/user/.sbr-env";
     labels = (m4) => Object.fromEntries(
@@ -13461,10 +17829,10 @@ var init_kubi = __esm({
 });
 
 // ../src/providers/aws-sigv4.ts
-import { createHash as createHash7, createHmac } from "node:crypto";
-import { readFile as readFile5 } from "node:fs/promises";
-import { homedir as homedir2 } from "node:os";
-import { join as join5 } from "node:path";
+import { createHash as createHash10, createHmac } from "node:crypto";
+import { readFile as readFile7 } from "node:fs/promises";
+import { homedir as homedir3 } from "node:os";
+import { join as join7 } from "node:path";
 function canonicalPath(path) {
   const segments2 = [];
   for (const s2 of path.split("/")) {
@@ -13501,8 +17869,8 @@ function signV4(req, opts) {
   if (opts.credentials.sessionToken) out2["x-amz-security-token"] = opts.credentials.sessionToken;
   if (opts.signBody) out2["x-amz-content-sha256"] = payloadHash;
   const canonical = /* @__PURE__ */ new Map([["host", [req.host]]]);
-  for (const [name, value] of Object.entries(out2)) {
-    const key5 = name.toLowerCase();
+  for (const [name2, value] of Object.entries(out2)) {
+    const key5 = name2.toLowerCase();
     if (UNSIGNABLE.has(key5) || key5.startsWith("proxy-") || key5.startsWith("sec-")) continue;
     canonical.set(key5, [...canonical.get(key5) ?? [], value.replace(/\s+/g, " ").trim()]);
   }
@@ -13527,7 +17895,7 @@ function signV4(req, opts) {
 async function readIni(path) {
   let text5;
   try {
-    text5 = await readFile5(path, "utf8");
+    text5 = await readFile7(path, "utf8");
   } catch {
     return {};
   }
@@ -13547,14 +17915,14 @@ async function readIni(path) {
   return out2;
 }
 async function profileSettings(env) {
-  const name = env["AWS_PROFILE"] || "default";
-  const home = env["HOME"] || env["USERPROFILE"] || homedir2();
+  const name2 = env["AWS_PROFILE"] || "default";
+  const home = env["HOME"] || env["USERPROFILE"] || homedir3();
   const [config2, credentials] = await Promise.all([
-    readIni(env["AWS_CONFIG_FILE"] || join5(home, ".aws", "config")),
-    readIni(env["AWS_SHARED_CREDENTIALS_FILE"] || join5(home, ".aws", "credentials"))
+    readIni(env["AWS_CONFIG_FILE"] || join7(home, ".aws", "config")),
+    readIni(env["AWS_SHARED_CREDENTIALS_FILE"] || join7(home, ".aws", "credentials"))
   ]);
-  const fromConfig = name === "default" ? config2["default"] ?? config2["profile default"] : config2[`profile ${name}`];
-  return { name, settings: { ...fromConfig, ...credentials[name] }, config: { ...fromConfig } };
+  const fromConfig = name2 === "default" ? config2["default"] ?? config2["profile default"] : config2[`profile ${name2}`];
+  return { name: name2, settings: { ...fromConfig, ...credentials[name2] }, config: { ...fromConfig } };
 }
 async function awsCredentials(env) {
   const accessKeyId = env["AWS_ACCESS_KEY_ID"];
@@ -13562,14 +17930,14 @@ async function awsCredentials(env) {
   if (!env["AWS_PROFILE"] && accessKeyId && secretAccessKey) {
     return { accessKeyId, secretAccessKey, ...env["AWS_SESSION_TOKEN"] ? { sessionToken: env["AWS_SESSION_TOKEN"] } : {} };
   }
-  const { name, settings } = await profileSettings(env);
+  const { name: name2, settings } = await profileSettings(env);
   const needs = ["role_arn", "sso_session", "sso_start_url", "credential_process", "web_identity_token_file"].find((k) => settings[k]);
-  if (needs) return { missing: `AWS profile "${name}" uses ${needs}, which sandboxrouting does not resolve; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY` };
+  if (needs) return { missing: `AWS profile "${name2}" uses ${needs}, which sandboxrouting does not resolve; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY` };
   if (settings["aws_access_key_id"] && settings["aws_secret_access_key"]) {
     const token5 = settings["aws_session_token"];
     return { accessKeyId: settings["aws_access_key_id"], secretAccessKey: settings["aws_secret_access_key"], ...token5 ? { sessionToken: token5 } : {} };
   }
-  return { missing: `no AWS credentials: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or keys for profile "${name}" in ~/.aws/credentials` };
+  return { missing: `no AWS credentials: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or keys for profile "${name2}" in ~/.aws/credentials` };
 }
 async function awsRegion(env) {
   return env["AWS_REGION"] || env["AWS_DEFAULT_REGION"] || (await profileSettings(env)).config["region"] || void 0;
@@ -13579,7 +17947,7 @@ var init_aws_sigv4 = __esm({
   "../src/providers/aws-sigv4.ts"() {
     "use strict";
     UNSIGNABLE = /* @__PURE__ */ new Set(["authorization", "cache-control", "connection", "expect", "from", "keep-alive", "max-forwards", "pragma", "referer", "te", "trailer", "transfer-encoding", "upgrade", "user-agent", "x-amzn-trace-id"]);
-    sha256Hex = (data3) => createHash7("sha256").update(data3).digest("hex");
+    sha256Hex = (data3) => createHash10("sha256").update(data3).digest("hex");
     hmac = (key4, data3) => createHmac("sha256", key4).update(data3).digest();
     rfc3986 = (s2) => encodeURIComponent(s2).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
     amzDate = (d) => d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
@@ -13587,7 +17955,7 @@ var init_aws_sigv4 = __esm({
 });
 
 // ../src/providers/lambda-microvm.ts
-import { randomUUID as randomUUID14 } from "node:crypto";
+import { randomUUID as randomUUID15 } from "node:crypto";
 function endpointUrl(ctx, region4) {
   const configured = ctx.env["AWS_ENDPOINT_URL_LAMBDA_MICROVMS"] || ctx.env["AWS_ENDPOINT_URL"];
   if (configured) return configured;
@@ -13713,7 +18081,7 @@ var init_lambda_microvm = __esm({
             runHookPayload: JSON.stringify({ env: spec2.env }),
             maximumDurationInSeconds: Math.min(28800, Math.max(1, spec2.timeoutSec)),
             // An idempotency token: the SDK fills a random one when none is given.
-            clientToken: spec2.metadata["sandboxrouting.id"] ?? randomUUID14()
+            clientToken: spec2.metadata["sandboxrouting.id"] ?? randomUUID15()
           }
         });
         const id2 = String(vm2.microvmId);
@@ -13782,13 +18150,13 @@ function langsmithSize(cpu, memoryMiB) {
   const mib = Math.min(65536, vcpus * 6144, Math.max(vcpus * 2048, Math.ceil(memoryMiB)));
   return { vcpus, memBytes: mib * 1024 * 1024 };
 }
-async function plane(ctx, name) {
-  const held3 = planes.get(name);
+async function plane(ctx, name2) {
+  const held3 = planes.get(name2);
   if (held3) return held3;
-  const b = await httpJson(boxUrl(ctx, name), { headers: auth20(ctx) });
-  if (!b.dataplane_url) throw new Error(`langsmith sandbox ${name} has no dataplane_url`);
-  planes.set(name, b.dataplane_url.replace(/\/+$/, ""));
-  return planes.get(name);
+  const b = await httpJson(boxUrl(ctx, name2), { headers: auth20(ctx) });
+  if (!b.dataplane_url) throw new Error(`langsmith sandbox ${name2} has no dataplane_url`);
+  planes.set(name2, b.dataplane_url.replace(/\/+$/, ""));
+  return planes.get(name2);
 }
 var base22, auth20, boxUrl, minutes, planes, langsmithProvider;
 var init_langsmith = __esm({
@@ -13801,7 +18169,7 @@ var init_langsmith = __esm({
       "x-api-key": String(ctx.env["LANGSMITH_API_KEY"]),
       ...ctx.env["LANGSMITH_WORKSPACE_ID"] ? { "x-tenant-id": String(ctx.env["LANGSMITH_WORKSPACE_ID"]) } : {}
     });
-    boxUrl = (ctx, name, path = "") => `${base22(ctx)}/boxes/${encodeURIComponent(name)}${path}`;
+    boxUrl = (ctx, name2, path = "") => `${base22(ctx)}/boxes/${encodeURIComponent(name2)}${path}`;
     minutes = (sec) => Math.max(60, Math.ceil(sec / 60) * 60);
     planes = /* @__PURE__ */ new Map();
     langsmithProvider = defineProvider({
@@ -13827,7 +18195,7 @@ var init_langsmith = __esm({
       },
       async create(spec2, ctx) {
         const size = langsmithSize(spec2.cpu, spec2.memoryMiB);
-        const name = sbrName(spec2);
+        const name2 = sbrName(spec2);
         const template = spec2.nativeTemplate ?? ctx.options["snapshot"];
         const isId = template !== void 0 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(template);
         let b;
@@ -13835,7 +18203,7 @@ var init_langsmith = __esm({
           b = await httpJson(`${base22(ctx)}/boxes`, {
             headers: auth20(ctx),
             body: {
-              name,
+              name: name2,
               wait_for_ready: false,
               ...isId ? { snapshot_id: template } : template ? { snapshot: template } : {},
               vcpus: size.vcpus,
@@ -13848,26 +18216,26 @@ var init_langsmith = __esm({
             }
           });
         } catch (err) {
-          if (err instanceof HttpError && err.status === 409) b = await httpJson(boxUrl(ctx, name), { headers: auth20(ctx) });
+          if (err instanceof HttpError && err.status === 409) b = await httpJson(boxUrl(ctx, name2), { headers: auth20(ctx) });
           else throw err;
         }
         try {
           let status2 = b.status ?? "provisioning";
           for (let i = 0; i < 600 && status2 !== "ready"; i++) {
-            if (status2 === "failed" || status2 === "deleting" || status2 === "stopped") throw new Error(`langsmith sandbox ${name} is ${status2}${b.status_message ? `: ${b.status_message}` : ""}`);
+            if (status2 === "failed" || status2 === "deleting" || status2 === "stopped") throw new Error(`langsmith sandbox ${name2} is ${status2}${b.status_message ? `: ${b.status_message}` : ""}`);
             await sleep(pollMs(ctx, 1e3));
-            const cur = await httpJson(boxUrl(ctx, name, "/status"), { headers: auth20(ctx) });
+            const cur = await httpJson(boxUrl(ctx, name2, "/status"), { headers: auth20(ctx) });
             status2 = cur.status ?? "provisioning";
             b = { ...b, status: cur.status, status_message: cur.status_message };
           }
-          if (status2 !== "ready") throw new Error(`langsmith sandbox ${name} did not become ready`);
-          if (b.dataplane_url) planes.set(name, b.dataplane_url.replace(/\/+$/, ""));
-          else await plane(ctx, name);
+          if (status2 !== "ready") throw new Error(`langsmith sandbox ${name2} did not become ready`);
+          if (b.dataplane_url) planes.set(name2, b.dataplane_url.replace(/\/+$/, ""));
+          else await plane(ctx, name2);
         } catch (err) {
-          await this.kill(name, ctx).catch(() => void 0);
+          await this.kill(name2, ctx).catch(() => void 0);
           throw err;
         }
-        return { providerSandboxId: name, cpu: b.vcpus ?? size.vcpus, memoryMiB: Math.round((b.mem_bytes ?? size.memBytes) / (1024 * 1024)) };
+        return { providerSandboxId: name2, cpu: b.vcpus ?? size.vcpus, memoryMiB: Math.round((b.mem_bytes ?? size.memBytes) / (1024 * 1024)) };
       },
       async exec(id2, command, o, ctx) {
         const timeout = Math.max(1, Math.ceil(o.timeoutSec ?? 3600));
@@ -13930,6 +18298,10 @@ var init_langsmith = __esm({
 function lizardSize(cpu, memoryMiB) {
   return SIZES5.find((s2) => s2.cpu >= cpu && s2.memoryMiB >= memoryMiB) ?? SIZES5[SIZES5.length - 1];
 }
+function lizardNetwork(n) {
+  if (n.mode === "limited") return { internetAccess: false, allowedHosts: cidrs(n.allow, { v4: true }) };
+  return { internetAccess: false };
+}
 async function settle5(ctx, id2, want) {
   for (let i = 0; i < 300; i++) {
     const info = await httpJson(box10(ctx, id2), { headers: auth21(ctx) });
@@ -13946,6 +18318,7 @@ var init_lizard = __esm({
     "use strict";
     init_util2();
     init_rest_helpers();
+    init_egress2();
     base23 = (ctx) => String(ctx.env["LIZARD_API_URL"] ?? "https://lizard.build").replace(/\/+$/, "");
     auth21 = (ctx) => ({ authorization: `Bearer ${ctx.env["LIZARD_API_KEY"]}` });
     box10 = (ctx, id2, path = "") => `${base23(ctx)}/api/sandboxes/${encodeURIComponent(id2)}${path}`;
@@ -13977,7 +18350,20 @@ var init_lizard = __esm({
         },
         // $0.0081 per vCPU-hour with its 2 GB included.
         pricing: { vcpuSecondUsd: 81e-4 / 3600, gibSecondUsd: 0, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://lizard.build/pricing" },
-        surfaces: { rest: "https://lizard.build/api", sdk: ["@lizard-build/sdk (npm)", "lizard-sdk (PyPI)"], cli: "lizard", mcp: "Lizard MCP" }
+        surfaces: { rest: "https://lizard.build/api", sdk: ["@lizard-build/sdk (npm)", "lizard-sdk (PyPI)"], cli: "lizard", mcp: "Lizard MCP" },
+        // internetAccess:false with up to 50 allowedHosts (IPv4 addresses and CIDRs on every port), set
+        // at create for the sandbox's whole life; DNS stays closed with addresses only. Not with a
+        // snapshot or volume create. Names: see lizardNetwork.
+        egress: {
+          control: "allowlist",
+          match: ["ip", "cidr4"],
+          maxEntries: 50,
+          setAt: "create",
+          dnsWithAllowlist: "blocked",
+          enforced: "outside",
+          source: "https://www.npmjs.com/package/@lizard-build/sdk/v/1.0.28 (dist/index.d.ts SandboxOpts.internetAccess/allowedHosts)",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const size = lizardSize(spec2.cpu, spec2.memoryMiB);
@@ -13990,7 +18376,8 @@ var init_lizard = __esm({
             timeoutMs: Math.max(1e3, Math.ceil(spec2.timeoutSec * 1e3)),
             envs: spec2.env,
             metadata: spec2.metadata,
-            region: spec2.region
+            region: spec2.region,
+            ...spec2.compiledNetwork && spec2.compiledNetwork.mode !== "open" ? lizardNetwork(spec2.compiledNetwork) : {}
           },
           timeoutMs: 18e4
         });
@@ -14140,8 +18527,8 @@ var init_maritime = __esm({
         const entries = Array.isArray(r) ? r : r.entries ?? r.data ?? [];
         return entries.map((e) => ({ name: e.path.replace(/\/+$/, "").split("/").pop() ?? e.path, path: e.path, isDir: e.type === "dir", size: e.sizeBytes }));
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box11(ctx, id2, "/urls"), { headers: auth22(ctx), body: { port, token: false } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box11(ctx, id2, "/urls"), { headers: auth22(ctx), body: { port: port2, token: false } })).url;
       },
       async kill(id2, ctx) {
         planes2.drop(`${base24(ctx)}|${id2}`);
@@ -14163,7 +18550,7 @@ var init_maritime = __esm({
 });
 
 // ../src/providers/miosa.ts
-import { randomUUID as randomUUID15 } from "node:crypto";
+import { randomUUID as randomUUID16 } from "node:crypto";
 function miosaSize(cpu, memoryMiB) {
   return SIZES6.find((s2) => s2.cpu >= cpu && s2.memoryMiB >= memoryMiB) ?? SIZES6[SIZES6.length - 1];
 }
@@ -14211,7 +18598,7 @@ var init_miosa = __esm({
         const size = miosaSize(spec2.cpu, spec2.memoryMiB);
         let s2 = unwrap(
           await httpJson(`${base25(ctx)}/sandboxes`, {
-            headers: { ...auth23(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID15() },
+            headers: { ...auth23(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID16() },
             body: {
               template_id: spec2.nativeTemplate,
               size: size.size,
@@ -14249,8 +18636,8 @@ var init_miosa = __esm({
         if (r.stderr) o.onStderr?.(r.stderr);
         return { stdout: r.stdout ?? "", stderr: r.stderr ?? "", exitCode: r.timed_out ? 124 : r.exit_code ?? 0 };
       },
-      async getUrl(id2, port, ctx) {
-        const r = unwrap(await httpJson(box12(ctx, id2, "/expose"), { headers: auth23(ctx), body: { port } }));
+      async getUrl(id2, port2, ctx) {
+        const r = unwrap(await httpJson(box12(ctx, id2, "/expose"), { headers: auth23(ctx), body: { port: port2 } }));
         return r.url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
@@ -14294,11 +18681,17 @@ async function get5(id2, ctx) {
   cache2.set(id2, sbx2);
   return sbx2;
 }
+function modalNetwork(n) {
+  if (n.mode === "none") return { blockNetwork: true };
+  if (n.mode === "open") return {};
+  return { outboundDomainAllowlist: hostNames(n.allow), outboundCidrAllowlist: cidrs(n.allow, { v4: true }) };
+}
 var client, cache2, appName, modalProvider;
 var init_modal = __esm({
   "../src/providers/modal.ts"() {
     "use strict";
     init_util2();
+    init_egress2();
     cache2 = /* @__PURE__ */ new Map();
     appName = (ctx) => String(ctx.options["app"] ?? "sandboxrouting");
     modalProvider = defineProvider({
@@ -14327,12 +18720,27 @@ var init_modal = __esm({
           defaultMemoryMiB: 2048,
           source: "https://modal.com/pricing"
         },
-        surfaces: { sdk: ["modal (npm)", "modal (PyPI)"], cli: "modal" }
+        surfaces: { sdk: ["modal (npm)", "modal (PyPI)"], cli: "modal" },
+        prepareVersion: "1",
+        // blockNetwork / outboundDomainAllowlist / outboundCidrAllowlist on create (modal 0.11), and
+        // Sandbox.updateNetworkPolicy on a running one. The domain list has no ports; enforced outside
+        // the gVisor sandbox.
+        egress: {
+          control: "allowlist",
+          match: ["host", "ip", "cidr4"],
+          setAt: "create",
+          // setNetwork can't read the policy back: the API only accepts it.
+          liveUpdate: "unconfirmed",
+          enforced: "outside",
+          refused: { wildcard: "modal's *. domain wildcards aren't documented to exclude the apex" },
+          source: "https://modal.com/docs/guide/sandbox-networking (npm modal 0.11.1 SandboxCreateParams, SandboxUpdateNetworkPolicyParams)",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const m4 = await modal(ctx);
         const app2 = await m4.apps.fromName(appName(ctx), { createIfMissing: true });
-        const image = spec2.nativeTemplate ? await m4.images.fromName(spec2.nativeTemplate) : m4.images.fromRegistry(spec2.image ?? String(ctx.options["image"] ?? "python:3.12-slim"));
+        const image = spec2.prepared ? await m4.images.fromId(spec2.prepared.ref) : spec2.nativeTemplate ? await m4.images.fromName(spec2.nativeTemplate) : m4.images.fromRegistry(spec2.image ?? String(ctx.options["image"] ?? "python:3.12-slim"));
         const ports = ctx.options["ports"] ?? [];
         const sbx2 = await m4.sandboxes.create(app2, image, {
           cpu: spec2.cpu / 2,
@@ -14341,7 +18749,8 @@ var init_modal = __esm({
           timeoutMs: spec2.timeoutSec * 1e3,
           env: spec2.env,
           encryptedPorts: ports.length ? ports : void 0,
-          regions: spec2.region ? [spec2.region] : void 0
+          regions: spec2.region ? [spec2.region] : void 0,
+          ...spec2.compiledNetwork ? modalNetwork(spec2.compiledNetwork) : {}
         });
         await sbx2.setTags(spec2.metadata).catch(() => void 0);
         cache2.set(sbx2.sandboxId, sbx2);
@@ -14370,11 +18779,16 @@ var init_modal = __esm({
         const items = await (await get5(id2, ctx)).filesystem.listFiles(path);
         return items.map((f) => ({ name: f.name, path: f.path, isDir: f.type === "directory", size: f.size }));
       },
-      async getUrl(id2, port, ctx) {
+      async getUrl(id2, port2, ctx) {
         const tunnels = await (await get5(id2, ctx)).tunnels();
-        const t = tunnels[port];
-        if (!t) throw new Error(`port ${port} is not exposed; set providers.modal.options.ports`);
+        const t = tunnels[port2];
+        if (!t) throw new Error(`port ${port2} is not exposed; set providers.modal.options.ports`);
         return t.url;
+      },
+      async setNetwork(id2, n, ctx) {
+        if (n.mode === "open") throw new Error("modal can't reopen a sandbox's network exactly");
+        const m4 = modalNetwork(n);
+        await (await get5(id2, ctx)).updateNetworkPolicy({ outboundDomainAllowlist: m4.outboundDomainAllowlist ?? [], outboundCidrAllowlist: m4.outboundCidrAllowlist ?? [] });
       },
       async kill(id2, ctx) {
         const sbx2 = await get5(id2, ctx);
@@ -14385,6 +18799,22 @@ var init_modal = __esm({
         const ids = [];
         for await (const s2 of (await modal(ctx)).sandboxes.list()) ids.push(s2.sandboxId);
         return ids;
+      },
+      // Preparation: `sandbox.snapshotFilesystem({ttlMs})` makes an Image of the box's filesystem,
+      // started from by id. Images can't be listed by name, so there is no listPrepared: each lives
+      // `ttlMs` (default 30 days, `options.preparedTtlMs`), which is how one a crash left behind goes,
+      // and the router rebuilds one that expired.
+      async snapshotForReuse(id2, _name, ctx) {
+        const ttlMs = Number(ctx.options["preparedTtlMs"] ?? 30 * 864e5);
+        const image = await (await get5(id2, ctx)).snapshotFilesystem({ timeoutMs: 6e5, ttlMs });
+        return { ref: image.imageId, expiresAt: new Date(Date.now() + ttlMs).toISOString() };
+      },
+      async deletePrepared(ref2, ctx) {
+        try {
+          await (await modal(ctx)).images.delete(ref2);
+        } catch (err) {
+          if (!/not.?found/i.test(String(err?.message ?? err))) throw err;
+        }
       }
     });
   }
@@ -14403,8 +18833,8 @@ async function untilReady(ctx, inst2) {
   return inst2;
 }
 function timedOut(err, timeoutSec) {
-  const name = err?.name;
-  if (name !== "TimeoutError" && name !== "AbortError") return err;
+  const name2 = err?.name;
+  if (name2 !== "TimeoutError" && name2 !== "AbortError") return err;
   return new Error(`Command execution timed out after ${timeoutSec ? `${timeoutSec} ${timeoutSec === 1 ? "second" : "seconds"}` : "24 hours"}`, { cause: err });
 }
 async function execStreaming(ctx, id2, command, timeoutMs, onStdout, onStderr) {
@@ -14452,7 +18882,7 @@ async function execStreaming(ctx, id2, command, timeoutMs, onStdout, onStderr) {
   line(buf + decoder.decode());
   return { stdout: out2.join(""), stderr: err.join(""), exitCode };
 }
-var API_MS, EXEC_MS, apiUrl2, headers5, box13, getInstance, snapshots, morphProvider;
+var API_MS, EXEC_MS, apiUrl2, headers5, box13, getInstance, PREPARED_KEY, snapshots, morphProvider;
 var init_morph = __esm({
   "../src/providers/morph.ts"() {
     "use strict";
@@ -14464,10 +18894,13 @@ var init_morph = __esm({
     headers5 = (ctx) => ({ Authorization: `Bearer ${ctx.env["MORPH_API_KEY"] ?? ""}`, Accept: "application/json" });
     box13 = (id2, path = "") => `/instance/${encodeURIComponent(id2)}${path}`;
     getInstance = (ctx, id2) => api7(ctx, box13(id2));
+    PREPARED_KEY = "sandboxrouting.prepared";
     snapshots = /* @__PURE__ */ new Map();
     morphProvider = defineProvider({
       info: {
         id: "morph",
+        // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+        envAtCreate: false,
         name: "Morph Cloud",
         homepage: "https://cloud.morph.so",
         env: ["MORPH_API_KEY"],
@@ -14482,10 +18915,11 @@ var init_morph = __esm({
         },
         // $0.05 per MCU; an MCU is 1 vCPU-hour or 4 GB-hours, billed as the larger of the two.
         pricing: { vcpuSecondUsd: 0.05 / 3600, gibSecondUsd: 0, defaultCpu: 1, defaultMemoryMiB: 4096, source: "https://cloud.morph.so/docs/documentation/setup/plans" },
-        surfaces: { rest: "https://cloud.morph.so/api", sdk: ["morphcloud (npm)", "morphcloud (PyPI)"], cli: "morphcloud" }
+        surfaces: { rest: "https://cloud.morph.so/api", sdk: ["morphcloud (npm)", "morphcloud (PyPI)"], cli: "morphcloud" },
+        prepareVersion: "1"
       },
       async create(spec2, ctx) {
-        let snapshotId = spec2.nativeTemplate;
+        let snapshotId = spec2.prepared?.ref ?? spec2.nativeTemplate;
         if (!snapshotId) {
           const vcpus = Math.max(1, Math.round(spec2.cpu));
           const memory = Math.max(1024, spec2.memoryMiB);
@@ -14533,10 +18967,10 @@ var init_morph = __esm({
           throw timedOut(err, o.timeoutSec);
         }
       },
-      async getUrl(id2, port, ctx) {
-        const name = `p${port}`;
-        await api7(ctx, box13(id2, "/http"), { method: "POST", body: { name, port } });
-        const service = (await getInstance(ctx, id2)).networking?.http_services?.find((s2) => s2.name === name);
+      async getUrl(id2, port2, ctx) {
+        const name2 = `p${port2}`;
+        await api7(ctx, box13(id2, "/http"), { method: "POST", body: { name: name2, port: port2 } });
+        const service = (await getInstance(ctx, id2)).networking?.http_services?.find((s2) => s2.name === name2);
         if (!service) throw new Error("morph: failed to expose HTTP service");
         return service.url;
       },
@@ -14555,6 +18989,32 @@ var init_morph = __esm({
       async listAlive(ctx) {
         const res = await api7(ctx, "/instance");
         return res.data.filter((i) => String(i.status).toLowerCase() !== "stopped").map((i) => i.id);
+      },
+      // Preparation: the SDK's `instance.snapshot({digest, metadata})` (POST
+      // /instance/{id}/snapshot?digest=…, body {metadata}); the snapshot's id boots later instances.
+      // The artifact's name rides in metadata, so the base snapshots this adapter makes per size
+      // (digest `sbr-<image>:…`) are never listed as preparation. The SDK does not wait on a
+      // snapshot it takes, so neither does this.
+      async snapshotForReuse(id2, name2, ctx) {
+        const snap = await api7(ctx, `${box13(id2, "/snapshot")}?${new URLSearchParams({ digest: name2 })}`, {
+          method: "POST",
+          body: { metadata: { [PREPARED_KEY]: name2 } }
+        });
+        return { ref: snap.id };
+      },
+      async deletePrepared(ref2, ctx) {
+        try {
+          await api7(ctx, `/snapshot/${encodeURIComponent(ref2)}`, { method: "DELETE" });
+        } catch (err) {
+          if (!(err instanceof HttpError && err.status === 404)) throw err;
+        }
+      },
+      async listPrepared(prefix, ctx) {
+        const res = await api7(ctx, "/snapshot");
+        return res.data.flatMap((s2) => {
+          const name2 = s2.metadata?.[PREPARED_KEY];
+          return name2?.startsWith(prefix) ? [{ ref: s2.id, name: name2 }] : [];
+        });
       }
     });
   }
@@ -14663,8 +19123,8 @@ var init_mosaic = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return (r.entries ?? []).map((e) => ({ name: e.name, path: `${dir}${e.name}`, isDir: e.kind === "directory", size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box14(ctx, id2, "/previews"), { headers: auth24(ctx), body: { port, expires_in_seconds: 86400, require_auth: false } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box14(ctx, id2, "/previews"), { headers: auth24(ctx), body: { port: port2, expires_in_seconds: 86400, require_auth: false } })).url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         await http(box14(ctx, id2, "/timeout"), { headers: auth24(ctx), body: { ttl_seconds: Math.max(1, Math.ceil(timeoutSec)) } });
@@ -14773,9 +19233,9 @@ var init_munito = __esm({
       async writeFile(id2, path, data3, ctx) {
         await http(`${box15(ctx, id2, "/files/content")}?path=${encodeURIComponent(path)}`, { method: "PUT", headers: { ...auth25(ctx), "content-type": "application/octet-stream" }, raw: data3 });
       },
-      async getUrl(id2, port, ctx) {
-        await http(box15(ctx, id2, `/ports/${port}`), { method: "PUT", headers: auth25(ctx), body: { public: true } });
-        return (await httpJson(box15(ctx, id2, `/ports/${port}`), { headers: auth25(ctx) })).url;
+      async getUrl(id2, port2, ctx) {
+        await http(box15(ctx, id2, `/ports/${port2}`), { method: "PUT", headers: auth25(ctx), body: { public: true } });
+        return (await httpJson(box15(ctx, id2, `/ports/${port2}`), { headers: auth25(ctx) })).url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         await http(box15(ctx, id2, "/timeout"), { headers: auth25(ctx), body: { timeout: Math.min(MAX_TIMEOUT_SEC, Math.max(10, Math.ceil(timeoutSec))) } });
@@ -14794,9 +19254,9 @@ var init_munito = __esm({
 });
 
 // ../src/providers/namespace.ts
-import { access as access2, readFile as readFile6 } from "node:fs/promises";
-import { homedir as homedir3, platform } from "node:os";
-import { dirname as dirname3, join as join6 } from "node:path";
+import { access as access2, readFile as readFile8 } from "node:fs/promises";
+import { homedir as homedir4, platform } from "node:os";
+import { dirname as dirname4, join as join8 } from "node:path";
 function claims2(token5) {
   const payload = token5.replace(/^(st_|nsct_|nscw_|oidc_|cognito_)/, "").split(".");
   if (payload.length !== 3) return {};
@@ -14811,15 +19271,15 @@ async function tokenFile(ctx) {
   const workload = "/var/run/nsc/token.json";
   if (await access2(workload).then(() => true, () => false)) return workload;
   const os = platform();
-  const config2 = os === "darwin" ? join6(homedir3(), "Library/Application Support") : os === "win32" ? ctx.env["APPDATA"] || join6(homedir3(), "AppData/Roaming") : ctx.env["XDG_CONFIG_HOME"] || join6(homedir3(), ".config");
-  return join6(config2, "ns/token.json");
+  const config2 = os === "darwin" ? join8(homedir4(), "Library/Application Support") : os === "win32" ? ctx.env["APPDATA"] || join8(homedir4(), "AppData/Roaming") : ctx.env["XDG_CONFIG_HOME"] || join8(homedir4(), ".config");
+  return join8(config2, "ns/token.json");
 }
 async function tokenFromFile(ctx, path) {
   const hit = fromFiles.get(path);
   if (hit && fresh(hit)) return hit;
   let file2;
   try {
-    file2 = JSON.parse(await readFile6(path, "utf8"));
+    file2 = JSON.parse(await readFile8(path, "utf8"));
   } catch (err) {
     if (err.code === "ENOENT") {
       throw new SandboxRouterError("auth", "namespace: you are not logged in to Namespace; set NSC_TOKEN or run `nsc login`", "namespace", { cause: err });
@@ -14829,7 +19289,7 @@ async function tokenFromFile(ctx, path) {
   let token5;
   if (file2.session_token) {
     const session4 = file2.session_token;
-    const cached4 = await readFile6(join6(dirname3(path), "token.cache"), "utf8").catch(() => "");
+    const cached4 = await readFile8(join8(dirname4(path), "token.cache"), "utf8").catch(() => "");
     const c = claims2(cached4);
     if (c.tenant_id && c.tenant_id === claims2(session4).tenant_id && (c.exp ?? 0) * 1e3 > Date.now() + MIN_VALIDITY_MS) token5 = cached4;
     else {
@@ -14872,7 +19332,7 @@ var init_namespace = __esm({
     fromFiles = /* @__PURE__ */ new Map();
     bearer = async (ctx) => ctx.env["NSC_TOKEN"] || tokenFromFile(ctx, await tokenFile(ctx));
     deadlineIn = (sec) => new Date((Math.floor(Date.now() / 1e3) + sec) * 1e3).toISOString().replace(".000Z", "Z");
-    pairs = (m4) => Object.entries(m4).map(([name, value]) => ({ name, value }));
+    pairs = (m4) => Object.entries(m4).map(([name2, value]) => ({ name: name2, value }));
     text2 = (b643) => b643 ? Buffer.from(b643, "base64").toString("utf8") : "";
     namespaceProvider = defineProvider({
       info: {
@@ -14944,7 +19404,7 @@ var init_namespace = __esm({
 });
 
 // ../src/providers/sprites.ts
-import { createHash as createHash8 } from "node:crypto";
+import { createHash as createHash11 } from "node:crypto";
 async function decodeExecFrames(chunks) {
   const out2 = [];
   const err = [];
@@ -14974,14 +19434,20 @@ async function decodeExecFrames(chunks) {
   if (exitCode < 0) throw new Error("sprites exec: no exit frame");
   return { stdout: Buffer.concat(out2), stderr: Buffer.concat(err), exitCode };
 }
+function spritesNetworkPolicy(n) {
+  if (n.mode === "open") return { rules: [{ domain: "*", action: "allow" }] };
+  const allow = n.mode === "limited" ? hostNames(n.allow).map((domain) => ({ domain, action: "allow" })) : [];
+  return { rules: [...allow, { domain: "*", action: "deny" }] };
+}
 var base28, auth26, sprite, STDOUT, STDERR, EXIT, spritesProvider;
 var init_sprites = __esm({
   "../src/providers/sprites.ts"() {
     "use strict";
     init_util2();
+    init_egress2();
     base28 = (ctx) => String(ctx.env["SPRITES_BASE_URL"] ?? "https://api.sprites.dev").replace(/\/+$/, "");
     auth26 = (ctx) => ({ authorization: `Bearer ${ctx.env["SPRITES_TOKEN"]}` });
-    sprite = (ctx, name, path = "") => `${base28(ctx)}/v1/sprites/${encodeURIComponent(name)}${path}`;
+    sprite = (ctx, name2, path = "") => `${base28(ctx)}/v1/sprites/${encodeURIComponent(name2)}${path}`;
     STDOUT = 1;
     STDERR = 2;
     EXIT = 3;
@@ -15005,16 +19471,29 @@ var init_sprites = __esm({
         // CPU time and memory billed as used (memory here at its provisioned ceiling); warm and
         // cold Sprites are not billed for compute.
         pricing: { vcpuSecondUsd: 0.0385 / 3600, gibSecondUsd: 0.021875 / 3600, defaultCpu: 1, defaultMemoryMiB: 1024, billing: "active-cpu", source: "https://fly.io/sprites/" },
-        surfaces: { rest: "https://api.sprites.dev/v1", sdk: ["@fly/sprites (npm, Node 24+)", "sprites-py"], cli: "sprite" }
+        surfaces: { rest: "https://api.sprites.dev/v1", sdk: ["@fly/sprites (npm, Node 24+)", "sprites-py"], cli: "sprite" },
+        // A DNS-based domain policy, set by its own call after create: raw IPs are blocked unless
+        // resolved from an allowed name, and private addresses always.
+        egress: {
+          control: "allowlist",
+          match: ["host"],
+          setAt: "after-create",
+          liveUpdate: true,
+          dnsWithAllowlist: "filtered",
+          enforced: "outside",
+          blocksPrivate: true,
+          source: "https://docs.sprites.dev/concepts/networking/",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
-        const name = `sbr-${createHash8("sha256").update(spec2.metadata["sandboxrouting.id"] ?? String(Date.now())).digest("hex").slice(0, 16)}`;
+        const name2 = `sbr-${createHash11("sha256").update(spec2.metadata["sandboxrouting.id"] ?? String(Date.now())).digest("hex").slice(0, 16)}`;
         await http(`${base28(ctx)}/v1/sprites`, {
           headers: auth26(ctx),
-          body: { name, environment: spec2.env, labels: spec2.metadata, wait_for_capacity: true },
+          body: { name: name2, environment: spec2.env, labels: spec2.metadata, wait_for_capacity: true },
           timeoutMs: 12e4
         });
-        return { providerSandboxId: name };
+        return { providerSandboxId: name2 };
       },
       async exec(id2, command, o, ctx) {
         const url6 = new URL(sprite(ctx, id2, "/exec"));
@@ -15057,6 +19536,13 @@ var init_sprites = __esm({
         const info = await httpJson(sprite(ctx, id2), { headers: auth26(ctx) });
         return info.url ?? `https://${id2}.sprites.dev`;
       },
+      async setNetwork(id2, network, ctx) {
+        const want = spritesNetworkPolicy(network);
+        await http(sprite(ctx, id2, "/policy/network"), { method: "POST", headers: auth26(ctx), body: want, timeoutMs: 3e4 });
+        const got = await httpJson(sprite(ctx, id2, "/policy/network"), { headers: auth26(ctx), timeoutMs: 3e4 });
+        const norm = (rules = []) => JSON.stringify(rules.map((r) => ({ domain: r.domain, action: r.action, include: r.include })));
+        if (norm(got.rules) !== norm(want.rules)) throw new Error(`sprite ${id2} didn't take the network policy`);
+      },
       async kill(id2, ctx) {
         await http(sprite(ctx, id2), { method: "DELETE", headers: auth26(ctx) });
       },
@@ -15086,7 +19572,7 @@ var init_nanite = __esm({
     init_sprites();
     base29 = (ctx) => String(ctx.env["NANITE_API_URL"] ?? "https://api.nanite.run").replace(/\/+$/, "");
     auth27 = (ctx) => ({ authorization: `Bearer ${ctx.env["NANITE_API_KEY"]}` });
-    box16 = (ctx, name, path = "") => `${base29(ctx)}/v1/sandboxes/${encodeURIComponent(name)}${path}`;
+    box16 = (ctx, name2, path = "") => `${base29(ctx)}/v1/sandboxes/${encodeURIComponent(name2)}${path}`;
     naniteProvider = defineProvider({
       info: {
         id: "nanite",
@@ -15108,9 +19594,9 @@ var init_nanite = __esm({
         surfaces: { rest: "https://api.nanite.run/v1" }
       },
       async create(spec2, ctx) {
-        const name = sbrName(spec2);
-        await http(`${base29(ctx)}/v1/sandboxes`, { headers: auth27(ctx), body: { name, env: spec2.env }, timeoutMs: 12e4 });
-        return { providerSandboxId: name, cpu: 4, memoryMiB: 8192 };
+        const name2 = sbrName(spec2);
+        await http(`${base29(ctx)}/v1/sandboxes`, { headers: auth27(ctx), body: { name: name2, env: spec2.env }, timeoutMs: 12e4 });
+        return { providerSandboxId: name2, cpu: 4, memoryMiB: 8192 };
       },
       async exec(id2, command, o, ctx) {
         const url6 = new URL(box16(ctx, id2, "/exec"));
@@ -15144,8 +19630,8 @@ var init_nanite = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return (r.entries ?? []).map((e) => ({ name: e.name, path: e.path ?? `${dir}${e.name}`, isDir: e.isDir ?? e.type === "directory", size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
-        if (port !== 8080) throw new Error("nanite's preview URL only serves port 8080");
+      async getUrl(id2, port2, ctx) {
+        if (port2 !== 8080) throw new Error("nanite's preview URL only serves port 8080");
         const r = await httpJson(box16(ctx, id2), { method: "PUT", headers: auth27(ctx), body: { url_settings: { auth: "public" } } });
         const url6 = r?.url ?? (await httpJson(box16(ctx, id2), { headers: auth27(ctx) })).url;
         if (!url6) throw new Error(`nanite sandbox ${id2} has no preview URL`);
@@ -15179,7 +19665,7 @@ var init_nanite = __esm({
 });
 
 // ../src/providers/nodus.ts
-import { randomUUID as randomUUID16 } from "node:crypto";
+import { randomUUID as randomUUID17 } from "node:crypto";
 async function output2(ctx, process3, stream) {
   const parts = [];
   let after2 = 0;
@@ -15210,7 +19696,7 @@ var init_nodus = __esm({
     base30 = (ctx) => String(ctx.env["NODUS_API_URL"] ?? "https://api.nodus-compute.ai").replace(/\/+$/, "");
     auth28 = (ctx) => ({ authorization: `Bearer ${ctx.env["NODUS_API_KEY"]}` });
     ns2 = (ctx) => `${base30(ctx)}/apis/nodus.dev/v1/namespaces/${encodeURIComponent(String(ctx.env["NODUS_PROJECT"]))}`;
-    box17 = (ctx, name, path = "") => `${ns2(ctx)}/sandboxes/${encodeURIComponent(name)}${path}`;
+    box17 = (ctx, name2, path = "") => `${ns2(ctx)}/sandboxes/${encodeURIComponent(name2)}${path}`;
     MAX_LIFETIME_SEC3 = 720 * 3600;
     EXEC_LIMIT_SEC10 = 24 * 3600;
     nodusProvider = defineProvider({
@@ -15234,14 +19720,14 @@ var init_nodus = __esm({
         surfaces: { rest: "https://api.nodus-compute.ai/apis/nodus.dev/v1", sdk: ["nodus-compute (PyPI)"], cli: "nodus", mcp: "https://api-next.nodus-compute.ai/mcp" }
       },
       async create(spec2, ctx) {
-        const name = sbrName(spec2);
-        const ports = (ctx.options["ports"] ?? []).map((port) => ({ port, public: true }));
+        const name2 = sbrName(spec2);
+        const ports = (ctx.options["ports"] ?? []).map((port2) => ({ port: port2, public: true }));
         await http(`${ns2(ctx)}/sandboxes`, {
           headers: auth28(ctx),
           body: {
             apiVersion: "nodus.dev/v1",
             kind: "Sandbox",
-            metadata: { name, labels: { "sandboxrouting.id": spec2.metadata["sandboxrouting.id"] ?? name } },
+            metadata: { name: name2, labels: { "sandboxrouting.id": spec2.metadata["sandboxrouting.id"] ?? name2 } },
             spec: {
               image: spec2.image ?? spec2.nativeTemplate ?? String(ctx.options["image"] ?? "nodus/agent-tools"),
               resources: { cpu: String(spec2.cpu), memory: `${spec2.memoryMiB}Mi` },
@@ -15257,15 +19743,15 @@ var init_nodus = __esm({
         });
         try {
           for (let i = 0; i < 600; i++) {
-            const cur = await httpJson(box17(ctx, name), { headers: auth28(ctx) });
+            const cur = await httpJson(box17(ctx, name2), { headers: auth28(ctx) });
             const phase = cur.status?.phase;
-            if (phase === "Running") return { providerSandboxId: name };
-            if (phase === "Failed" || phase === "Terminating") throw new Error(`nodus sandbox ${name} is ${phase}`);
+            if (phase === "Running") return { providerSandboxId: name2 };
+            if (phase === "Failed" || phase === "Terminating") throw new Error(`nodus sandbox ${name2} is ${phase}`);
             await sleep(pollMs(ctx, 1e3));
           }
-          throw new Error(`nodus sandbox ${name} did not start`);
+          throw new Error(`nodus sandbox ${name2} did not start`);
         } catch (err) {
-          await http(box17(ctx, name), { method: "DELETE", headers: auth28(ctx) }).catch(() => void 0);
+          await http(box17(ctx, name2), { method: "DELETE", headers: auth28(ctx) }).catch(() => void 0);
           throw err;
         }
       },
@@ -15278,12 +19764,12 @@ var init_nodus = __esm({
             command: ["/bin/sh", "-c", command],
             tty: false,
             stdin: false,
-            env: Object.entries(o.env ?? {}).map(([name2, value]) => ({ name: name2, value })),
+            env: Object.entries(o.env ?? {}).map(([name3, value]) => ({ name: name3, value })),
             workingDir: o.cwd,
             timeout: `${limit}s`
           }
         };
-        const key4 = randomUUID16();
+        const key4 = randomUUID17();
         let proc;
         for (let attempt = 0; !proc; attempt++) {
           try {
@@ -15293,15 +19779,15 @@ var init_nodus = __esm({
             await sleep(pollMs(ctx, 2e3));
           }
         }
-        const name = proc.metadata.name;
+        const name2 = proc.metadata.name;
         const ended = (p) => ["Succeeded", "Failed", "Cancelled"].includes(p.status?.phase ?? "");
         const wait = ctx.options["pollMs"] === void 0 ? "30s" : "0s";
         const deadline = Date.now() + (limit + 60) * 1e3;
         while (!ended(proc) && Date.now() < deadline) {
           if (wait === "0s") await sleep(pollMs(ctx, 1e3));
-          proc = await httpJson(`${ns2(ctx)}/processes/${encodeURIComponent(name)}?wait=${wait}`, { headers: auth28(ctx), timeoutMs: 6e4 });
+          proc = await httpJson(`${ns2(ctx)}/processes/${encodeURIComponent(name2)}?wait=${wait}`, { headers: auth28(ctx), timeoutMs: 6e4 });
         }
-        const [stdout, stderr] = await Promise.all([output2(ctx, name, "stdout"), output2(ctx, name, "stderr")]);
+        const [stdout, stderr] = await Promise.all([output2(ctx, name2, "stdout"), output2(ctx, name2, "stderr")]);
         if (stdout) o.onStdout?.(stdout);
         if (stderr) o.onStderr?.(stderr);
         const timedOut2 = !ended(proc) || proc.status?.reason === "DeadlineExceeded";
@@ -15320,10 +19806,10 @@ var init_nodus = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return (r.items ?? []).map((e) => ({ name: e.name, path: `${dir}${e.name}`, isDir: e.isDir ?? /dir/i.test(e.type ?? ""), size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
+      async getUrl(id2, port2, ctx) {
         const cur = await httpJson(box17(ctx, id2), { headers: auth28(ctx) });
-        const url6 = cur.status?.endpoints?.find((e) => e.port === port && e.public !== false)?.url;
-        if (!url6) throw new Error(`nodus: port ${port} is not public; list it in providers.nodus.options.ports before creating`);
+        const url6 = cur.status?.endpoints?.find((e) => e.port === port2 && e.public !== false)?.url;
+        if (!url6) throw new Error(`nodus: port ${port2} is not public; list it in providers.nodus.options.ports before creating`);
         return url6;
       },
       async kill(id2, ctx) {
@@ -15345,25 +19831,25 @@ var init_nodus = __esm({
 });
 
 // ../src/providers/websocket.ts
-import { createHash as createHash9, randomBytes as randomBytes8 } from "node:crypto";
+import { createHash as createHash12, randomBytes as randomBytes10 } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 function clientFrame(opcode, payload) {
-  const len = payload.length;
-  const head = len < 126 ? 2 : len < 65536 ? 4 : 10;
-  const out2 = Buffer.alloc(head + 4 + len);
+  const len2 = payload.length;
+  const head = len2 < 126 ? 2 : len2 < 65536 ? 4 : 10;
+  const out2 = Buffer.alloc(head + 4 + len2);
   out2[0] = 128 | opcode;
-  if (len < 126) out2[1] = 128 | len;
-  else if (len < 65536) {
+  if (len2 < 126) out2[1] = 128 | len2;
+  else if (len2 < 65536) {
     out2[1] = 128 | 126;
-    out2.writeUInt16BE(len, 2);
+    out2.writeUInt16BE(len2, 2);
   } else {
     out2[1] = 128 | 127;
-    out2.writeBigUInt64BE(BigInt(len), 2);
+    out2.writeBigUInt64BE(BigInt(len2), 2);
   }
-  const mask = randomBytes8(4);
+  const mask = randomBytes10(4);
   mask.copy(out2, head);
-  for (let i = 0; i < len; i++) out2[head + 4 + i] = payload[i] ^ mask[i & 3];
+  for (let i = 0; i < len2; i++) out2[head + 4 + i] = payload[i] ^ mask[i & 3];
   return out2;
 }
 var GUID, OP, OPCODES, WebSocketError, acceptFor, WebSocketClient;
@@ -15382,7 +19868,7 @@ var init_websocket = __esm({
       }
       code;
     };
-    acceptFor = (key4) => createHash9("sha1").update(key4 + GUID).digest("base64");
+    acceptFor = (key4) => createHash12("sha1").update(key4 + GUID).digest("base64");
     WebSocketClient = class _WebSocketClient {
       #state = "connecting";
       #socket;
@@ -15431,7 +19917,7 @@ var init_websocket = __esm({
       static connect(url6, opts = {}) {
         const u = new URL(url6);
         if (u.protocol !== "ws:" && u.protocol !== "wss:") throw new Error(`websocket: not a ws:// or wss:// URL: ${url6}`);
-        const key4 = randomBytes8(16).toString("base64");
+        const key4 = randomBytes10(16).toString("base64");
         const headers9 = {
           ...opts.headers,
           Connection: "Upgrade",
@@ -15442,7 +19928,7 @@ var init_websocket = __esm({
         if (opts.protocols?.length) headers9["Sec-WebSocket-Protocol"] = opts.protocols.join(", ");
         const send4 = u.protocol === "wss:" ? httpsRequest : httpRequest;
         const max = opts.maxMessageBytes ?? 16 * 1024 * 1024;
-        return new Promise((resolve2, reject) => {
+        return new Promise((resolve4, reject) => {
           let settled = false;
           const done = (err, ws) => {
             if (settled) return;
@@ -15452,7 +19938,7 @@ var init_websocket = __esm({
             if (err) {
               req.destroy();
               reject(err);
-            } else resolve2(ws);
+            } else resolve4(ws);
           };
           const req = send4(u.toString().replace(/^ws/, "http"), { method: "GET", headers: headers9 });
           const timeoutMs = opts.timeoutMs ?? 3e4;
@@ -15515,7 +20001,7 @@ var init_websocket = __esm({
         if (msg) return Promise.resolve({ done: false, value: msg });
         if (this.#failure) return Promise.reject(this.#failure);
         if (this.#state === "closed" || this.closeCode !== void 0) return Promise.resolve({ done: true, value: void 0 });
-        return new Promise((resolve2, reject) => this.#waiters.push({ resolve: resolve2, reject }));
+        return new Promise((resolve4, reject) => this.#waiters.push({ resolve: resolve4, reject }));
       }
       /** The one place the state changes. */
       #move(to) {
@@ -15568,26 +20054,26 @@ var init_websocket = __esm({
           const opcode = b0 & 15;
           if (b0 & 112) return this.#violation(1002, "reserved bits set without an extension");
           if (b1 & 128) return this.#violation(1002, "the server sent a masked frame");
-          let len = b1 & 127;
+          let len2 = b1 & 127;
           let off = 2;
-          if (len === 126) {
+          if (len2 === 126) {
             if (this.#buf.length < 4) return;
-            len = this.#buf.readUInt16BE(2);
+            len2 = this.#buf.readUInt16BE(2);
             off = 4;
-          } else if (len === 127) {
+          } else if (len2 === 127) {
             if (this.#buf.length < 10) return;
             const big = this.#buf.readBigUInt64BE(2);
             if (big > BigInt(this.#max)) return this.#violation(1009, `a frame of ${big} bytes is over the ${this.#max}-byte limit`);
-            len = Number(big);
+            len2 = Number(big);
             off = 10;
           }
           const control3 = opcode >= 8;
-          if (control3 && (len > 125 || !fin)) return this.#violation(1002, "a control frame was fragmented or over 125 bytes");
+          if (control3 && (len2 > 125 || !fin)) return this.#violation(1002, "a control frame was fragmented or over 125 bytes");
           if (!OPCODES.has(opcode)) return this.#violation(1002, `unknown opcode ${opcode}`);
-          if (!control3 && this.#partsLen + len > this.#max) return this.#violation(1009, `a message over the ${this.#max}-byte limit`);
-          if (this.#buf.length < off + len) return;
-          const payload = Buffer.from(this.#buf.subarray(off, off + len));
-          this.#buf = this.#buf.subarray(off + len);
+          if (!control3 && this.#partsLen + len2 > this.#max) return this.#violation(1009, `a message over the ${this.#max}-byte limit`);
+          if (this.#buf.length < off + len2) return;
+          const payload = Buffer.from(this.#buf.subarray(off, off + len2));
+          this.#buf = this.#buf.subarray(off + len2);
           if (control3) this.#control(opcode, payload);
           else this.#data(opcode, fin, payload);
         }
@@ -15636,7 +20122,7 @@ var init_websocket = __esm({
 });
 
 // ../src/providers/northflank.ts
-import { createHash as createHash10 } from "node:crypto";
+import { createHash as createHash13 } from "node:crypto";
 function plan2(cpu) {
   if (cpu <= 0.1) return { id: "nf-compute-10", cpu: 0.1, memoryMiB: 256 };
   if (cpu <= 0.2) return { id: "nf-compute-20", cpu: 0.2, memoryMiB: 512 };
@@ -15710,7 +20196,7 @@ var init_northflank = __esm({
       },
       async create(spec2, ctx) {
         const size = plan2(spec2.cpu);
-        const serviceId = `sbr-${createHash10("sha256").update(spec2.metadata["sandboxrouting.id"] ?? String(Date.now())).digest("hex").slice(0, 12)}`;
+        const serviceId = `sbr-${createHash13("sha256").update(spec2.metadata["sandboxrouting.id"] ?? String(Date.now())).digest("hex").slice(0, 12)}`;
         await http(`${services(ctx)}/deployment`, {
           method: "POST",
           headers: auth29(ctx),
@@ -15885,8 +20371,8 @@ var init_openci = __esm({
         );
         return items.map((f) => ({ name: f.name, path: f.path, size: f.size, isDir: f.is_dir }));
       },
-      async getUrl(id2, port, ctx) {
-        return `${base31(ctx)}/v1/sandboxes/${encodeURIComponent(id2)}/proxy/${port}/`;
+      async getUrl(id2, port2, ctx) {
+        return `${base31(ctx)}/v1/sandboxes/${encodeURIComponent(id2)}/proxy/${port2}/`;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         await http(`${base31(ctx)}/v1/sandboxes/${encodeURIComponent(id2)}/timeout`, { headers: auth30(ctx), body: { timeout_seconds: timeoutSec } });
@@ -15923,9 +20409,9 @@ function opensandboxCompatible(c) {
   const id2 = c.info.id;
   const api13 = (ctx, path) => `${c.base(ctx).origin}/v1${path}`;
   const box47 = (ctx, sid, path = "") => api13(ctx, `/sandboxes/${encodeURIComponent(sid)}${path}`);
-  async function endpoint5(ctx, sid, port) {
+  async function endpoint5(ctx, sid, port2) {
     const q = ctx.options["useServerProxy"] ? "?use_server_proxy=true" : "";
-    const e = await httpJson(box47(ctx, sid, `/endpoints/${port}${q}`), { headers: c.auth(ctx) });
+    const e = await httpJson(box47(ctx, sid, `/endpoints/${port2}${q}`), { headers: c.auth(ctx) });
     const url6 = /^https?:\/\//.test(e.endpoint) ? e.endpoint : `${c.base(ctx).protocol}://${e.endpoint}`;
     return { url: url6.replace(/\/+$/, ""), headers: e.headers ?? {} };
   }
@@ -16041,8 +20527,8 @@ function opensandboxCompatible(c) {
       });
       return items.map((f) => ({ name: f.path.split("/").filter(Boolean).pop() ?? f.path, path: f.path, isDir: f.type === "directory", size: f.size }));
     },
-    async getUrl(sid, port, ctx) {
-      return `${(await endpoint5(ctx, sid, port)).url}/`;
+    async getUrl(sid, port2, ctx) {
+      return `${(await endpoint5(ctx, sid, port2)).url}/`;
     },
     async setTimeout(sid, timeoutSec, ctx) {
       const expiresAt = new Date(Date.now() + Math.max(1, timeoutSec) * 1e3).toISOString();
@@ -16128,7 +20614,7 @@ var init_orble = __esm({
     init_rest_helpers();
     base32 = (ctx) => String(ctx.env["ORBLE_API_URL"] ?? "https://orble.tech").replace(/\/+$/, "");
     auth31 = (ctx) => ({ authorization: `Bearer ${ctx.env["ORBLE_API_KEY"]}` });
-    box18 = (ctx, name, path = "") => `${base32(ctx)}/v1/boxes/${encodeURIComponent(name)}${path}`;
+    box18 = (ctx, name2, path = "") => `${base32(ctx)}/v1/boxes/${encodeURIComponent(name2)}${path}`;
     gone8 = (err) => err instanceof HttpError && (err.status === 404 || err.status === 410);
     EXEC_LIMIT_SEC11 = 600;
     SIZES7 = [
@@ -16158,13 +20644,13 @@ var init_orble = __esm({
       },
       async create(spec2, ctx) {
         const size = orbleSize(spec2.cpu, spec2.memoryMiB);
-        const name = sbrName(spec2);
+        const name2 = sbrName(spec2);
         const made = await httpJson(`${base32(ctx)}/v1/boxes`, {
           headers: auth31(ctx),
-          body: { name, size: size.size, ...spec2.nativeTemplate ? { from: spec2.nativeTemplate } : {} },
+          body: { name: name2, size: size.size, ...spec2.nativeTemplate ? { from: spec2.nativeTemplate } : {} },
           timeoutMs: 3e5
         });
-        const id2 = made.name ?? name;
+        const id2 = made.name ?? name2;
         try {
           let cur = made;
           for (let i = 0; i < 300 && cur.state !== void 0 && cur.state !== "running"; i++) {
@@ -16208,8 +20694,8 @@ var init_orble = __esm({
       async writeFile(id2, path, data3, ctx) {
         await http(`${box18(ctx, id2, "/files")}?path=${encodeURIComponent(path)}`, { method: "PUT", headers: { ...auth31(ctx), "content-type": "application/octet-stream" }, raw: data3 });
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box18(ctx, id2, `/ports/${port}`), { method: "PUT", headers: auth31(ctx), body: { access: "public" } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box18(ctx, id2, `/ports/${port2}`), { method: "PUT", headers: auth31(ctx), body: { access: "public" } })).url;
       },
       async pause(id2, ctx) {
         await http(box18(ctx, id2, "/suspend"), { method: "POST", headers: auth31(ctx) });
@@ -16231,12 +20717,12 @@ var init_orble = __esm({
 });
 
 // ../src/providers/prized.ts
-import { randomUUID as randomUUID17 } from "node:crypto";
+import { randomUUID as randomUUID18 } from "node:crypto";
 async function call4(url6, opts = {}) {
   try {
     return await http(url6, opts);
   } catch (err) {
-    throw refused3(err);
+    throw refused4(err);
   }
 }
 async function edge(ctx, id2) {
@@ -16247,7 +20733,7 @@ async function edge(ctx, id2) {
   edges.set(id2, sandbox.toolboxBase.replace(/\/+$/, ""));
   return edges.get(id2);
 }
-var base33, auth32, box19, ROOT, refused3, callJson, edges, prizedProvider;
+var base33, auth32, box19, ROOT, refused4, callJson, edges, prizedProvider;
 var init_prized = __esm({
   "../src/providers/prized.ts"() {
     "use strict";
@@ -16257,7 +20743,7 @@ var init_prized = __esm({
     auth32 = (ctx) => ({ authorization: `Bearer ${ctx.env["PRIZED_API_KEY"]}` });
     box19 = (ctx, id2, path = "") => `${base33(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
     ROOT = "/home/prized";
-    refused3 = refusals("prized", [
+    refused4 = refusals("prized", [
       { status: 409, body: /"error"\s*:\s*"(insufficient_balance|paid_balance_required)"/, kind: "quota", why: "no balance left" }
     ]);
     callJson = async (url6, opts = {}) => {
@@ -16290,7 +20776,7 @@ var init_prized = __esm({
         const wait = ctx.options["pollMs"] === void 0 ? "?wait=running" : "";
         const labels2 = Object.fromEntries(Object.entries(spec2.metadata).filter(([k, v]) => k.length <= 64 && v.length <= 256).slice(0, 32));
         const r = await callJson(`${base33(ctx)}/sandboxes${wait}`, {
-          headers: { ...auth32(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID17() },
+          headers: { ...auth32(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID18() },
           body: {
             template: spec2.nativeTemplate ?? String(ctx.options["template"] ?? "prized-base-v1"),
             resources: { vcpu: Math.max(1, Math.ceil(spec2.cpu)), memoryMb: Math.max(1024, spec2.memoryMiB) },
@@ -16366,7 +20852,7 @@ var init_prized = __esm({
 });
 
 // ../src/providers/pilldrops.ts
-import { randomUUID as randomUUID18 } from "node:crypto";
+import { randomUUID as randomUUID19 } from "node:crypto";
 function confined(path, err) {
   if (err instanceof HttpError && err.status === 400) {
     throw new SandboxRouterError("unsupported", `pilldrops file API only reaches the sandbox home, not ${path}`, "pilldrops", { cause: err });
@@ -16410,7 +20896,7 @@ var init_pilldrops = __esm({
       },
       async create(spec2, ctx) {
         let s2 = await httpJson(`${base34(ctx)}/v1/sandboxes`, {
-          headers: { ...auth33(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID18() },
+          headers: { ...auth33(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID19() },
           body: {
             template: spec2.nativeTemplate ?? String(ctx.options["template"] ?? "python-3.11"),
             timeout: Math.max(1, Math.ceil(spec2.timeoutSec)),
@@ -16483,7 +20969,7 @@ var init_pilldrops = __esm({
 });
 
 // ../src/providers/promigence.ts
-import { randomUUID as randomUUID19 } from "node:crypto";
+import { randomUUID as randomUUID20 } from "node:crypto";
 function promigenceTier(cpu, memoryMiB) {
   return TIERS2.find((t) => t.cpu >= cpu && t.memoryMiB >= memoryMiB) ?? TIERS2[TIERS2.length - 1];
 }
@@ -16530,7 +21016,7 @@ var init_promigence = __esm({
         const size = promigenceTier(spec2.cpu, spec2.memoryMiB);
         const wait = ctx.options["pollMs"] === void 0 ? 3e4 : 0;
         const run8 = await httpJson(`${base35(ctx)}/v1/runs?wait_ms=${wait}`, {
-          headers: { ...auth34(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID19() },
+          headers: { ...auth34(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID20() },
           body: {
             // A snapshot is the image: an id, an alias, or the stock base.
             snapshot: spec2.nativeTemplate ?? String(ctx.options["snapshot"] ?? "promigence/base"),
@@ -16580,8 +21066,8 @@ var init_promigence = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return r.entries.map((e) => ({ name: e.name, path: e.path ?? `${dir}${e.name}`, isDir: e.is_dir, size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box21(ctx, id2, "/ports"), { headers: auth34(ctx), body: { port } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box21(ctx, id2, "/ports"), { headers: auth34(ctx), body: { port: port2 } })).url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         const cur = await httpJson(box21(ctx, id2), { headers: auth34(ctx) });
@@ -16612,7 +21098,7 @@ var init_promigence = __esm({
 });
 
 // ../src/providers/quave.ts
-import { randomUUID as randomUUID20 } from "node:crypto";
+import { randomUUID as randomUUID21 } from "node:crypto";
 var base36, auth35, account, ROOTS4, EXEC_LIMIT_SEC13, idOf, unb64, grants2, gateway, quaveProvider;
 var init_quave = __esm({
   "../src/providers/quave.ts"() {
@@ -16643,6 +21129,8 @@ var init_quave = __esm({
     quaveProvider = defineProvider({
       info: {
         id: "quave",
+        // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+        envAtCreate: false,
         name: "Quave ONE",
         homepage: "https://quave.one",
         env: ["QUAVEONE_USER_TOKEN", "QUAVEONE_ACCOUNT_ID", "QUAVEONE_APP_ID", "QUAVEONE_SANDBOX_TEMPLATE_ID"],
@@ -16664,7 +21152,7 @@ var init_quave = __esm({
         surfaces: { rest: "https://api.quave.cloud/api/public/v1", cli: "quaveone", mcp: "https://mcp.quave.cloud/" }
       },
       async create(spec2, ctx) {
-        const key4 = spec2.metadata["sandboxrouting.id"] ?? randomUUID20();
+        const key4 = spec2.metadata["sandboxrouting.id"] ?? randomUUID21();
         const made = await httpJson(`${base36(ctx)}/sandbox/create`, {
           headers: auth35(ctx),
           body: {
@@ -16837,9 +21325,9 @@ var init_quivvo = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return (r.entries ?? []).map((e) => ({ name: e.name ?? "", path: `${dir}${e.name}`, isDir: e.type === "dir", size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
-        const r = await httpJson(m3(ctx, id2, "/ports"), { headers: auth36(ctx), body: { port, public: true } });
-        if (!r.url) throw new Error(`quivvo returned no URL for port ${port}`);
+      async getUrl(id2, port2, ctx) {
+        const r = await httpJson(m3(ctx, id2, "/ports"), { headers: auth36(ctx), body: { port: port2, public: true } });
+        if (!r.url) throw new Error(`quivvo returned no URL for port ${port2}`);
         return r.url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
@@ -17012,16 +21500,27 @@ function renderPlan(cpu, memoryMiB) {
   const plans = [1, 2, 4, 8].map((c) => ({ plan: `${c}c-${c * 2}g`, cpu: c, memoryMiB: c * 2048 }));
   return plans.find((p) => p.cpu >= cpu && p.memoryMiB >= memoryMiB) ?? plans[plans.length - 1];
 }
-var base38, auth38, owner, box22, connect2, renderProvider;
+function renderNetworkPolicy(n) {
+  if (n.mode === "none") return { type: "deny-all" };
+  if (n.mode === "open") return { type: "allow-all" };
+  return { type: "allow-list", rules: hostNames(n.allow).map((domain) => ({ domain, protocol: "https" })) };
+}
+var base38, auth38, owner, box22, splitRef, snapshotUrl, connect2, renderProvider;
 var init_render = __esm({
   "../src/providers/render.ts"() {
     "use strict";
     init_util2();
     init_rest_helpers();
+    init_egress2();
     base38 = (ctx) => String(ctx.env["RENDER_API_URL"] ?? "https://api.render.com/v1").replace(/\/+$/, "");
     auth38 = (ctx) => ({ authorization: `Bearer ${ctx.env["RENDER_API_KEY"]}` });
     owner = (ctx) => String(ctx.env["RENDER_WORKSPACE_ID"]);
     box22 = (ctx, id2, path = "") => `${base38(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
+    splitRef = (ref2) => {
+      const i = ref2.indexOf("/");
+      return { group: ref2.slice(0, i), id: ref2.slice(i + 1) };
+    };
+    snapshotUrl = (ctx, group2, id2 = "") => `${base38(ctx)}/sandbox-groups/${encodeURIComponent(group2)}/snapshots${id2 ? `/${encodeURIComponent(id2)}` : ""}`;
     connect2 = (ctx, id2, path, query, body2) => httpJson(`${box22(ctx, id2, path)}?${new URLSearchParams({ ownerId: owner(ctx), ...query })}`, { method: "POST", headers: auth38(ctx), body: body2 });
     renderProvider = defineProvider({
       info: {
@@ -17040,15 +21539,28 @@ var init_render = __esm({
         },
         // $0.12 per active CPU-hour plus $0.019 per provisioned GB-hour.
         pricing: { vcpuSecondUsd: 0.12 / 3600, gibSecondUsd: 0.019 / 3600, defaultCpu: 1, defaultMemoryMiB: 2048, billing: "active-cpu", source: "https://render.com/pricing" },
-        surfaces: { rest: "https://api.render.com/v1", sdk: ["@renderinc/sdk (npm)", "render (PyPI)"], cli: "render sandboxes" }
+        surfaces: { rest: "https://api.render.com/v1", sdk: ["@renderinc/sdk (npm)", "render (PyPI)"], cli: "render sandboxes" },
+        prepareVersion: "1",
+        // networkPolicy deny-all, or allow-list: exact host names over HTTPS, everything else blocked.
+        egress: {
+          control: "allowlist",
+          match: ["host"],
+          hostPorts: [443],
+          setAt: "create",
+          enforced: "outside",
+          refused: { wildcard: "render's wildcards are leftmost-label only, and it doesn't say how deep they match" },
+          source: "https://render.com/docs/sandboxes-creating",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const size = renderPlan(spec2.cpu, spec2.memoryMiB);
+        const prepared = spec2.prepared ? splitRef(spec2.prepared.ref) : void 0;
         let sandbox = await httpJson(`${base38(ctx)}/sandboxes`, {
           headers: auth38(ctx),
           body: {
             ownerId: owner(ctx),
-            sandboxGroupId: ctx.options["sandboxGroupId"],
+            sandboxGroupId: prepared?.group ?? ctx.options["sandboxGroupId"],
             name: sbrName(spec2),
             plan: size.plan,
             timeoutSeconds: Math.max(60, Math.ceil(spec2.timeoutSec)),
@@ -17056,7 +21568,11 @@ var init_render = __esm({
             idleTimeoutSeconds: Number(ctx.options["idleTimeoutSeconds"] ?? 0),
             env: spec2.env,
             // A build is Render's imported OCI image; a template names one.
-            buildName: spec2.nativeTemplate
+            buildName: prepared ? void 0 : spec2.nativeTemplate,
+            // A prepared environment starts from its build box's snapshot, which would hand down that
+            // box's network policy: the box's own is always given (open when the spec has none).
+            ...prepared ? { snapshotId: prepared.id, networkPolicy: spec2.compiledNetwork ? renderNetworkPolicy(spec2.compiledNetwork) : { type: "allow-all" } } : {},
+            ...!prepared && spec2.compiledNetwork ? { networkPolicy: renderNetworkPolicy(spec2.compiledNetwork) } : {}
           }
         });
         try {
@@ -17121,13 +21637,55 @@ var init_render = __esm({
           cursor = page.length === 100 ? page[page.length - 1].cursor : void 0;
         } while (cursor);
         return ids;
+      },
+      // Preparation: the SDK's `snapshots.create({sandboxId, kind: "filesystem", name, ttlSeconds})`
+      // (POST /sandboxes/{id}/snapshots), polled until `available`. Kept until deleted (ttlSeconds
+      // 0): each create from it would push a lifetime back, which the ledger could not follow.
+      async snapshotForReuse(id2, name2, ctx) {
+        const q = new URLSearchParams({ ownerId: owner(ctx) });
+        let snap = await httpJson(`${box22(ctx, id2, "/snapshots")}?${q}`, { headers: auth38(ctx), body: { kind: "filesystem", name: name2, ttlSeconds: 0 } });
+        const deadline = Date.now() + 9e5;
+        while (snap.status !== "available") {
+          if (snap.status === "failed") throw new Error(`render snapshot ${snap.id} failed to capture${snap.error ? `: ${snap.error}` : ""}`);
+          if (Date.now() > deadline) throw new Error(`render snapshot ${snap.id} not available after 900 s (status ${snap.status})`);
+          await sleep(pollMs(ctx, 1e3));
+          snap = await httpJson(`${snapshotUrl(ctx, snap.sandboxGroupId, snap.id)}?${q}`, { headers: auth38(ctx) });
+        }
+        return { ref: `${snap.sandboxGroupId}/${snap.id}` };
+      },
+      async deletePrepared(ref2, ctx) {
+        const { group: group2, id: id2 } = splitRef(ref2);
+        try {
+          await http(`${snapshotUrl(ctx, group2, id2)}?${new URLSearchParams({ ownerId: owner(ctx) })}`, { method: "DELETE", headers: auth38(ctx) });
+        } catch (err) {
+          if (!(err instanceof HttpError && err.status === 404)) throw err;
+        }
+      },
+      async listPrepared(prefix, ctx) {
+        const pages = async (url6) => {
+          const out3 = [];
+          for (let cursor; ; ) {
+            const page = await httpJson(url6(cursor), { headers: auth38(ctx) });
+            out3.push(...page);
+            if (page.length < 100) return out3;
+            cursor = page[page.length - 1].cursor;
+          }
+        };
+        const query = (cursor) => new URLSearchParams({ ownerId: owner(ctx), limit: "100", ...cursor ? { cursor } : {} });
+        const groups = await pages((c) => `${base38(ctx)}/sandbox-groups?${query(c)}`);
+        const out2 = [];
+        for (const { sandboxGroup } of groups) {
+          const snaps = await pages((c) => `${snapshotUrl(ctx, sandboxGroup.id)}?${query(c)}`);
+          for (const { snapshot } of snaps) if (snapshot.name?.startsWith(prefix)) out2.push({ ref: `${snapshot.sandboxGroupId}/${snapshot.id}`, name: snapshot.name });
+        }
+        return out2;
       }
     });
   }
 });
 
 // ../src/providers/runloop.ts
-import { randomBytes as randomBytes9, randomUUID as randomUUID21 } from "node:crypto";
+import { randomBytes as randomBytes11, randomUUID as randomUUID22 } from "node:crypto";
 function customHeaders(ctx) {
   const out2 = {};
   for (const line of (ctx.env["RUNLOOP_CUSTOM_HEADERS"] ?? "").split("\n")) {
@@ -17142,7 +21700,7 @@ async function call5(ctx, method, path, c = {}) {
   const query = Object.entries(c.query ?? {}).filter((e) => e[1] !== void 0);
   const url6 = `${baseUrl2(ctx)}${path}${query.length ? `?${new URLSearchParams(query)}` : ""}`;
   const headers9 = { ...customHeaders(ctx), Accept: c.accept ?? "application/json", Authorization: `Bearer ${key4}` };
-  if (method !== "GET") headers9["x-request-id"] = `stainless-node-retry-${randomUUID21()}`;
+  if (method !== "GET") headers9["x-request-id"] = `stainless-node-retry-${randomUUID22()}`;
   if (c.body !== void 0) headers9["Content-Type"] = "application/json";
   const body2 = c.body === void 0 ? void 0 : JSON.stringify(c.body);
   const timeoutMs = c.timeoutMs ?? TIMEOUT_MS;
@@ -17181,8 +21739,8 @@ async function call5(ctx, method, path, c = {}) {
   }
 }
 function retryAfter(res) {
-  const ms4 = parseFloat(res.headers.get("retry-after-ms") ?? "");
-  if (!Number.isNaN(ms4)) return ms4;
+  const ms5 = parseFloat(res.headers.get("retry-after-ms") ?? "");
+  if (!Number.isNaN(ms5)) return ms5;
   const header = res.headers.get("retry-after");
   if (!header) return void 0;
   const sec = parseFloat(header);
@@ -17193,7 +21751,7 @@ async function json(ctx, method, path, c = {}) {
   return text5 ? JSON.parse(text5) : void 0;
 }
 function uuidv7() {
-  const b = randomBytes9(16);
+  const b = randomBytes11(16);
   b.writeUIntBE(Date.now(), 0, 6);
   b[6] = b[6] & 15 | 112;
   b[8] = b[8] & 63 | 128;
@@ -17336,12 +21894,12 @@ var init_runloop = __esm({
         }
         await json(ctx, "POST", `${box23(id2)}/write_file_contents`, { body: { file_path: path, contents: text5 }, timeoutMs: LONG_MS });
       },
-      async getUrl(id2, port, ctx) {
+      async getUrl(id2, port2, ctx) {
         if (!(await json(ctx, "GET", box23(id2))).tunnel) await json(ctx, "POST", `${box23(id2)}/enable_tunnel`, { body: { auth_mode: "open" } });
         const tunnel = (await json(ctx, "GET", box23(id2))).tunnel;
         if (!tunnel) throw new Error("No tunnel has been enabled for this devbox. Call net.enableTunnel() first.");
         const apiHost2 = new URL(baseUrl2(ctx)).hostname;
-        return `https://${port}-${tunnel.tunnel_key}.tunnel.${apiHost2.startsWith("api.") ? apiHost2.slice(4) : apiHost2}`;
+        return `https://${port2}-${tunnel.tunnel_key}.tunnel.${apiHost2.startsWith("api.") ? apiHost2.slice(4) : apiHost2}`;
       },
       async setTimeout(id2, _timeoutSec, ctx) {
         await json(ctx, "POST", `${box23(id2)}/keep_alive`);
@@ -17372,7 +21930,7 @@ var init_runloop = __esm({
 });
 
 // ../src/providers/runtime.ts
-import { randomUUID as randomUUID22 } from "node:crypto";
+import { randomUUID as randomUUID23 } from "node:crypto";
 var base39, headers6, box24, gone9, refusal2, runtimeProvider;
 var init_runtime = __esm({
   "../src/providers/runtime.ts"() {
@@ -17408,7 +21966,7 @@ var init_runtime = __esm({
         let made;
         try {
           made = await httpJson(`${base39(ctx)}/v2/sandboxes`, {
-            headers: { ...headers6(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID22() },
+            headers: { ...headers6(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID23() },
             body: {
               name: sbrName(spec2),
               vcpu,
@@ -17439,7 +21997,7 @@ var init_runtime = __esm({
       },
       async exec(id2, command, o, ctx) {
         const p = await httpJson(box24(ctx, id2, ":exec"), {
-          headers: { ...headers6(ctx), "idempotency-key": randomUUID22() },
+          headers: { ...headers6(ctx), "idempotency-key": randomUUID23() },
           body: { cmd: command, cwd: o.cwd, env: o.env, wait: false, ...o.timeoutSec ? { timeoutSeconds: o.timeoutSec } : {} }
         });
         let stdout = "";
@@ -17482,11 +22040,11 @@ var init_runtime = __esm({
         });
         return r.items.filter((e) => e.exists).map((e) => ({ name: e.name ?? e.path.split("/").pop() ?? e.path, path: e.path, isDir: e.type === "directory", size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box24(ctx, id2, "/previews"), { headers: headers6(ctx), body: { port, visibility: "public" } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box24(ctx, id2, "/previews"), { headers: headers6(ctx), body: { port: port2, visibility: "public" } })).url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
-        await http(box24(ctx, id2, ":update"), { headers: { ...headers6(ctx), "idempotency-key": randomUUID22() }, body: { deleteAfterSeconds: Math.max(1, Math.ceil(timeoutSec)) } });
+        await http(box24(ctx, id2, ":update"), { headers: { ...headers6(ctx), "idempotency-key": randomUUID23() }, body: { deleteAfterSeconds: Math.max(1, Math.ceil(timeoutSec)) } });
       },
       async pause(id2, ctx) {
         await http(box24(ctx, id2, ":pause"), { method: "POST", headers: headers6(ctx) });
@@ -17563,7 +22121,7 @@ var init_smol = __esm({
         surfaces: { rest: "https://api.smolmachines.com/v1", sdk: ["smolvm (npm)", "smolvm (PyPI)"], cli: "smol" }
       },
       async create(spec2, ctx) {
-        const name = sbrName(spec2);
+        const name2 = sbrName(spec2);
         const cpus = Math.max(1, Math.ceil(spec2.cpu));
         const labels2 = Object.fromEntries(Object.entries(spec2.metadata).filter(([k, v]) => LABEL_KEY.test(k) && v.length <= 256).slice(0, 32));
         let m4;
@@ -17571,7 +22129,7 @@ var init_smol = __esm({
           m4 = await httpJson(`${base40(ctx)}/v1/machines`, {
             headers: auth39(ctx),
             body: {
-              name,
+              name: name2,
               source: { type: "image", reference: spec2.image ?? spec2.nativeTemplate ?? String(ctx.options["image"] ?? "ubuntu:24.04") },
               resources: { cpus, memoryMb: spec2.memoryMiB },
               env: spec2.env,
@@ -17583,7 +22141,7 @@ var init_smol = __esm({
           });
         } catch (err) {
           if (!(err instanceof HttpError && err.status === 409)) throw err;
-          const [found] = await httpJson(`${base40(ctx)}/v1/machines?name=${encodeURIComponent(name)}`, { headers: auth39(ctx) });
+          const [found] = await httpJson(`${base40(ctx)}/v1/machines?name=${encodeURIComponent(name2)}`, { headers: auth39(ctx) });
           if (!found) throw err;
           m4 = found;
         }
@@ -17640,7 +22198,7 @@ var init_smol = __esm({
 });
 
 // ../src/providers/solari.ts
-import { randomUUID as randomUUID23 } from "node:crypto";
+import { randomUUID as randomUUID24 } from "node:crypto";
 function solariSize(cpu, memoryMiB) {
   return { cpu: Math.min(8, Math.max(1, Math.ceil(cpu))), memoryMiB: Math.min(16384, Math.max(2048, Math.ceil(memoryMiB))) };
 }
@@ -17678,7 +22236,7 @@ var init_solari = __esm({
       async create(spec2, ctx) {
         const size = solariSize(spec2.cpu, spec2.memoryMiB);
         const s2 = await httpJson(`${base41(ctx)}/sandboxes`, {
-          headers: { ...auth40(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID23() },
+          headers: { ...auth40(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID24() },
           body: {
             kind: "sandbox",
             template: spec2.nativeTemplate ?? "base",
@@ -17716,8 +22274,8 @@ var init_solari = __esm({
         const { url: url6 } = await httpJson(`${box25(ctx, id2, "/files/upload-url")}?path=${encodeURIComponent(path)}`, { headers: auth40(ctx) });
         await http(url6, { method: "PUT", headers: { "content-type": "application/octet-stream" }, raw: data3 });
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box25(ctx, id2, `/ports/${port}`), { headers: auth40(ctx) })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box25(ctx, id2, `/ports/${port2}`), { headers: auth40(ctx) })).url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         await http(box25(ctx, id2, "/timeout"), { headers: auth40(ctx), body: { timeoutMs: Math.max(1e3, Math.ceil(timeoutSec * 1e3)) } });
@@ -17872,13 +22430,13 @@ var init_superserve = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return r.entries.map((e) => ({ name: e.name, path: `${dir}${e.name}`, isDir: e.is_dir, size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
-        if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 49983) {
-          throw new SandboxRouterError("invalid", `superserve publishes ports 1024-65535 except 49983, not ${port}`, "superserve");
+      async getUrl(id2, port2, ctx) {
+        if (!Number.isInteger(port2) || port2 < 1024 || port2 > 65535 || port2 === 49983) {
+          throw new SandboxRouterError("invalid", `superserve publishes ports 1024-65535 except 49983, not ${port2}`, "superserve");
         }
-        await http(box26(ctx, id2, "/preview-ports"), { headers: auth41(ctx), body: { port, access: "public" } });
+        await http(box26(ctx, id2, "/preview-ports"), { headers: auth41(ctx), body: { port: port2, access: "public" } });
         const host = new URL(access3.get(id2)?.origin ?? dataPlane(ctx)).host;
-        return `https://${port}-${id2}.${host}`;
+        return `https://${port2}-${id2}.${host}`;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         const cur = await httpJson(box26(ctx, id2), { headers: auth41(ctx) });
@@ -17969,11 +22527,11 @@ async function* grpcCall(url6, headers9, requests, timeoutMs, opts = {}) {
     for await (const chunk of stream) {
       buf = Buffer.concat([buf, chunk]);
       while (buf.length >= 5) {
-        const len = buf.readUInt32BE(1);
-        if (buf.length < 5 + len) break;
+        const len2 = buf.readUInt32BE(1);
+        if (buf.length < 5 + len2) break;
         if (buf[0] & 1) throw new Error(`POST ${path}: a compressed message, which was not asked for`);
-        const message = new Uint8Array(buf.subarray(5, 5 + len));
-        buf = buf.subarray(5 + len);
+        const message = new Uint8Array(buf.subarray(5, 5 + len2));
+        buf = buf.subarray(5 + len2);
         yield message;
       }
     }
@@ -18208,6 +22766,12 @@ async function waitReady3(id2, s2, ctx, timeoutMs) {
   }
   throw new Error(`tenki: session ${id2} created but not ready within wait budget${last instanceof Error ? ` (last error: ${last.message})` : ""}`);
 }
+function tenkiNetwork(n) {
+  if (n.mode === "none") return { allowOutbound: false };
+  if (n.mode === "open") return { allowOutbound: true };
+  const allowDomains = hostNames(n.allow).map((h) => h.startsWith("*.") ? `*${h}` : h);
+  return { allowOutbound: true, egress: { allowDomains, allowCidrs: cidrs(n.allow, { v4: true }), interceptHttps: false, allowedPorts: [], httpRules: [] } };
+}
 var DEFAULT_BASE_URL, SERVICE2, DATA_PLANE, USER_AGENT, API_KEY_PREFIXES, CREATE_WAIT_MS, DATA_PLANE_READY_MS, DEFAULT_DISK_SIZE_GB, ENDED3, pick, apiHeaders, stateOf3, isReady, isTerminal2, terminalError, duration, backoff4, readyBackoff, edgeNotReady, notReadyError, grants3, dpHeaders, dpUrl, str, bytesOf, tenkiProvider;
 var init_tenki = __esm({
   "../src/providers/tenki.ts"() {
@@ -18218,6 +22782,7 @@ var init_tenki = __esm({
     init_tenki_grpc();
     init_util2();
     init_errors2();
+    init_egress2();
     DEFAULT_BASE_URL = "https://api.luxor.ai";
     SERVICE2 = "tenki.sandbox.v1.SandboxService";
     DATA_PLANE = "tenki.sandbox.v1.SandboxSessionDataPlaneService";
@@ -18233,14 +22798,14 @@ var init_tenki = __esm({
     isReady = (s2) => stateOf3(s2) === "RUNNING";
     isTerminal2 = (s2) => ["TERMINATED", "TERMINATING"].includes(stateOf3(s2));
     terminalError = (s2) => new Error(`tenki: session entered terminal state: ${stateOf3(s2)}${s2.terminalError ? `: ${s2.terminalError}` : ""}`);
-    duration = (ms4) => `${ms4 / 1e3}s`;
+    duration = (ms5) => `${ms5 / 1e3}s`;
     backoff4 = (ctx, attempt) => {
-      const ms4 = [100, 250, 500, 1e3][attempt] ?? 2e3;
-      return sleep(Math.min(ms4, pollMs(ctx, ms4)));
+      const ms5 = [100, 250, 500, 1e3][attempt] ?? 2e3;
+      return sleep(Math.min(ms5, pollMs(ctx, ms5)));
     };
     readyBackoff = (ctx, attempt, deadline) => {
-      const ms4 = Math.min(50 * (attempt + 1), 750, Math.max(0, deadline - Date.now()));
-      return sleep(Math.min(ms4, pollMs(ctx, ms4)));
+      const ms5 = Math.min(50 * (attempt + 1), 750, Math.max(0, deadline - Date.now()));
+      return sleep(Math.min(ms5, pollMs(ctx, ms5)));
     };
     edgeNotReady = (err) => err instanceof GrpcError && err.code === 12 && /\b404\b/.test(err.message);
     notReadyError = (cause) => new HttpError(503, `tenki: data-plane edge route not ready${cause instanceof Error ? ` (${cause.message.replace(/\b404\b/g, "HTTP 4xx")})` : ""}`);
@@ -18275,6 +22840,17 @@ var init_tenki = __esm({
           sdk: ["@tenkicloud/sandbox (npm), also @luxorai/sandbox", "tenki (PyPI)"],
           cli: "luxor",
           mcp: "https://mcp.luxor.ai/mcp"
+        },
+        // allowOutbound false cuts a session off; egress.allowDomains (exact, `**.` any depth) and
+        // allowCidrs (IPv4) allow a list. Pinned at create.
+        egress: {
+          control: "allowlist",
+          match: ["host", "wildcard", "ip", "cidr4"],
+          setAt: "create",
+          dnsWithAllowlist: "filtered",
+          enforced: "outside",
+          source: "https://www.npmjs.com/package/@tenkicloud/sandbox",
+          checked: "2026-12-19"
         }
       },
       isConfigured(ctx) {
@@ -18289,6 +22865,7 @@ var init_tenki = __esm({
           ownerId: "self",
           allowInbound: true,
           allowOutbound: true,
+          ...spec2.compiledNetwork ? tenkiNetwork(spec2.compiledNetwork) : {},
           metadata: spec2.metadata,
           env: { ...spec2.env },
           cpuCores: Math.max(1, Math.round(spec2.cpu)),
@@ -18333,12 +22910,12 @@ var init_tenki = __esm({
         const f = await dataPlaneUnary(id2, ctx, "List", lenField(1, concat(str(1, id2), str(2, path))));
         const dir = path.endsWith("/") ? path : `${path}/`;
         return get4.msgs(get4.msg(f, 1) ?? /* @__PURE__ */ new Map(), 1).map((e) => {
-          const name = get4.str(e, 1);
-          return { name, path: `${dir}${name}`, isDir: get4.bool(e, 2), size: get4.int(e, 3) };
+          const name2 = get4.str(e, 1);
+          return { name: name2, path: `${dir}${name2}`, isDir: get4.bool(e, 2), size: get4.int(e, 3) };
         });
       },
-      async getUrl(id2, port, ctx) {
-        return (await rpc3(ctx, "ExposePort", { sessionId: id2, port })).previewUrl;
+      async getUrl(id2, port2, ctx) {
+        return (await rpc3(ctx, "ExposePort", { sessionId: id2, port: port2 })).previewUrl;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         const { session: session4 } = await rpc3(ctx, "GetSession", { sessionId: id2 });
@@ -18417,12 +22994,19 @@ var init_tencent = __esm({
 });
 
 // ../src/providers/tensorlake.ts
+function tensorlakeNetwork(n) {
+  if (n.mode === "none") return { allow_internet_access: false, allow_out: [], deny_out: [] };
+  const deny_out = [...hostNames(n.deny), ...cidrs(n.deny, { v4: true })];
+  if (n.mode === "open") return { allow_internet_access: true, allow_out: [], deny_out };
+  return { allow_internet_access: true, allow_out: [...hostNames(n.allow), ...cidrs(n.allow, { v4: true })], deny_out };
+}
 var base43, auth42, box27, proxy, tensorlakeProvider;
 var init_tensorlake = __esm({
   "../src/providers/tensorlake.ts"() {
     "use strict";
     init_util2();
     init_rest_helpers();
+    init_egress2();
     base43 = (ctx) => String(ctx.env["TENSORLAKE_API_URL"] ?? "https://api.tensorlake.ai").replace(/\/+$/, "");
     auth42 = (ctx) => ({ authorization: `Bearer ${ctx.env["TENSORLAKE_API_KEY"]}` });
     box27 = (ctx, id2, path = "") => `${base43(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
@@ -18456,14 +23040,35 @@ var init_tensorlake = __esm({
           activeCpuFloor: 0.2,
           source: "https://docs.tensorlake.ai/platform/billing.md"
         },
-        surfaces: { rest: "https://api.tensorlake.ai", sdk: ["@tensorlakeai/tensorlake (npm)", "tensorlake (PyPI)"], cli: "tl sbx" }
+        surfaces: { rest: "https://api.tensorlake.ai", sdk: ["@tensorlakeai/tensorlake (npm)", "tensorlake (PyPI)"], cli: "tl sbx" },
+        prepareVersion: "1",
+        // network {allow_internet_access, allow_out, deny_out}: names, IPv4 addresses and CIDRs, deny
+        // winning; replaced on a running sandbox in one atomic swap (PATCH /sandboxes/{id}).
+        egress: {
+          control: "allowlist",
+          match: ["host", "ip", "cidr4"],
+          denylist: ["host", "ip", "cidr4"],
+          denyWins: true,
+          setAt: "create",
+          liveUpdate: true,
+          enforced: "outside",
+          source: "https://docs.tensorlake.ai/sandboxes/networking",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const cpus = Math.max(1, spec2.cpu);
         const memory_mb = Math.min(cpus * 8192, Math.max(cpus * 1024, spec2.memoryMiB));
         const r = await httpJson(`${base43(ctx)}/sandboxes`, {
           headers: auth42(ctx),
-          body: { image: spec2.nativeTemplate, resources: { cpus, memory_mb }, timeout_secs: Math.max(1, Math.ceil(spec2.timeoutSec)), wait: true },
+          // A prepared environment restores the filesystem snapshot of its build box.
+          body: {
+            ...spec2.prepared ? { snapshot_id: spec2.prepared.ref } : { image: spec2.nativeTemplate },
+            resources: { cpus, memory_mb },
+            timeout_secs: Math.max(1, Math.ceil(spec2.timeoutSec)),
+            wait: true,
+            ...spec2.compiledNetwork ? { network: tensorlakeNetwork(spec2.compiledNetwork) } : {}
+          },
           timeoutMs: 3e5
         });
         if (r.status !== "running") {
@@ -18518,11 +23123,20 @@ var init_tensorlake = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return r.entries.map((e) => ({ name: e.name, path: `${dir}${e.name}`, isDir: e.is_dir, size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
+      async getUrl(id2, port2, ctx) {
         const cur = await httpJson(box27(ctx, id2), { headers: auth42(ctx) });
-        const exposed_ports = [.../* @__PURE__ */ new Set([...cur.exposed_ports ?? [], port])];
+        const exposed_ports = [.../* @__PURE__ */ new Set([...cur.exposed_ports ?? [], port2])];
         await http(box27(ctx, id2), { method: "PATCH", headers: auth42(ctx), body: { exposed_ports, allow_unauthenticated_access: true } });
-        return `https://${port}-${id2}.sandbox.tensorlake.ai`;
+        return `https://${port2}-${id2}.sandbox.tensorlake.ai`;
+      },
+      async setNetwork(id2, network, ctx) {
+        const want = tensorlakeNetwork(network);
+        await http(box27(ctx, id2), { method: "PATCH", headers: auth42(ctx), body: { network: want } });
+        const got = (await httpJson(box27(ctx, id2), { headers: auth42(ctx) })).network;
+        const same2 = (a, b) => JSON.stringify([...a ?? []].sort()) === JSON.stringify([...b].sort());
+        if (!got || got.allow_internet_access !== want.allow_internet_access || !same2(got.allow_out, want.allow_out) || !same2(got.deny_out, want.deny_out)) {
+          throw new Error(`tensorlake sandbox ${id2} didn't take the network policy`);
+        }
       },
       async kill(id2, ctx) {
         await http(box27(ctx, id2), { method: "DELETE", headers: auth42(ctx) });
@@ -18537,16 +23151,41 @@ var init_tensorlake = __esm({
           cursor = page.next_cursor ?? void 0;
         } while (cursor);
         return ids;
+      },
+      // Preparation: the SDK's `snapshotAndWait(id, {snapshotType: "filesystem"})`: a snapshot
+      // request that returns at once, polled until `local_ready` or `completed`. The SDK speaks
+      // through a native module, so the paths here (POST /sandboxes/{id}/snapshot, GET and DELETE
+      // /snapshots/{id}) are read from its strings, not from its JS: not checked against the live
+      // API. A snapshot has no name to list it by, so there is no listPrepared (one a crash leaves
+      // between the snapshot and the ledger write stays until deleted by hand).
+      async snapshotForReuse(id2, _name, ctx) {
+        const r = await httpJson(box27(ctx, id2, "/snapshot"), { headers: auth42(ctx), body: { snapshot_type: "filesystem" } });
+        const deadline = Date.now() + 9e5;
+        for (let status2 = r.status; ; ) {
+          if (status2 === "local_ready" || status2 === "completed") break;
+          if (status2 === "failed" || status2 === "deleting") throw new Error(`tensorlake snapshot ${r.snapshot_id} of ${id2} is ${status2}`);
+          if (Date.now() > deadline) throw new Error(`tensorlake snapshot ${r.snapshot_id} of ${id2} not ready after 900 s (status ${status2})`);
+          await sleep(pollMs(ctx, 1e3));
+          status2 = (await httpJson(`${base43(ctx)}/snapshots/${encodeURIComponent(r.snapshot_id)}`, { headers: auth42(ctx) })).status;
+        }
+        return { ref: r.snapshot_id };
+      },
+      async deletePrepared(ref2, ctx) {
+        try {
+          await http(`${base43(ctx)}/snapshots/${encodeURIComponent(ref2)}`, { method: "DELETE", headers: auth42(ctx) });
+        } catch (err) {
+          if (!(err instanceof HttpError && err.status === 404)) throw err;
+        }
       }
     });
   }
 });
 
 // ../src/providers/thunder.ts
-import { spawn as spawn3 } from "node:child_process";
-import { mkdtemp as mkdtemp2, readFile as readFile7, writeFile as writeFile3 } from "node:fs/promises";
-import { tmpdir as tmpdir2 } from "node:os";
-import { join as join7 } from "node:path";
+import { spawn as spawn5 } from "node:child_process";
+import { mkdtemp as mkdtemp3, readFile as readFile9, writeFile as writeFile5 } from "node:fs/promises";
+import { tmpdir as tmpdir3 } from "node:os";
+import { join as join9 } from "node:path";
 function thunderSshArgs(o) {
   return [
     "-i",
@@ -18568,8 +23207,8 @@ function thunderSshArgs(o) {
   ];
 }
 function run4(bin, args, timeoutMs, onStdout, onStderr) {
-  return new Promise((resolve2, reject) => {
-    const child = spawn3(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+  return new Promise((resolve4, reject) => {
+    const child = spawn5(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     const timer = timeoutMs ? setTimeout(() => child.kill("SIGKILL"), timeoutMs) : void 0;
@@ -18583,32 +23222,32 @@ function run4(bin, args, timeoutMs, onStdout, onStderr) {
     );
     child.on("close", (code) => {
       if (timer) clearTimeout(timer);
-      resolve2({ stdout, stderr, code: code ?? 255 });
+      resolve4({ stdout, stderr, code: code ?? 255 });
     });
   });
 }
 async function sshIdentity(ctx) {
   if (identity && identity.expiresAt - Date.now() > 6e4) return identity;
-  const dir = identity?.dir ?? await mkdtemp2(join7(tmpdir2(), "sbr-thunder-"));
-  const keyPath = join7(dir, "k");
+  const dir = identity?.dir ?? await mkdtemp3(join9(tmpdir3(), "sbr-thunder-"));
+  const keyPath = join9(dir, "k");
   if (!identity) {
     const gen = await run4("ssh-keygen", ["-t", "ed25519", "-N", "", "-f", keyPath, "-q"]);
     if (gen.code !== 0) throw new Error(`ssh-keygen failed: ${gen.stderr}`);
   }
-  const pub = (await readFile7(`${keyPath}.pub`, "utf8")).trim();
+  const pub = (await readFile9(`${keyPath}.pub`, "utf8")).trim();
   const cert = await httpJson(`${base44(ctx)}/sandboxes/ssh-certificate`, {
     headers: auth43(ctx),
     body: { ssh_public_key: pub, workspace_id: ctx.env["TNR_WORKSPACE"] }
   });
   if (!cert.ssh_certificate) throw new Error("thunder returned no ssh certificate");
   const certPath = `${keyPath}-cert.pub`;
-  await writeFile3(certPath, `${cert.ssh_certificate.trim()}
+  await writeFile5(certPath, `${cert.ssh_certificate.trim()}
 `, { mode: 384 });
   identity = {
     dir,
     keyPath,
     certPath,
-    knownHosts: join7(dir, "known_hosts"),
+    knownHosts: join9(dir, "known_hosts"),
     expiresAt: cert.expires_at ? Date.parse(cert.expires_at) : Date.now() + 10 * 6e4
   };
   return identity;
@@ -18622,6 +23261,10 @@ async function target(id2, ctx) {
   sshTargets.set(id2, sbx2.ssh);
   return sbx2.ssh;
 }
+function thunderNetworkPolicy(n) {
+  if (n.mode !== "limited") return { internet_access: "closed" };
+  return { internet_access: "restricted", cidr_allowlist: cidrs(n.allow, { v4: true }), domain_allowlist: hostNames(n.allow) };
+}
 var base44, auth43, workspace2, identity, sshTargets, thunderProvider;
 var init_thunder = __esm({
   "../src/providers/thunder.ts"() {
@@ -18629,6 +23272,7 @@ var init_thunder = __esm({
     init_util2();
     init_rest_helpers();
     init_errors2();
+    init_egress2();
     base44 = (ctx) => String(ctx.env["TNR_API_URL"] ?? "https://api.thundercompute.com:8443/v1").replace(/\/+$/, "");
     auth43 = (ctx) => ({ authorization: `Bearer ${ctx.env["TNR_API_TOKEN"]}` });
     workspace2 = (ctx) => ctx.env["TNR_WORKSPACE"] ? `?workspace_id=${encodeURIComponent(ctx.env["TNR_WORKSPACE"])}` : "";
@@ -18648,7 +23292,21 @@ var init_thunder = __esm({
           checked: "2026-11-11"
         },
         pricing: { vcpuSecondUsd: 0.051 / 3600, gibSecondUsd: 0.016 / 3600, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://www.thundercompute.com/docs/sandboxes/pricing.md" },
-        surfaces: { rest: "https://api.thundercompute.com:8443/v1", sdk: ["thunder-sandbox (PyPI)"], cli: "tnr (GPU instances only)" }
+        surfaces: { rest: "https://api.thundercompute.com:8443/v1", sdk: ["thunder-sandbox (PyPI)"], cli: "tnr (GPU instances only)" },
+        // network_policy {internet_access: open | closed | restricted, cidr_allowlist, domain_allowlist}:
+        // IPv4 ranges on any protocol, domains on TLS only (443); private, metadata and other sandboxes'
+        // networks always blocked; enforced on the node, outside the VM. `*.x` depth isn't documented,
+        // so wildcards aren't claimed. Replaceable live (PUT …/network-policy), not used yet.
+        egress: {
+          control: "allowlist",
+          match: ["host", "ip", "cidr4"],
+          hostPorts: [443],
+          setAt: "create",
+          enforced: "outside",
+          blocksPrivate: true,
+          source: "https://pypi.org/project/thunder-sandbox/ (0.9.0 NetworkPolicy, _network_policy_request)",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const started = await httpJson(`${base44(ctx)}/sandboxes/start`, {
@@ -18663,7 +23321,7 @@ var init_thunder = __esm({
               storage_gib: Number(ctx.options["storageGiB"] ?? 10)
             },
             lifetime: { enforce_ttl: true, max_ttl_seconds: spec2.timeoutSec, max_grace_seconds: 30 },
-            network_policy: { internet_access: String(ctx.options["internet"] ?? "open") },
+            network_policy: spec2.compiledNetwork && spec2.compiledNetwork.mode !== "open" ? thunderNetworkPolicy(spec2.compiledNetwork) : { internet_access: String(ctx.options["internet"] ?? "open") },
             workspace_id: ctx.env["TNR_WORKSPACE"]
           }
         });
@@ -18736,23 +23394,23 @@ function api8(ctx, path, init = {}) {
   const { href, headers: headers9 } = url5(ctx, path, init.query);
   return httpJson(href, { method: init.method, body: init.body, headers: headers9, timeoutMs: 12e4 });
 }
-function remember4(name, r) {
+function remember4(name2, r) {
   const s2 = { id: r.session.id, cwd: r.session.cwd ?? "/vercel/sandbox", routes: r.routes ?? [] };
-  cache3.set(name, s2);
+  cache3.set(name2, s2);
   return s2;
 }
-async function get6(name, ctx, resume = false) {
-  const hit = resume ? void 0 : cache3.get(name);
+async function get6(name2, ctx, resume = false) {
+  const hit = resume ? void 0 : cache3.get(name2);
   if (hit) return hit;
-  const r = await api8(ctx, `/v2/sandboxes/${encodeURIComponent(name)}`, { query: { projectId: creds(ctx).projectId, resume: resume ? "true" : void 0 } });
-  return remember4(name, r);
+  const r = await api8(ctx, `/v2/sandboxes/${encodeURIComponent(name2)}`, { query: { projectId: creds(ctx).projectId, resume: resume ? "true" : void 0 } });
+  return remember4(name2, r);
 }
-async function withResume(name, ctx, fn) {
+async function withResume(name2, ctx, fn) {
   try {
-    return await fn(await get6(name, ctx));
+    return await fn(await get6(name2, ctx));
   } catch (err) {
     if (!needsResume(err)) throw err;
-    return fn(await get6(name, ctx, true));
+    return fn(await get6(name2, ctx, true));
   }
 }
 async function* ndjson(body2) {
@@ -18809,23 +23467,23 @@ async function run5(session4, command, o, ctx) {
   const done = await api8(ctx, `/v2/sandboxes/sessions/${session4.id}/cmd/${cmdId}`, { query: { wait: "true" } });
   return { ...out2, exitCode: done.command.exitCode ?? 0 };
 }
-function tarGz(name, data3, mode = 420) {
+function tarGz(name2, data3, mode2 = 420) {
   const enc2 = new TextEncoder();
   const header = (entryName, size, type) => {
     const h = Buffer.alloc(512);
     let prefix = "";
     let base74 = entryName;
     if (enc2.encode(entryName).length > 100) {
-      const cut = entryName.lastIndexOf("/", entryName.length - 1);
-      if (cut > 0 && cut <= 155 && enc2.encode(entryName.slice(cut + 1)).length <= 100) {
-        prefix = entryName.slice(0, cut);
-        base74 = entryName.slice(cut + 1);
+      const cut2 = entryName.lastIndexOf("/", entryName.length - 1);
+      if (cut2 > 0 && cut2 <= 155 && enc2.encode(entryName.slice(cut2 + 1)).length <= 100) {
+        prefix = entryName.slice(0, cut2);
+        base74 = entryName.slice(cut2 + 1);
       } else base74 = entryName.slice(0, 100);
     }
-    const put = (s2, at3, len) => h.write(s2, at3, Math.min(len, Buffer.byteLength(s2)), "utf8");
-    const octal = (n, len) => n.toString(8).padStart(len - 1, "0") + "\0";
+    const put = (s2, at3, len2) => h.write(s2, at3, Math.min(len2, Buffer.byteLength(s2)), "utf8");
+    const octal = (n, len2) => n.toString(8).padStart(len2 - 1, "0") + "\0";
     put(base74, 0, 100);
-    put(octal(mode, 8), 100, 8);
+    put(octal(mode2, 8), 100, 8);
     put(octal(0, 8), 108, 8);
     put(octal(0, 8), 116, 8);
     put(octal(size, 12), 124, 12);
@@ -18842,16 +23500,16 @@ function tarGz(name, data3, mode = 420) {
   };
   const pad = (n) => Buffer.alloc((512 - n % 512) % 512);
   const parts = [];
-  const fits2 = enc2.encode(name).length <= 100 || name.lastIndexOf("/") > 0 && name.lastIndexOf("/") <= 155 && enc2.encode(name.slice(name.lastIndexOf("/") + 1)).length <= 100;
+  const fits2 = enc2.encode(name2).length <= 100 || name2.lastIndexOf("/") > 0 && name2.lastIndexOf("/") <= 155 && enc2.encode(name2.slice(name2.lastIndexOf("/") + 1)).length <= 100;
   if (!fits2) {
-    const body2 = ` path=${name}
+    const body2 = ` path=${name2}
 `;
-    let len = Buffer.byteLength(body2) + 1;
-    while (String(len).length + Buffer.byteLength(body2) !== len) len = String(len).length + Buffer.byteLength(body2);
-    const record2 = Buffer.from(`${len}${body2}`);
+    let len2 = Buffer.byteLength(body2) + 1;
+    while (String(len2).length + Buffer.byteLength(body2) !== len2) len2 = String(len2).length + Buffer.byteLength(body2);
+    const record2 = Buffer.from(`${len2}${body2}`);
     parts.push(header("PaxHeader", record2.length, "x"), record2, pad(record2.length));
   }
-  parts.push(header(name, data3.length, "0"), Buffer.from(data3), pad(data3.length), Buffer.alloc(1024));
+  parts.push(header(name2, data3.length, "0"), Buffer.from(data3), pad(data3.length), Buffer.alloc(1024));
   return gzipSync(Buffer.concat(parts));
 }
 function vercelSecretPolicy(secrets) {
@@ -18862,16 +23520,28 @@ function vercelSecretPolicy(secrets) {
   allow["*"] ??= [];
   return { allow };
 }
-var API2, NO_EXEC_TIMEOUT_MS3, cache3, needsResume, HOBBY_USD, vercelProvider;
+function vercelNetworkPolicy(n, secrets = []) {
+  if (n.mode === "none") return { mode: "deny-all" };
+  const withSecrets = secrets.length ? vercelSecretPolicy(secrets).allow : {};
+  const deny = cidrs(n.deny, { v4: true });
+  if (n.mode === "open") return { allow: { ...withSecrets, "*": [] }, subnets: { deny } };
+  const allow = {};
+  for (const h of hostNames(n.allow)) allow[h] = withSecrets[h] ?? [];
+  const subnets = cidrs(n.allow, { v4: true });
+  return { allow, ...subnets.length ? { subnets: { allow: subnets, deny } } : {} };
+}
+var API2, NO_EXEC_TIMEOUT_MS3, cache3, needsResume, HOBBY_USD, secretsOf, vercelProvider;
 var init_vercel = __esm({
   "../src/providers/vercel.ts"() {
     "use strict";
     init_util2();
+    init_egress2();
     API2 = "https://vercel.com/api";
     NO_EXEC_TIMEOUT_MS3 = 5 * 3600 * 1e3;
     cache3 = /* @__PURE__ */ new Map();
     needsResume = (err) => err instanceof HttpError && (err.status === 410 || err.status === 422 && /"code"\s*:\s*"sandbox_(stopping|snapshotting)"/.test(err.message));
     HOBBY_USD = 5 * 0.128 + 420 * 0.0212;
+    secretsOf = /* @__PURE__ */ new Map();
     vercelProvider = defineProvider({
       info: {
         id: "vercel",
@@ -18901,7 +23571,25 @@ var init_vercel = __esm({
           source: "https://vercel.com/docs/sandbox/pricing"
         },
         surfaces: { rest: "https://api.vercel.com (/v2/sandboxes)", sdk: ["@vercel/sandbox (npm)", "vercel (PyPI)"], cli: "sandbox" },
-        secretInjection: { source: "https://vercel.com/docs/sandbox/concepts/firewall", checked: "2026-12-04" }
+        secretInjection: { source: "https://vercel.com/docs/sandbox/concepts/firewall", checked: "2026-12-04" },
+        prepareVersion: "1",
+        // networkPolicy on create, POST /v2/sandboxes/sessions/{id}/network-policy on a running one.
+        // Domains admit TLS by SNI only (443); subnets are CIDRs on every port; deny beats allow.
+        egress: {
+          control: "allowlist",
+          match: ["host", "ip", "cidr4"],
+          hostPorts: [443],
+          denylist: ["ip", "cidr4"],
+          denyWins: true,
+          setAt: "create",
+          // setNetwork can't read the policy back: the API only accepts it.
+          liveUpdate: "unconfirmed",
+          dnsWithAllowlist: "allowed",
+          enforced: "outside",
+          refused: { wildcard: "vercel's *. wildcards aren't documented to exclude the apex or to match every depth" },
+          source: "https://vercel.com/docs/sandbox/concepts/firewall (npm @vercel/sandbox dist/network-policy.d.ts)",
+          checked: "2026-12-19"
+        }
       },
       isConfigured(ctx) {
         return Boolean(ctx.env["VERCEL_OIDC_TOKEN"] || ctx.env["VERCEL_TOKEN"] && ctx.env["VERCEL_TEAM_ID"] && ctx.env["VERCEL_PROJECT_ID"]);
@@ -18909,22 +23597,24 @@ var init_vercel = __esm({
       async create(spec2, ctx) {
         const ports = ctx.options["ports"] ?? [];
         const vcpus = Math.min(8, Math.max(1, Math.round(spec2.cpu)));
-        const image = spec2.nativeTemplate ?? spec2.image;
-        const r = await api8(ctx, image ? "/v3/sandboxes" : "/v2/sandboxes", {
+        const image = spec2.prepared ? void 0 : spec2.nativeTemplate ?? spec2.image;
+        const r = await api8(ctx, image || spec2.prepared ? "/v3/sandboxes" : "/v2/sandboxes", {
           method: "POST",
           body: {
             projectId: creds(ctx).projectId,
             ports,
             timeout: spec2.timeoutSec * 1e3,
             resources: { vcpus },
-            ...image ? { image } : { runtime: String(ctx.options["runtime"] ?? "node22") },
+            // A prepared environment starts from the snapshot of its build box (`createFromSnapshot`).
+            ...spec2.prepared ? { source: { type: "snapshot", snapshotId: spec2.prepared.ref } } : image ? { image } : { runtime: String(ctx.options["runtime"] ?? "node22") },
             env: spec2.env,
             tags: spec2.metadata,
             persistent: false,
-            ...spec2.nativeSecrets?.length ? { networkPolicy: vercelSecretPolicy(spec2.nativeSecrets) } : {}
+            ...spec2.compiledNetwork ? { networkPolicy: vercelNetworkPolicy(spec2.compiledNetwork, spec2.nativeSecrets) } : spec2.nativeSecrets?.length ? { networkPolicy: vercelSecretPolicy(spec2.nativeSecrets) } : {}
           }
         });
         remember4(r.sandbox.name, r);
+        if (spec2.nativeSecrets?.length) secretsOf.set(r.sandbox.name, spec2.nativeSecrets);
         return { providerSandboxId: r.sandbox.name, cpu: vcpus, memoryMiB: vcpus * 2048 };
       },
       async exec(id2, command, o, ctx) {
@@ -18942,14 +23632,14 @@ var init_vercel = __esm({
       },
       async writeFile(id2, path, data3, ctx) {
         await withResume(id2, ctx, async (s2) => {
-          const name = posix3.relative("/", posix3.isAbsolute(path) ? posix3.normalize(path) : posix3.join(s2.cwd, path));
+          const name2 = posix3.relative("/", posix3.isAbsolute(path) ? posix3.normalize(path) : posix3.join(s2.cwd, path));
           const { href, headers: headers9 } = url5(ctx, `/v2/sandboxes/sessions/${s2.id}/fs/write`);
-          await http(href, { method: "POST", headers: { ...headers9, "content-type": "application/gzip", "x-cwd": "/" }, raw: tarGz(name, data3), timeoutMs: 6e5 });
+          await http(href, { method: "POST", headers: { ...headers9, "content-type": "application/gzip", "x-cwd": "/" }, raw: tarGz(name2, data3), timeoutMs: 6e5 });
         });
       },
-      async getUrl(id2, port, ctx) {
-        const route = (await get6(id2, ctx)).routes.find((r) => r.port === port);
-        if (!route) throw new Error(`No route for port ${port}`);
+      async getUrl(id2, port2, ctx) {
+        const route = (await get6(id2, ctx)).routes.find((r) => r.port === port2);
+        if (!route) throw new Error(`No route for port ${port2}`);
         return `https://${route.subdomain}.vercel.run`;
       },
       async setTimeout(id2, timeoutSec, ctx) {
@@ -18962,17 +23652,39 @@ var init_vercel = __esm({
       async resume(id2, ctx) {
         await get6(id2, ctx, true);
       },
+      async setNetwork(id2, n, ctx) {
+        await withResume(id2, ctx, (s2) => api8(ctx, `/v2/sandboxes/sessions/${s2.id}/network-policy`, { method: "POST", body: vercelNetworkPolicy(n, secretsOf.get(id2)) }));
+      },
       async kill(id2, ctx) {
         await get6(id2, ctx);
         cache3.delete(id2);
+        secretsOf.delete(id2);
         await api8(ctx, `/v2/sandboxes/${encodeURIComponent(id2)}`, { method: "DELETE", query: { projectId: creds(ctx).projectId } });
+      },
+      // Preparation: the SDK's `sandbox.snapshot({expiration})` (POST
+      // /v2/sandboxes/sessions/{id}/snapshot), which stops the sandbox. A snapshot carries no name
+      // to list it by, so there is no listPrepared: each expires by itself (`expiration`, default
+      // 14 days, `options.preparedExpirationMs`; 0 keeps it), which is how one a crash left behind
+      // goes, and the router rebuilds an expired one.
+      async snapshotForReuse(id2, _name, ctx) {
+        const s2 = await get6(id2, ctx);
+        const expiration = Number(ctx.options["preparedExpirationMs"] ?? 14 * 864e5);
+        const r = await api8(ctx, `/v2/sandboxes/sessions/${s2.id}/snapshot`, { method: "POST", body: { expiration } });
+        return { ref: r.snapshot.id, bytes: r.snapshot.sizeBytes, expiresAt: r.snapshot.expiresAt ? new Date(r.snapshot.expiresAt).toISOString() : void 0 };
+      },
+      async deletePrepared(ref2, ctx) {
+        try {
+          await api8(ctx, `/v2/sandboxes/snapshots/${encodeURIComponent(ref2)}`, { method: "DELETE" });
+        } catch (err) {
+          if (!(err instanceof HttpError && (err.status === 404 || err.status === 410))) throw err;
+        }
       }
     });
   }
 });
 
 // ../src/providers/together.ts
-import { createHash as createHash11, randomUUID as randomUUID24 } from "node:crypto";
+import { createHash as createHash14, randomUUID as randomUUID25 } from "node:crypto";
 async function retrying(ctx, fn, retryAny = false) {
   const base74 = pollMs(ctx, 500);
   for (let attempt = 1; ; attempt++) {
@@ -19030,7 +23742,7 @@ async function snapshotFromImage(image, alias, ctx) {
   const auth73 = keyHeaders(ctx);
   const context = tarGz("Dockerfile", new TextEncoder().encode(`FROM ${image}
 `));
-  const imageName2 = `image-${randomUUID24().toLowerCase()}:${randomUUID24().toLowerCase()}`;
+  const imageName2 = `image-${randomUUID25().toLowerCase()}:${randomUUID25().toLowerCase()}`;
   const submitted = await retrying(
     ctx,
     () => {
@@ -19081,7 +23793,7 @@ async function followBuild(build, buildId, ctx) {
     await sleep(pollMs(ctx, 1e3));
   }
 }
-var API3, NO_EXEC_TIMEOUT_MS4, STREAM_ATTEMPTS, RETRYABLE, baseUrl4, bearer2, keyHeaders, sbxPath2, waitFor3, agents, filePath2, imageSnapshots, togetherProvider;
+var API3, NO_EXEC_TIMEOUT_MS4, STREAM_ATTEMPTS, RETRYABLE, baseUrl4, bearer2, keyHeaders, sbxPath2, waitFor3, agents, filePath2, PREPARED_TAG2, imageSnapshots, togetherProvider;
 var init_together = __esm({
   "../src/providers/together.ts"() {
     "use strict";
@@ -19100,10 +23812,13 @@ var init_together = __esm({
     waitFor3 = (id2, ctx) => api9(ctx, `${sbxPath2(id2)}/wait`, { method: "POST", timeoutMs: 3e5 });
     agents = /* @__PURE__ */ new Map();
     filePath2 = (a, kind, path) => `${a.url}/api/v1/${kind}/${encodeURIComponent(path)}`;
+    PREPARED_TAG2 = "sandboxrouting.prepared";
     imageSnapshots = /* @__PURE__ */ new Map();
     togetherProvider = defineProvider({
       info: {
         id: "together",
+        // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+        envAtCreate: false,
         name: "Together Code Sandbox",
         homepage: "https://docs.together.ai/docs/together-code-sandbox",
         env: ["TOGETHER_API_KEY"],
@@ -19117,17 +23832,19 @@ var init_together = __esm({
         },
         // $0.01486 per credit; works out to $0.0446/vCPU-h + $0.0149/GiB-h.
         pricing: { vcpuSecondUsd: 0.0446 / 3600, gibSecondUsd: 0.0149 / 3600, defaultCpu: 1, defaultMemoryMiB: 2048, source: "https://docs.together.ai/docs/together-code-sandbox" },
-        surfaces: { rest: "https://api.bartender.codesandbox.io", sdk: ["together-sandbox (npm)", "together-sandbox (PyPI)"], cli: "together-sandbox" }
+        surfaces: { rest: "https://api.bartender.codesandbox.io", sdk: ["together-sandbox (npm)", "together-sandbox (PyPI)"], cli: "together-sandbox" },
+        prepareVersion: "1"
       },
       async create(spec2, ctx) {
         let snapshot;
         const alias = spec2.nativeTemplate ?? ctx.options["snapshot"];
-        if (alias) snapshot = { snapshot_alias: alias };
+        if (spec2.prepared) snapshot = { snapshot_id: spec2.prepared.ref };
+        else if (alias) snapshot = { snapshot_alias: alias };
         else {
           const image = spec2.image ?? String(ctx.options["image"] ?? "python:3.12-slim");
           let pending2 = imageSnapshots.get(image);
           if (!pending2) {
-            pending2 = snapshotFromImage(image, `sbr-${createHash11("sha256").update(image).digest("hex").slice(0, 12)}`, ctx);
+            pending2 = snapshotFromImage(image, `sbr-${createHash14("sha256").update(image).digest("hex").slice(0, 12)}`, ctx);
             imageSnapshots.set(image, pending2);
             pending2.catch(() => imageSnapshots.delete(image));
           }
@@ -19210,8 +23927,10 @@ var init_together = __esm({
       },
       async kill(id2, ctx) {
         agents.delete(id2);
-        await api9(ctx, `${sbxPath2(id2)}/terminate`, { method: "POST", body: {} });
+        const asked = await api9(ctx, `${sbxPath2(id2)}/terminate`, { method: "POST", body: {} }).then(() => void 0, (err) => err);
         const s2 = await waitFor3(id2, ctx);
+        if (asked && s2.status === "terminated") return;
+        if (asked) throw asked;
         if (s2.status !== "terminated") throw lifecycleError(s2, "terminated");
       },
       async listAlive(ctx) {
@@ -19224,6 +23943,40 @@ var init_together = __esm({
           cursor = page.next_cursor;
         } while (cursor);
         return ids;
+      },
+      // Preparation: a sandbox snapshots itself as it terminates (POST /sandboxes/{id}/terminate
+      // with `snapshot: {memory, aliases, ttl, tags}`, then /wait), so taking the artifact ends the
+      // build box. The artifact's name is an alias and a tag; the snapshot's id boots later
+      // sandboxes. Delete is the SDK's `snapshots.retire(id)`: it can no longer start sandboxes and
+      // goes once nothing references it.
+      async snapshotForReuse(id2, name2, ctx) {
+        agents.delete(id2);
+        await api9(ctx, `${sbxPath2(id2)}/terminate`, { method: "POST", body: { snapshot: { memory: false, aliases: [name2], tags: { [PREPARED_TAG2]: name2 } } } });
+        const s2 = await waitFor3(id2, ctx);
+        if (s2.status !== "terminated") throw lifecycleError(s2, "terminated");
+        const snap = await api9(ctx, `/snapshots/@${encodeURIComponent(name2)}`);
+        return { ref: snap.id, bytes: snap.byte_size };
+      },
+      async deletePrepared(ref2, ctx) {
+        try {
+          await api9(ctx, `/snapshots/${encodeURIComponent(ref2)}/retire`, { method: "POST" });
+        } catch (err) {
+          if (!(err instanceof HttpError && err.status === 404)) throw err;
+        }
+      },
+      async listPrepared(prefix, ctx) {
+        const out2 = [];
+        let cursor;
+        do {
+          const q = new URLSearchParams({ limit: "100", exclude_retired: "true", ...cursor ? { cursor } : {} });
+          const page = await api9(ctx, `/snapshots?${q}`);
+          for (const snap of page.data) {
+            const name2 = snap.tags?.[PREPARED_TAG2];
+            if (name2?.startsWith(prefix)) out2.push({ ref: snap.id, name: name2 });
+          }
+          cursor = page.next_cursor;
+        } while (cursor);
+        return out2;
       }
     });
   }
@@ -19233,17 +23986,24 @@ var init_together = __esm({
 function api10(ctx, path, init = {}) {
   return httpJson(`${base45(ctx)}${path}`, { ...init, headers: { "X-Box-Api-Key": ctx.env["UPSTASH_BOX_API_KEY"] ?? "" }, timeoutMs: TIMEOUT_MS2 });
 }
-var WORKSPACE2, TIMEOUT_MS2, base45, box28, resolve, RUNTIMES, upstashProvider;
+function upstashNetworkPolicy(n) {
+  if (n.mode === "none") return { mode: "deny-all" };
+  if (n.mode === "open") return void 0;
+  const denied = cidrs(n.deny, { v4: true });
+  return { mode: "custom", allowed_domains: hostNames(n.allow), allowed_cidrs: cidrs(n.allow, { v4: true }), ...denied.length ? { denied_cidrs: denied } : {} };
+}
+var WORKSPACE2, TIMEOUT_MS2, base45, box28, resolve3, RUNTIMES, upstashProvider;
 var init_upstash = __esm({
   "../src/providers/upstash.ts"() {
     "use strict";
     init_util2();
     init_rest_helpers();
+    init_egress2();
     WORKSPACE2 = "/workspace/home";
     TIMEOUT_MS2 = 6e5;
     base45 = (ctx) => (ctx.env["UPSTASH_BOX_BASE_URL"] ?? "https://us-east-1.box.upstash.com").replace(/\/$/, "");
     box28 = (id2) => `/v2/box/${id2}`;
-    resolve = (path) => path.startsWith("/") ? path : `${WORKSPACE2}/${path}`;
+    resolve3 = (path) => path.startsWith("/") ? path : `${WORKSPACE2}/${path}`;
     RUNTIMES = ["node", "python", "golang", "ruby", "rust", "node-alpine", "python-alpine", "golang-alpine", "ruby-alpine", "rust-alpine"];
     upstashProvider = defineProvider({
       info: {
@@ -19264,14 +24024,38 @@ var init_upstash = __esm({
         },
         // $0.10 per active CPU-hour for a Small box (2 vCPU / 4 GB); memory is free.
         pricing: { vcpuSecondUsd: 0.05 / 3600, gibSecondUsd: 0, defaultCpu: 2, defaultMemoryMiB: 4096, billing: "active-cpu", source: "https://upstash.com/docs/box/overall/pricing" },
-        surfaces: { rest: "https://us-east-1.box.upstash.com", sdk: ["@upstash/box (npm)", "upstash-box (PyPI)"], cli: "@upstash/box-cli" }
+        surfaces: { rest: "https://us-east-1.box.upstash.com", sdk: ["@upstash/box (npm)", "upstash-box (PyPI)"], cli: "@upstash/box-cli" },
+        prepareVersion: "1",
+        // deny-all, or custom: allowed domains (`*.x` any depth, not the apex) and CIDRs, denied CIDRs
+        // winning. Private ranges are always blocked. An ephemeral box can't change it later.
+        egress: {
+          control: "allowlist",
+          match: ["host", "wildcard", "ip", "cidr4"],
+          denylist: ["ip", "cidr4"],
+          denyWins: true,
+          openDeny: false,
+          setAt: "create",
+          enforced: "outside",
+          blocksPrivate: true,
+          source: "https://upstash.com/docs/box/overall/network-policy",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const runtime4 = RUNTIMES.includes(spec2.nativeTemplate ?? "") ? spec2.nativeTemplate : "python";
         const size = spec2.cpu > 4 ? "large" : spec2.cpu > 2 ? "medium" : "small";
-        const created = await api10(ctx, "/v2/box", {
+        const policy = spec2.compiledNetwork && upstashNetworkPolicy(spec2.compiledNetwork);
+        const created = await api10(ctx, spec2.prepared ? "/v2/box/from-snapshot" : "/v2/box", {
           method: "POST",
-          body: { ephemeral: true, size, ttl: Math.min(259200, spec2.timeoutSec), runtime: runtime4, env_vars: spec2.env }
+          body: {
+            ...spec2.prepared ? { snapshot_id: spec2.prepared.ref } : {},
+            ephemeral: true,
+            size,
+            ttl: Math.min(259200, spec2.timeoutSec),
+            runtime: runtime4,
+            env_vars: spec2.env,
+            ...policy ? { network_policy: policy } : spec2.prepared ? { network_policy: { mode: "allow-all" } } : {}
+          }
         });
         return { providerSandboxId: created.id, cpu: size === "small" ? 2 : size === "medium" ? 4 : 8 };
       },
@@ -19284,14 +24068,14 @@ var init_upstash = __esm({
         return { stdout, stderr, exitCode: r.exit_code ?? -1 };
       },
       async readFile(id2, path, ctx) {
-        const r = await api10(ctx, `${box28(id2)}/files/read?path=${encodeURIComponent(resolve(path))}&encoding=base64`);
+        const r = await api10(ctx, `${box28(id2)}/files/read?path=${encodeURIComponent(resolve3(path))}&encoding=base64`);
         return Buffer.from(r.content, "base64");
       },
       async writeFile(id2, path, data3, ctx) {
-        await api10(ctx, `${box28(id2)}/files/write`, { method: "POST", body: { path: resolve(path), content: Buffer.from(data3).toString("base64"), encoding: "base64" } });
+        await api10(ctx, `${box28(id2)}/files/write`, { method: "POST", body: { path: resolve3(path), content: Buffer.from(data3).toString("base64"), encoding: "base64" } });
       },
       async listFiles(id2, path, ctx) {
-        const qs = path ? `?folder=${encodeURIComponent(resolve(path))}` : "";
+        const qs = path ? `?folder=${encodeURIComponent(resolve3(path))}` : "";
         const r = await api10(ctx, `${box28(id2)}/files/list${qs}`);
         return (r.files ?? []).map((f) => ({ name: f.name, path: f.path, isDir: f.is_dir, size: f.size }));
       },
@@ -19300,19 +24084,43 @@ var init_upstash = __esm({
       },
       async listAlive(ctx) {
         return (await api10(ctx, "/v2/box")).map((b) => b.id);
+      },
+      // Preparation: the SDK's `box.snapshot({name})` (POST /v2/box/{id}/snapshots), polled through
+      // the box's snapshot list until it leaves `creating`. The SDK's own docs say ephemeral boxes
+      // don't snapshot while its EphemeralBox class offers it: if the API refuses, the build fails
+      // and backs off like any other. Snapshots are listed only per box, and the build box is gone,
+      // so there is no listPrepared; delete is the account-level DELETE /v2/box/snapshots {ids}.
+      async snapshotForReuse(id2, name2, ctx) {
+        let snap = await api10(ctx, `${box28(id2)}/snapshots`, { method: "POST", body: { name: name2 } });
+        const deadline = Date.now() + 9e5;
+        while (snap.status === "creating") {
+          if (Date.now() > deadline) throw new Error(`upstash: snapshot ${name2} of ${id2} still creating after 900 s`);
+          await sleep(pollMs(ctx, 2e3));
+          const list2 = await api10(ctx, `${box28(id2)}/snapshots`);
+          snap = list2.snapshots?.find((x) => x.id === snap.id) ?? snap;
+        }
+        if (snap.status === "error") throw new Error(`upstash: snapshot ${name2} of ${id2} failed`);
+        return { ref: snap.id };
+      },
+      async deletePrepared(ref2, ctx) {
+        try {
+          await api10(ctx, "/v2/box/snapshots", { method: "DELETE", body: { ids: [ref2] } });
+        } catch (err) {
+          if (!(err instanceof HttpError && err.status === 404)) throw err;
+        }
       }
     });
   }
 });
 
 // ../src/providers/zipbox.ts
-import { createHash as createHash12 } from "node:crypto";
+import { createHash as createHash15 } from "node:crypto";
 function zipboxTier(cpu, memoryMiB) {
   return TIERS3.find((t) => t.cpu >= cpu && t.memoryMiB >= memoryMiB) ?? TIERS3[TIERS3.length - 1];
 }
 function zipboxNames(ctx) {
   const size = Math.min(250, Math.max(1, Number(ctx.options["pool"] ?? 32)));
-  const prefix = String(ctx.options["namePrefix"] ?? `sbr-${createHash12("sha256").update(String(ctx.env["ZIPBOX_API_KEY"] ?? "")).digest("hex").slice(0, 10)}`);
+  const prefix = String(ctx.options["namePrefix"] ?? `sbr-${createHash15("sha256").update(String(ctx.env["ZIPBOX_API_KEY"] ?? "")).digest("hex").slice(0, 10)}`);
   return Array.from({ length: size }, (_, i) => `${prefix}-${String(i).padStart(2, "0")}`);
 }
 async function reach(ctx, id2) {
@@ -19343,7 +24151,7 @@ async function waitReady4(ctx, id2) {
     return httpJson(box29(ctx, id2), { headers: auth44(ctx) });
   }
 }
-var base46, auth44, box29, TIERS3, idOf2, STUCK, access4, refused4, zipboxProvider;
+var base46, auth44, box29, TIERS3, idOf2, STUCK, access4, refused5, zipboxProvider;
 var init_zipbox = __esm({
   "../src/providers/zipbox.ts"() {
     "use strict";
@@ -19361,7 +24169,7 @@ var init_zipbox = __esm({
     idOf2 = (b) => b.sandboxId ?? b.id;
     STUCK = /* @__PURE__ */ new Set(["paused", "start_failed", "deleting", "gone"]);
     access4 = grantCache();
-    refused4 = refusals("zipbox", [{ status: 403, body: /machine_limit_reached/, kind: "quota", why: "the account's 250 box names are used up" }]);
+    refused5 = refusals("zipbox", [{ status: 403, body: /machine_limit_reached/, kind: "quota", why: "the account's 250 box names are used up" }]);
     zipboxProvider = defineProvider({
       info: {
         id: "zipbox",
@@ -19386,19 +24194,19 @@ var init_zipbox = __esm({
         const size = zipboxTier(spec2.cpu, spec2.memoryMiB);
         const seed = spec2.metadata["sandboxrouting.id"] ?? `${Date.now()}-${Math.random()}`;
         const names = zipboxNames(ctx);
-        const start2 = parseInt(createHash12("sha256").update(seed).digest("hex").slice(0, 8), 16) % names.length;
+        const start2 = parseInt(createHash15("sha256").update(seed).digest("hex").slice(0, 8), 16) % names.length;
         let made;
-        for (const name of [...names.slice(start2), ...names.slice(0, start2)]) {
+        for (const name2 of [...names.slice(start2), ...names.slice(0, start2)]) {
           try {
             made = await httpJson(`${base46(ctx)}/sandbox/identity/claim`, {
-              headers: { ...auth44(ctx), "idempotency-key": `${seed}:${name}` },
-              body: { name, tier: size.tier },
+              headers: { ...auth44(ctx), "idempotency-key": `${seed}:${name2}` },
+              body: { name: name2, tier: size.tier },
               timeoutMs: 12e4
             });
             break;
           } catch (err) {
             if (err instanceof HttpError && err.status === 409) continue;
-            throw refused4(err);
+            throw refused5(err);
           }
         }
         if (!made) throw new HttpError(429, "zipbox: every name in the pool has a box (too many sandboxes at once; raise options.pool)");
@@ -19443,11 +24251,11 @@ var init_zipbox = __esm({
         return new Uint8Array(await (await onBox2(ctx, id2, `/files/download?path=${encodeURIComponent(path)}`, {})).arrayBuffer());
       },
       async writeFile(id2, path, data3, ctx) {
-        const cut = path.lastIndexOf("/");
-        const dir = cut > 0 ? path.slice(0, cut) : "/";
-        const name = path.slice(cut + 1);
+        const cut2 = path.lastIndexOf("/");
+        const dir = cut2 > 0 ? path.slice(0, cut2) : "/";
+        const name2 = path.slice(cut2 + 1);
         await onBox2(ctx, id2, "/files/mutate", { body: { action: "mkdir", path: dir } }).catch(() => void 0);
-        await onBox2(ctx, id2, `/files/write?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}`, {
+        await onBox2(ctx, id2, `/files/write?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name2)}`, {
           method: "POST",
           headers: { "content-type": "application/octet-stream" },
           raw: data3
@@ -19615,25 +24423,31 @@ var init_zode = __esm({
 });
 
 // ../src/providers/oblien.ts
-import { randomUUID as randomUUID25 } from "node:crypto";
+import { randomUUID as randomUUID26 } from "node:crypto";
 async function token4(ctx, id2) {
   return tokens3.get(`${api11(ctx)}|${id2}`, async () => {
     const r = await httpJson(vmUrl(ctx, id2, "/runtime-api-access/token", "v2"), { headers: auth46(ctx) });
     return { value: r.token, expiresAt: Date.parse(r.expires_at ?? "") || Date.now() + 12e4 };
   });
 }
-var api11, gateway2, auth46, vmUrl, gone11, refused5, tokens3, vmOf2, provisioning, isReady2, oblienProvider;
+function oblienNetwork(n) {
+  if (n.mode === "none") return { allow_internet: false };
+  if (n.mode === "open") return { allow_internet: true, egress: [] };
+  return { allow_internet: true, egress: cidrs(n.allow, { v4: true }) };
+}
+var api11, gateway2, auth46, vmUrl, gone11, refused6, tokens3, vmOf2, provisioning, isReady2, oblienProvider;
 var init_oblien = __esm({
   "../src/providers/oblien.ts"() {
     "use strict";
     init_util2();
     init_rest_helpers();
+    init_egress2();
     api11 = (ctx) => String(ctx.env["OBLIEN_API_URL"] ?? "https://api.oblien.com").replace(/\/+$/, "");
     gateway2 = (ctx) => String(ctx.env["OBLIEN_RUNTIME_URL"] ?? "https://vm.oblien.com").replace(/\/+$/, "");
     auth46 = (ctx) => ({ "x-client-id": String(ctx.env["OBLIEN_CLIENT_ID"]), "x-client-secret": String(ctx.env["OBLIEN_CLIENT_SECRET"]) });
     vmUrl = (ctx, id2, path = "", version2 = "v1") => `${api11(ctx)}/${version2}/vms/${encodeURIComponent(id2)}${path}`;
     gone11 = (err) => err instanceof HttpError && (err.status === 404 || err.status === 410);
-    refused5 = refusals("oblien", [
+    refused6 = refusals("oblien", [
       { status: 402, body: /SANDBOX_LIMIT_REACHED|RUNNING_POOL_REACHED/, kind: "rate_limit", why: "plan limit on VMs at once" },
       { status: 403, body: /RESOURCE_NOT_ALLOWED/, kind: "quota", why: "size over the plan's limit" }
     ]);
@@ -19655,7 +24469,21 @@ var init_oblien = __esm({
         freeTier: { tier: { kind: "none" }, notes: "Pay as you go from a funded wallet; account plans add a balance of unstated size.", source: "https://oblien.com/pricing", checked: "2026-11-21" },
         // CPU billed as used; RAM reserved for every second the VM holds it.
         pricing: { vcpuSecondUsd: 0.03 / 3600, gibSecondUsd: 8e-3 / 3600, billing: "active-cpu", defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://oblien.com/pricing" },
-        surfaces: { rest: "https://api.oblien.com/v1 + vm.oblien.com", sdk: ["oblien (npm)"], cli: "oblien", mcp: "docs: oblien.com/docs/mcp" }
+        surfaces: { rest: "https://api.oblien.com/v1 + vm.oblien.com", sdk: ["oblien (npm)"], cli: "oblien", mcp: "docs: oblien.com/docs/mcp" },
+        // Set by `PATCH /v1/vms/:id/network` once the VM exists: internet off, or an egress list of
+        // up to 50 IPv4 addresses and CIDRs (every port). Names aren't matched; DNS still resolves.
+        egress: {
+          control: "allowlist",
+          match: ["ip", "cidr4"],
+          maxEntries: 50,
+          setAt: "after-create",
+          // setNetwork can't read the policy back: the API only accepts it.
+          liveUpdate: "unconfirmed",
+          dnsWithAllowlist: "allowed",
+          enforced: "outside",
+          source: "https://oblien.com/docs/api/network.md",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const cpus = Math.min(12, Math.max(0.1, spec2.cpu));
@@ -19664,7 +24492,7 @@ var init_oblien = __esm({
         try {
           first = vmOf2(
             await httpJson(`${api11(ctx)}/v1/vms`, {
-              headers: { ...auth46(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID25() },
+              headers: { ...auth46(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID26() },
               body: {
                 name: spec2.metadata["sandboxrouting.id"],
                 image: spec2.nativeTemplate ?? spec2.image,
@@ -19682,7 +24510,7 @@ var init_oblien = __esm({
             })
           );
         } catch (err) {
-          throw refused5(err);
+          throw refused6(err);
         }
         const id2 = first.id;
         try {
@@ -19722,12 +24550,16 @@ var init_oblien = __esm({
         });
         return r.entries.map((e) => ({ name: e.name, path: e.path, isDir: e.type === "directory", size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
-        const r = await httpJson(vmUrl(ctx, id2, "/public-access"), { headers: auth46(ctx), body: { port } });
+      async getUrl(id2, port2, ctx) {
+        const r = await httpJson(vmUrl(ctx, id2, "/public-access"), { headers: auth46(ctx), body: { port: port2 } });
         return r.port.url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         await http(vmUrl(ctx, id2, "/ping"), { headers: auth46(ctx), body: { ttl_seconds: Math.max(1, Math.ceil(timeoutSec)) } });
+      },
+      async setNetwork(id2, network, ctx) {
+        const want = oblienNetwork(network);
+        await httpJson(vmUrl(ctx, id2, "/network"), { method: "PATCH", headers: auth46(ctx), body: want });
       },
       async pause(id2, ctx) {
         await http(vmUrl(ctx, id2, "/pause"), { method: "POST", headers: auth46(ctx) });
@@ -19755,7 +24587,7 @@ var init_oblien = __esm({
 });
 
 // ../src/providers/runta.ts
-import { randomUUID as randomUUID26 } from "node:crypto";
+import { randomUUID as randomUUID27 } from "node:crypto";
 async function execStream(ctx, id2, command, args, env, timeoutMs) {
   const url6 = new URL(base48(ctx));
   url6.protocol = url6.protocol === "https:" ? "wss:" : "ws:";
@@ -19800,7 +24632,7 @@ async function guarded(ctx, id2, send4) {
     }
   }
 }
-var base48, auth47, rt2, gone12, refused6, FAILED, CLIENT_TIMEOUT_MS, MAX_OUTPUT_BYTES, read, destroy3, runtaProvider;
+var base48, auth47, rt2, gone12, refused7, FAILED, CLIENT_TIMEOUT_MS, MAX_OUTPUT_BYTES, read, destroy3, runtaProvider;
 var init_runta = __esm({
   "../src/providers/runta.ts"() {
     "use strict";
@@ -19811,7 +24643,7 @@ var init_runta = __esm({
     auth47 = (ctx) => ({ authorization: `Bearer ${ctx.env["RUNTA_API_KEY"]}` });
     rt2 = (ctx, id2, path = "") => `${base48(ctx)}/v2/runtimes/${encodeURIComponent(id2)}${path}`;
     gone12 = (err) => err instanceof HttpError && (err.status === 404 || err.status === 410);
-    refused6 = refusals("runta", [{ status: 403, body: /tenant_blocked/, kind: "quota", why: "account blocked (billing)" }]);
+    refused7 = refusals("runta", [{ status: 403, body: /tenant_blocked/, kind: "quota", why: "account blocked (billing)" }]);
     FAILED = ["error", "crashed", "deleting", "shutdown"];
     CLIENT_TIMEOUT_MS = 3e4;
     MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -19844,7 +24676,7 @@ var init_runta = __esm({
         let made;
         try {
           made = (await httpJson(`${base48(ctx)}/v2/runtimes`, {
-            headers: { ...auth47(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID26() },
+            headers: { ...auth47(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID27() },
             body: {
               name: sbrName(spec2),
               environment_variables: spec2.env,
@@ -19857,7 +24689,7 @@ var init_runta = __esm({
             timeoutMs: 3e5
           })).data;
         } catch (err) {
-          throw refused6(err);
+          throw refused7(err);
         }
         try {
           let cur = made;
@@ -19942,7 +24774,7 @@ var init_runta = __esm({
 });
 
 // ../src/providers/saas-sandbox.ts
-import { randomUUID as randomUUID27 } from "node:crypto";
+import { randomUUID as randomUUID28 } from "node:crypto";
 function saasSize(cpu, memoryMiB) {
   if (cpu <= 2 && memoryMiB <= 4096) return { size: "small", cpu: 2, memoryMiB: 4096 };
   if (cpu <= 4 && memoryMiB <= 8192) return { size: "medium", cpu: 4, memoryMiB: 8192 };
@@ -19962,6 +24794,8 @@ var init_saas_sandbox = __esm({
     saasSandboxProvider = defineProvider({
       info: {
         id: "saas-sandbox",
+        // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+        envAtCreate: false,
         name: "Sandbox as a Service",
         homepage: "https://sandbox-as-a-service.com",
         env: ["AAS_API_KEY"],
@@ -19989,7 +24823,7 @@ var init_saas_sandbox = __esm({
       async create(spec2, ctx) {
         const size = saasSize(spec2.cpu, spec2.memoryMiB);
         const r = await httpJson(`${base49(ctx)}/sandboxes`, {
-          headers: { ...auth48(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID27() },
+          headers: { ...auth48(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID28() },
           body: {
             size: size.size,
             name: spec2.metadata["sandboxrouting.id"],
@@ -20044,8 +24878,8 @@ var init_saas_sandbox = __esm({
         const dir = (r.path ?? path).replace(/\/+$/, "");
         return r.entries.map((e) => ({ name: e.name, path: `${dir}/${e.name}`, isDir: e.type === "dir", size: e.size_bytes ?? void 0 }));
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box31(ctx, id2, "/ports"), { headers: auth48(ctx), body: { port } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box31(ctx, id2, "/ports"), { headers: auth48(ctx), body: { port: port2 } })).url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         const cur = await httpJson(box31(ctx, id2), { headers: auth48(ctx) });
@@ -20196,7 +25030,7 @@ var init_sandbox0 = __esm({
 });
 
 // ../src/providers/stateset.ts
-import { randomUUID as randomUUID28 } from "node:crypto";
+import { randomUUID as randomUUID29 } from "node:crypto";
 function statesetResources(cpu, memoryMiB) {
   return { cpus: String(Math.max(0.25, cpu)), memory: `${Math.max(128, Math.ceil(memoryMiB))}Mi` };
 }
@@ -20242,7 +25076,7 @@ var init_stateset = __esm({
       async create(spec2, ctx) {
         let r;
         r = await httpJson(`${base51(ctx)}/sandbox/create`, {
-          headers: { ...auth50(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID28() },
+          headers: { ...auth50(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID29() },
           body: {
             ...statesetResources(spec2.cpu, spec2.memoryMiB),
             resource_class: "dedicated",
@@ -20285,7 +25119,7 @@ var init_stateset = __esm({
       async exec(id2, command, o, ctx) {
         const timeout = Math.min(6e5, Math.max(1e3, Math.ceil((o.timeoutSec ?? 600) * 1e3)));
         const r = await httpJson(sb3(ctx, id2, "/execute"), {
-          headers: { ...auth50(ctx), "idempotency-key": randomUUID28() },
+          headers: { ...auth50(ctx), "idempotency-key": randomUUID29() },
           body: { command, working_dir: o.cwd, env: o.env, timeout, stream: false },
           timeoutMs: timeout + 6e4
         });
@@ -20349,6 +25183,8 @@ var init_vers = __esm({
     versProvider = defineProvider({
       info: {
         id: "vers",
+        // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+        envAtCreate: false,
         name: "Vers",
         homepage: "https://vers.sh",
         env: ["VERS_API_KEY"],
@@ -20434,7 +25270,7 @@ var init_vers = __esm({
 });
 
 // ../src/providers/watasu.ts
-import { randomUUID as randomUUID29 } from "node:crypto";
+import { randomUUID as randomUUID30 } from "node:crypto";
 async function openSocket(dataPlane2, token5, path) {
   const url6 = new URL(path, dataPlane2.replace(/^http/, "ws"));
   const ws = await WebSocketClient.connect(url6.toString(), { headers: { Authorization: `Bearer ${token5}` }, timeoutMs: SOCKET_TIMEOUT_MS }).catch((err) => {
@@ -20498,17 +25334,17 @@ async function runCommand(dataPlane2, token5, command, o) {
       }
       if (pid === void 0) throw new Error(`watasu: ${streamError ?? "process ended before started frame"}`);
       let last;
-      let opened = false;
-      for (let attempt = 0; attempt < RECONNECTS && !opened; attempt++) {
+      let opened2 = false;
+      for (let attempt = 0; attempt < RECONNECTS && !opened2; attempt++) {
         if (attempt > 0) await sleep(Math.min(2e3, 250 * 2 ** (attempt - 1)));
         try {
           ({ ws, frames } = await openSocket(dataPlane2, token5, `/runtime/v1/process/${encodeURIComponent(String(pid))}/connect?since=${cursor}`));
-          opened = true;
+          opened2 = true;
         } catch (err) {
           last = err;
         }
       }
-      if (!opened) throw last instanceof Error ? last : new Error("watasu: process websocket closed before exit and could not reconnect");
+      if (!opened2) throw last instanceof Error ? last : new Error("watasu: process websocket closed before exit and could not reconnect");
     }
   };
   const limit = (o.timeoutMs && o.timeoutMs > 0 ? o.timeoutMs : DEFAULT_COMMAND_MS) + WAIT_GRACE_MS;
@@ -20525,7 +25361,7 @@ async function runCommand(dataPlane2, token5, command, o) {
     await ws.close().catch(() => void 0);
   }
 }
-var base53, auth52, sb4, gone17, refused7, sandboxOf2, idOf3, DEAD7, SOCKET_TIMEOUT_MS, KEEPALIVE_MS, RECONNECTS, DEFAULT_COMMAND_MS, WAIT_GRACE_MS, exitOf, watasuProvider;
+var base53, auth52, sb4, gone17, refused8, sandboxOf2, idOf3, DEAD7, SOCKET_TIMEOUT_MS, KEEPALIVE_MS, RECONNECTS, DEFAULT_COMMAND_MS, WAIT_GRACE_MS, exitOf, watasuProvider;
 var init_watasu = __esm({
   "../src/providers/watasu.ts"() {
     "use strict";
@@ -20537,7 +25373,7 @@ var init_watasu = __esm({
     auth52 = (ctx) => ({ authorization: `Bearer ${ctx.env["WATASU_API_KEY"]}` });
     sb4 = (ctx, id2, path = "") => `${base53(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
     gone17 = (err) => err instanceof HttpError && (err.status === 404 || err.status === 410);
-    refused7 = refusals("watasu", [{ status: 422, body: /sandbox_quota_exceeded/, kind: "rate_limit", why: "team sandbox quota (running sandboxes, vCPU or memory)" }]);
+    refused8 = refusals("watasu", [{ status: 422, body: /sandbox_quota_exceeded/, kind: "rate_limit", why: "team sandbox quota (running sandboxes, vCPU or memory)" }]);
     sandboxOf2 = (r) => r.sandbox ?? r;
     idOf3 = (s2) => String(s2.id ?? s2.sandbox_id ?? "");
     DEAD7 = ["failed", "lost", "destroyed", "destroying", "killed", "stopped", "stopping"];
@@ -20580,7 +25416,7 @@ var init_watasu = __esm({
         try {
           made = sandboxOf2(
             await httpJson(`${base53(ctx)}/sandboxes`, {
-              headers: { ...auth52(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID29() },
+              headers: { ...auth52(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID30() },
               body: {
                 team: ctx.options["team"],
                 template: spec2.nativeTemplate ?? "base",
@@ -20593,7 +25429,7 @@ var init_watasu = __esm({
             })
           );
         } catch (err) {
-          throw refused7(err);
+          throw refused8(err);
         }
         const id2 = idOf3(made);
         if (!id2) throw new Error("watasu create returned no sandbox id");
@@ -20665,23 +25501,29 @@ var init_watasu = __esm({
 });
 
 // ../src/providers/keln.ts
-import { randomUUID as randomUUID30 } from "node:crypto";
+import { randomUUID as randomUUID31 } from "node:crypto";
 function kelnSize(cpu, memoryMiB) {
   const c = Math.min(4, Math.max(1, Math.ceil(cpu)));
   const gib = Math.ceil(Math.max(1024, memoryMiB) / 1024);
   return { cpu: c, memory_mb: Math.min(16, c * 8, Math.max(c, gib)) * 1024 };
 }
-var base54, auth53, box32, gone18, refused8, metadata2, kelnProvider;
+function kelnNetwork(n) {
+  if (n.mode !== "limited") return { internet: false, allow: [] };
+  const deny = cidrs(n.deny, { v4: true });
+  return { internet: false, allow: cidrs(n.allow, { v4: true }), ...deny.length ? { deny } : {} };
+}
+var base54, auth53, box32, gone18, refused9, metadata2, kelnProvider;
 var init_keln = __esm({
   "../src/providers/keln.ts"() {
     "use strict";
     init_util2();
     init_rest_helpers();
+    init_egress2();
     base54 = (ctx) => String(ctx.env["KELN_SANDBOX_URL"] ?? "https://sandbox.keln.ai").replace(/\/+$/, "");
     auth53 = (ctx) => ({ authorization: `Bearer ${ctx.env["KELN_API_KEY"]}` });
     box32 = (ctx, id2, path = "") => `${base54(ctx)}/v1/sandboxes/${encodeURIComponent(id2)}${path}`;
     gone18 = (err) => err instanceof HttpError && (err.status === 404 || err.status === 410);
-    refused8 = refusals("keln", [{ status: 429, body: /daily_limit/, kind: "quota", why: "sandbox time for the day used up" }]);
+    refused9 = refusals("keln", [{ status: 429, body: /daily_limit/, kind: "quota", why: "sandbox time for the day used up" }]);
     metadata2 = (m4) => Object.fromEntries(
       Object.entries(m4).filter(([k, v]) => k.length <= 40 && v.length <= 500).slice(0, 50)
     );
@@ -20704,7 +25546,23 @@ var init_keln = __esm({
         },
         // 2 vCPU / 4 GiB is $0.166/h.
         pricing: { vcpuSecondUsd: 0.0504 / 3600, gibSecondUsd: 0.0162 / 3600, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://docs.keln.ai/sandboxes/" },
-        surfaces: { rest: "https://sandbox.keln.ai/v1", mcp: "docs.keln.ai/mcp/" }
+        surfaces: { rest: "https://sandbox.keln.ai/v1", mcp: "docs.keln.ai/mcp/" },
+        // network {internet: false, allow, deny}: IPv4 addresses and CIDRs (and domains), deny wins, no
+        // port field; internet:false closes DNS too, so names wouldn't resolve in the box and aren't
+        // claimed (they go through the router's proxy). LOW CONFIDENCE: from @keln.ai/sdk 0.1.0's types
+        // and create body; docs.keln.ai/api was unreachable.
+        egress: {
+          control: "allowlist",
+          match: ["ip", "cidr4"],
+          denylist: ["ip", "cidr4"],
+          denyWins: true,
+          openDeny: false,
+          setAt: "create",
+          dnsWithAllowlist: "blocked",
+          enforced: "outside",
+          source: "https://www.npmjs.com/package/@keln.ai/sdk (0.1.0 dist/types.d.ts Network, dist/sandbox.js)",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const size = kelnSize(spec2.cpu, spec2.memoryMiB);
@@ -20712,18 +25570,19 @@ var init_keln = __esm({
         let r;
         try {
           r = await httpJson(`${base54(ctx)}/v1/sandboxes`, {
-            headers: { ...auth53(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID30() },
+            headers: { ...auth53(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID31() },
             body: {
               ...native?.startsWith("img_") ? { image: native } : native ? { template: native } : {},
               ...size,
               timeout_s: Math.min(86400, Math.max(1, Math.ceil(spec2.timeoutSec))),
               env: spec2.env,
-              metadata: metadata2(spec2.metadata)
+              metadata: metadata2(spec2.metadata),
+              ...spec2.compiledNetwork && spec2.compiledNetwork.mode !== "open" ? { network: kelnNetwork(spec2.compiledNetwork) } : {}
             },
             timeoutMs: 3e5
           });
         } catch (err) {
-          throw refused8(err);
+          throw refused9(err);
         }
         try {
           let cur = r;
@@ -20748,7 +25607,7 @@ var init_keln = __esm({
         let seen = 0;
         for (let attempt = 0; attempt < 5; attempt++) {
           const res = commandId === void 0 ? await http(box32(ctx, id2, "/commands"), {
-            headers: { ...auth53(ctx), accept: "text/event-stream", "idempotency-key": randomUUID30() },
+            headers: { ...auth53(ctx), accept: "text/event-stream", "idempotency-key": randomUUID31() },
             body: { command, cwd: o.cwd, env: o.env, timeout_s },
             timeoutMs
           }) : await http(box32(ctx, id2, `/commands/${encodeURIComponent(commandId)}/events`), {
@@ -20800,12 +25659,12 @@ var init_keln = __esm({
         });
         return r.data.map((e) => ({ name: e.name, path: e.path, isDir: e.type === "dir", size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
+      async getUrl(id2, port2, ctx) {
         const cur = await httpJson(box32(ctx, id2), { headers: auth53(ctx) });
-        const ports = [...(cur.ports ?? []).filter((p) => p.port !== port).map((p) => ({ port: p.port, public: p.public })), { port, public: true }];
+        const ports = [...(cur.ports ?? []).filter((p) => p.port !== port2).map((p) => ({ port: p.port, public: p.public })), { port: port2, public: true }];
         const r = await httpJson(box32(ctx, id2), { method: "PATCH", headers: auth53(ctx), body: { ports } });
-        const url6 = r.ports?.find((p) => p.port === port)?.url;
-        if (!url6) throw new Error(`keln did not open port ${port} on ${id2}`);
+        const url6 = r.ports?.find((p) => p.port === port2)?.url;
+        if (!url6) throw new Error(`keln did not open port ${port2} on ${id2}`);
         return url6;
       },
       async setTimeout(id2, timeoutSec, ctx) {
@@ -20816,7 +25675,7 @@ var init_keln = __esm({
       },
       async resume(id2, ctx) {
         await http(box32(ctx, id2, "/resume"), { method: "POST", headers: auth53(ctx) }).catch((err) => {
-          throw refused8(err);
+          throw refused9(err);
         });
       },
       async kill(id2, ctx) {
@@ -20840,7 +25699,7 @@ var init_keln = __esm({
 });
 
 // ../src/providers/mandala.ts
-import { randomUUID as randomUUID31 } from "node:crypto";
+import { randomUUID as randomUUID32 } from "node:crypto";
 var base55, auth54, pc, gone19, FAILED2, endsInHours, b64, mandalaProvider;
 var init_mandala = __esm({
   "../src/providers/mandala.ts"() {
@@ -20877,7 +25736,7 @@ var init_mandala = __esm({
         const cpu = Math.max(1, Math.ceil(spec2.cpu));
         const ram_mb = Math.max(1024, Math.ceil(spec2.memoryMiB));
         const r = await httpJson(`${base55(ctx)}/computers`, {
-          headers: { ...auth54(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID31() },
+          headers: { ...auth54(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID32() },
           body: { name: sbrName(spec2), cpu, ram_mb, ...spec2.nativeTemplate ? { template: spec2.nativeTemplate } : {}, ends_in_hours: endsInHours(spec2.timeoutSec) },
           timeoutMs: 3e5
         });
@@ -20945,8 +25804,8 @@ var init_mandala = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return r.entries.map((e) => ({ name: e.name, path: `${dir}${e.name}`, isDir: e.type === "directory", size: e.size_bytes }));
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(pc(ctx, id2, "/public-urls"), { headers: auth54(ctx), body: { port } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(pc(ctx, id2, "/public-urls"), { headers: auth54(ctx), body: { port: port2 } })).url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         await http(pc(ctx, id2), { method: "PATCH", headers: auth54(ctx), body: { ends_in_hours: endsInHours(timeoutSec) } });
@@ -21099,8 +25958,8 @@ var init_platinum = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return (r.entries ?? []).map((e) => ({ name: e.name, path: `${dir}${e.name}`, isDir: e.is_dir, size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box33(ctx, id2, "/expose"), { headers: auth55(ctx), body: { port, public: true } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box33(ctx, id2, "/expose"), { headers: auth55(ctx), body: { port: port2, public: true } })).url;
       },
       async pause(id2, ctx) {
         await http(`${box33(ctx, id2, "/pause")}?wait_for_state=stopped`, { method: "POST", headers: auth55(ctx), timeoutMs: 12e4 });
@@ -21126,10 +25985,10 @@ var init_platinum = __esm({
 });
 
 // ../src/providers/inngest.ts
-import { createHash as createHash13 } from "node:crypto";
+import { createHash as createHash16 } from "node:crypto";
 function inngestApiKey(signingKey) {
   const prefix = /^signkey-\w+-/.exec(signingKey)?.[0] ?? "";
-  return `${prefix}${createHash13("sha256").update(Buffer.from(signingKey.slice(prefix.length), "hex")).digest("hex")}`;
+  return `${prefix}${createHash16("sha256").update(Buffer.from(signingKey.slice(prefix.length), "hex")).digest("hex")}`;
 }
 function inngestSize(cpu, memoryMiB) {
   const vcpu = cpu <= 1 ? 1 : cpu <= 2 ? 2 : 4;
@@ -21312,8 +26171,8 @@ async function execProcess(ctx, id2, command, o) {
         const status2 = EXIT_STATUS[Number(field(exit, 1) ?? 0n)];
         if (!status2) throw new Error(`archil: unknown process exit status ${field(exit, 1)}`);
         const code = field(exit, 2);
-        const join10 = (parts) => Buffer.concat(parts).toString("utf8");
-        return { status: status2, exitCode: typeof code === "bigint" ? Number(BigInt.asIntN(32, code)) : void 0, stdout: join10(out2.stdout), stderr: join10(out2.stderr) };
+        const join15 = (parts) => Buffer.concat(parts).toString("utf8");
+        return { status: status2, exitCode: typeof code === "bigint" ? Number(BigInt.asIntN(32, code)) : void 0, stdout: join15(out2.stdout), stderr: join15(out2.stderr) };
       } else if (f.has(8)) {
         const e = decode(field(f, 8));
         throw new Error(`archil: ${text3(field(e, 1))}: ${text3(field(e, 2))}`);
@@ -21325,7 +26184,7 @@ async function execProcess(ctx, id2, command, o) {
     await ws.close().catch(() => void 0);
   }
 }
-var REGIONS, region3, base58, auth57, box35, gone22, conflict, one2, INACTIVE, PROTOCOL, TOKEN_PROTOCOL, INITIAL_WINDOW, MIN_DATA_COST, EXIT_STATUS, CHANNEL, field, text3, archilProvider;
+var REGIONS, region3, base58, auth57, box35, gone22, conflict2, one2, INACTIVE, PROTOCOL, TOKEN_PROTOCOL, INITIAL_WINDOW, MIN_DATA_COST, EXIT_STATUS, CHANNEL, field, text3, archilProvider;
 var init_archil = __esm({
   "../src/providers/archil.ts"() {
     "use strict";
@@ -21348,7 +26207,7 @@ var init_archil = __esm({
     auth57 = (ctx) => ({ authorization: `Bearer ${ctx.env["ARCHIL_API_KEY"]}` });
     box35 = (ctx, id2, path = "") => `${base58(ctx)}/api/sandboxes/${encodeURIComponent(id2)}${path}`;
     gone22 = (err) => err instanceof HttpError && (err.status === 404 || err.status === 410);
-    conflict = (err) => err instanceof HttpError && err.status === 409;
+    conflict2 = (err) => err instanceof HttpError && err.status === 409;
     one2 = async (ctx, id2) => (await httpJson(box35(ctx, id2), { headers: auth57(ctx) })).data;
     INACTIVE = ["stopped", "exited", "failed"];
     PROTOCOL = "archil.connect.v2";
@@ -21386,14 +26245,14 @@ var init_archil = __esm({
       async create(spec2, ctx) {
         const vcpu_count = Math.min(32, Math.max(1, Math.ceil(spec2.cpu)));
         const mem_size_mib = Math.min(65536, Math.max(256, Math.ceil(spec2.memoryMiB)));
-        const name = sbrName(spec2);
+        const name2 = sbrName(spec2);
         const native = spec2.nativeTemplate;
         let made;
         try {
           made = (await httpJson(`${base58(ctx)}/api/sandboxes?wait=true`, {
             headers: auth57(ctx),
             body: {
-              name,
+              name: name2,
               vcpu_count,
               mem_size_mib,
               // A built image's 64-hex id, or any public OCI reference.
@@ -21407,8 +26266,8 @@ var init_archil = __esm({
           })).data;
         } catch (err) {
           if (!(err instanceof HttpError && err.status === 409 && /name/.test(err.message))) throw err;
-          const list = await httpJson(`${base58(ctx)}/api/sandboxes`, { headers: auth57(ctx) });
-          const found = list.data.sandboxes.find((s2) => s2.name === name);
+          const list2 = await httpJson(`${base58(ctx)}/api/sandboxes`, { headers: auth57(ctx) });
+          const found = list2.data.sandboxes.find((s2) => s2.name === name2);
           if (!found) throw err;
           made = found;
         }
@@ -21438,8 +26297,8 @@ var init_archil = __esm({
         if (r.stderr) o.onStderr?.(r.stderr);
         return { stdout: r.stdout, stderr: r.stderr, exitCode: r.status === "timed_out" ? 124 : r.exitCode ?? -1 };
       },
-      async getUrl(id2, port, ctx) {
-        const r = await httpJson(box35(ctx, id2, `/ports/${port}`), { method: "PUT", headers: auth57(ctx) });
+      async getUrl(id2, port2, ctx) {
+        const r = await httpJson(box35(ctx, id2, `/ports/${port2}`), { method: "PUT", headers: auth57(ctx) });
         return `https://${r.data.hostname}`;
       },
       async setTimeout(id2, timeoutSec, ctx) {
@@ -21456,7 +26315,7 @@ var init_archil = __esm({
           await http(box35(ctx, id2, "/stop"), { method: "POST", headers: auth57(ctx), timeoutMs: 18e4 });
         } catch (err) {
           if (gone22(err)) return;
-          if (!conflict(err)) throw err;
+          if (!conflict2(err)) throw err;
         }
         for (let i = 0; i < 300; i++) {
           let cur;
@@ -21474,7 +26333,7 @@ var init_archil = __esm({
               return;
             } catch (err) {
               if (gone22(err)) return;
-              if (!conflict(err)) throw err;
+              if (!conflict2(err)) throw err;
             }
           }
           await sleep(pollMs(ctx, 1e3));
@@ -21544,7 +26403,7 @@ var init_openpond = __esm({
             resources,
             budget: { maxUsd },
             quotas: { maxSpendUsd: maxUsd, maxDurationSeconds: duration4, idleTimeoutSeconds: duration4 },
-            env: Object.entries(spec2.env).map(([name, value]) => ({ name, value })),
+            env: Object.entries(spec2.env).map(([name2, value]) => ({ name: name2, value })),
             metadata: spec2.metadata
           },
           timeoutMs: 18e4
@@ -21576,8 +26435,8 @@ var init_openpond = __esm({
         const st = r.command.status;
         return { stdout: out2, stderr: "", exitCode: r.command.exitCode ?? (st === "succeeded" ? 0 : st === "failed" || st === "skipped" ? 1 : 124) };
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box36(ctx, id2, "/ports"), { headers: auth58(ctx), body: { port, access: "public" } })).preview.url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box36(ctx, id2, "/ports"), { headers: auth58(ctx), body: { port: port2, access: "public" } })).preview.url;
       },
       async pause(id2, ctx) {
         await http(box36(ctx, id2, "/stop"), { method: "POST", headers: auth58(ctx), timeoutMs: 18e4 });
@@ -21599,7 +26458,7 @@ var init_openpond = __esm({
 });
 
 // ../src/providers/gmi.ts
-import { randomUUID as randomUUID32 } from "node:crypto";
+import { randomUUID as randomUUID33 } from "node:crypto";
 async function data2(ctx, id2, path, opts = {}) {
   for (let attempt = 0; ; attempt++) {
     const a = await access5(ctx, id2);
@@ -21610,6 +26469,9 @@ async function data2(ctx, id2, path, opts = {}) {
       else throw err;
     }
   }
+}
+function gmiEgress(n) {
+  return { egress_control: true, egress: { allowed_hostnames: [], allowed_cidrs: n.mode === "limited" ? cidrs(n.allow, { v4: true }) : [] } };
 }
 async function settle6(ctx, id2, target2) {
   for (let i = 0; i < 300; i++) {
@@ -21627,6 +26489,7 @@ var init_gmi = __esm({
     init_errors2();
     init_util2();
     init_rest_helpers();
+    init_egress2();
     base60 = (ctx) => String(ctx.env["GMI_SANDBOX_API_URL"] ?? "https://console.gmicloud.ai/api/v2").replace(/\/+$/, "");
     auth59 = (ctx) => ({ authorization: `Bearer ${ctx.env["GMI_SANDBOX_API_KEY"]}` });
     box37 = (ctx, id2, path = "") => `${base60(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
@@ -21656,11 +26519,24 @@ var init_gmi = __esm({
           checked: "2026-11-21"
         },
         pricing: { vcpuSecondUsd: VCPU_HOUR2 / 3600, gibSecondUsd: GIB_HOUR2 / 3600, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://www.gmicloud.ai/en/models/agentbox" },
-        surfaces: { rest: "https://console.gmicloud.ai/api/v2 + https://{sandbox_key}.{domain}", sdk: ["gmi-agentbox-sdk (PyPI, Go)", "GMI Sandbox SDK (PyPI)"] }
+        surfaces: { rest: "https://console.gmicloud.ai/api/v2 + https://{sandbox_key}.{domain}", sdk: ["gmi-agentbox-sdk (PyPI, Go)", "GMI Sandbox SDK (PyPI)"] },
+        // egress_control: true (only at create) with egress {allowed_hostnames, allowed_cidrs}: empty
+        // lists mean no outbound at all. Only addresses and ranges are claimed: whether its hostname
+        // rules match by SNI or DNS, on which ports, and what its `*.` covers aren't documented, so a
+        // name goes through the router's proxy. LOW CONFIDENCE: from the GMI Sandbox SDK 1.3.0
+        // (gmi-sandbox-sdk on PyPI); the enforcement layer and DNS under the allowlist are undocumented.
+        egress: {
+          control: "allowlist",
+          match: ["ip", "cidr4"],
+          setAt: "create",
+          enforced: "outside",
+          source: "https://pypi.org/project/gmi-sandbox-sdk/1.3.0/",
+          checked: "2026-12-19"
+        }
       },
       async create(spec2, ctx) {
         const template = spec2.nativeTemplate ?? String(ctx.env["GMI_SANDBOX_TEMPLATE"] ?? "");
-        const key4 = (spec2.metadata["sandboxrouting.id"] ?? randomUUID32()).replace(/[^\x21-\x7e]/g, "").slice(0, 64);
+        const key4 = (spec2.metadata["sandboxrouting.id"] ?? randomUUID33()).replace(/[^\x21-\x7e]/g, "").slice(0, 64);
         const r = await httpJson(`${base60(ctx)}/sandboxes`, {
           headers: { ...auth59(ctx), "idempotency-key": key4 },
           body: {
@@ -21668,6 +26544,7 @@ var init_gmi = __esm({
             timeout: Math.min(86400, Math.max(1, Math.ceil(spec2.timeoutSec))),
             env_vars: spec2.env,
             metadata: spec2.metadata,
+            ...spec2.compiledNetwork && spec2.compiledNetwork.mode !== "open" ? gmiEgress(spec2.compiledNetwork) : {},
             ...typeof ctx.options["product"] === "string" ? { product: ctx.options["product"] } : {},
             ...spec2.region ? { idc_name: spec2.region } : {}
           },
@@ -21697,7 +26574,7 @@ var init_gmi = __esm({
       async exec(id2, command, o, ctx) {
         const execution_timeout_seconds = Math.min(3600, Math.max(1, Math.ceil(o.timeoutSec ?? 3600)));
         const started = await (await data2(ctx, id2, "/executions?wait=true&wait_timeout_seconds=25", {
-          headers: { "idempotency-key": randomUUID32() },
+          headers: { "idempotency-key": randomUUID33() },
           body: { action: "exec", parameters: { command, ...o.env && Object.keys(o.env).length ? { envs: o.env } : {}, ...o.cwd ? { cwd: o.cwd } : {}, execution_timeout_seconds } },
           timeoutMs: 6e4
         })).json();
@@ -21722,9 +26599,9 @@ var init_gmi = __esm({
         form.append("file", new Blob([bytes]), path.split("/").pop() || "file");
         await data2(ctx, id2, `/files?path=${encodeURIComponent(path)}`, { method: "POST", raw: form });
       },
-      async getUrl(id2, port, ctx) {
+      async getUrl(id2, port2, ctx) {
         const a = await access5(ctx, id2);
-        return `https://${port}-${a.sandbox_key}.${a.domain}`;
+        return `https://${port2}-${a.sandbox_key}.${a.domain}`;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         await http(box37(ctx, id2, "/timeout"), { headers: auth59(ctx), body: { timeout: Math.min(86400, Math.max(1, Math.ceil(timeoutSec))) } });
@@ -21758,21 +26635,21 @@ var init_gmi = __esm({
 });
 
 // ../src/providers/baseten.ts
-import { createHash as createHash14 } from "node:crypto";
+import { createHash as createHash17 } from "node:crypto";
 async function headers7(ctx) {
   const key4 = String(ctx.env["BASETEN_API_KEY"]);
-  const token5 = await tokens4.get(createHash14("sha256").update(key4).digest("hex"), async () => {
+  const token5 = await tokens4.get(createHash17("sha256").update(key4).digest("hex"), async () => {
     const r = await httpJson(`${api12(ctx)}/v1/token`, { headers: { authorization: `Bearer ${key4}` }, body: { scopes: ["sandboxes"] } });
     return { value: r.token, expiresAt: Date.parse(r.expires_at) || Date.now() + 36e5 };
   });
   const team = ctx.env["BASETEN_TEAM_ID"];
   return { authorization: `Bearer ${token5}`, ...team ? { "x-team-id": team } : {} };
 }
-async function runtime2(ctx, name) {
-  let url6 = urls2.get(name);
+async function runtime2(ctx, name2) {
+  let url6 = urls2.get(name2);
   if (!url6) {
-    url6 = (await httpJson(inst(ctx, name), { headers: await headers7(ctx) })).url.replace(/\/+$/, "");
-    urls2.set(name, url6);
+    url6 = (await httpJson(inst(ctx, name2), { headers: await headers7(ctx) })).url.replace(/\/+$/, "");
+    urls2.set(name2, url6);
   }
   return url6;
 }
@@ -21787,7 +26664,7 @@ var init_baseten = __esm({
     init_util2();
     init_rest_helpers();
     api12 = (ctx) => String(ctx.env["BASETEN_API_URL"] ?? "https://api.baseten.co").replace(/\/+$/, "");
-    inst = (ctx, name = "", path = "") => `${api12(ctx)}/v1/sandboxes/instances${name ? `/${encodeURIComponent(name)}` : ""}${path}`;
+    inst = (ctx, name2 = "", path = "") => `${api12(ctx)}/v1/sandboxes/instances${name2 ? `/${encodeURIComponent(name2)}` : ""}${path}`;
     tokens4 = grantCache();
     FAILED3 = /* @__PURE__ */ new Set(["FAILED", "DELETING", "TERMINATED", "DEACTIVATED"]);
     urls2 = /* @__PURE__ */ new Map();
@@ -21816,11 +26693,11 @@ var init_baseten = __esm({
       },
       async create(spec2, ctx) {
         const size = basetenSize(spec2.cpu, spec2.memoryMiB);
-        const name = sbrName(spec2);
+        const name2 = sbrName(spec2);
         let s2 = await httpJson(inst(ctx), {
           headers: await headers7(ctx),
           body: {
-            name,
+            name: name2,
             create_if_not_exists: true,
             image: spec2.image ?? spec2.nativeTemplate,
             cpu: size.cpu,
@@ -21834,17 +26711,17 @@ var init_baseten = __esm({
         });
         try {
           for (let i = 0; i < 300 && s2.status !== "DEPLOYED"; i++) {
-            if (FAILED3.has(s2.status)) throw new Error(`baseten sandbox ${name} is ${s2.status}`);
+            if (FAILED3.has(s2.status)) throw new Error(`baseten sandbox ${name2} is ${s2.status}`);
             await sleep(pollMs(ctx, 1e3));
-            s2 = await httpJson(inst(ctx, name), { headers: await headers7(ctx) });
+            s2 = await httpJson(inst(ctx, name2), { headers: await headers7(ctx) });
           }
-          if (s2.status !== "DEPLOYED") throw new Error(`baseten sandbox ${name} did not deploy (${s2.status})`);
+          if (s2.status !== "DEPLOYED") throw new Error(`baseten sandbox ${name2} did not deploy (${s2.status})`);
         } catch (err) {
-          await this.kill(name, ctx).catch(() => void 0);
+          await this.kill(name2, ctx).catch(() => void 0);
           throw err;
         }
-        urls2.set(name, s2.url.replace(/\/+$/, ""));
-        return { providerSandboxId: name, cpu: s2.cpu ?? size.cpu, memoryMiB: s2.memory ?? size.memory };
+        urls2.set(name2, s2.url.replace(/\/+$/, ""));
+        return { providerSandboxId: name2, cpu: s2.cpu ?? size.cpu, memoryMiB: s2.memory ?? size.memory };
       },
       async exec(id2, command, o, ctx) {
         const timeout = Math.max(1, Math.ceil(o.timeoutSec ?? 3600));
@@ -21902,8 +26779,8 @@ var init_baseten = __esm({
           ...(r.files ?? []).map((f) => ({ name: f.name, path: f.path, isDir: false, size: f.size }))
         ];
       },
-      async getUrl(id2, port, ctx) {
-        const r = await httpJson(inst(ctx, id2, "/previews"), { headers: await headers7(ctx), body: { port, public: true, create_if_not_exists: true } });
+      async getUrl(id2, port2, ctx) {
+        const r = await httpJson(inst(ctx, id2, "/previews"), { headers: await headers7(ctx), body: { port: port2, public: true, create_if_not_exists: true } });
         return r.url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
@@ -21934,12 +26811,12 @@ var init_baseten = __esm({
 });
 
 // ../src/providers/chalk.ts
-import { createHash as createHash15 } from "node:crypto";
+import { createHash as createHash18 } from "node:crypto";
 async function session2(ctx) {
   const clientId = String(ctx.env["CHALK_CLIENT_ID"]);
   const secret = String(ctx.env["CHALK_CLIENT_SECRET"]);
   const wanted = ctx.env["CHALK_ENVIRONMENT"] ?? "";
-  const key4 = createHash15("sha256").update(`${clientId}\0${secret}\0${wanted}`).digest("hex");
+  const key4 = createHash18("sha256").update(`${clientId}\0${secret}\0${wanted}`).digest("hex");
   return sessions2.get(key4, async () => {
     const exchange2 = (scope) => httpJson(`${server(ctx)}/v1/oauth/token`, {
       headers: { accept: "application/json" },
@@ -22195,8 +27072,8 @@ var init_kosa8 = __esm({
         });
         return (r.files ?? []).map((f) => ({ name: f.name ?? f.path.split("/").pop() ?? f.path, path: f.path, isDir: /dir/i.test(f.type ?? ""), size: f.size }));
       },
-      async getUrl(id2, port, ctx) {
-        const r = await httpJson(box38(ctx, id2, "/previews"), { headers: auth60(ctx), body: { port, public: true, wake: true } });
+      async getUrl(id2, port2, ctx) {
+        const r = await httpJson(box38(ctx, id2, "/previews"), { headers: auth60(ctx), body: { port: port2, public: true, wake: true } });
         return r.preview.url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
@@ -22332,7 +27209,7 @@ var init_openreward = __esm({
 });
 
 // ../src/providers/primeintellect.ts
-import { randomUUID as randomUUID33 } from "node:crypto";
+import { randomUUID as randomUUID34 } from "node:crypto";
 async function viaGateway(ctx, id2, call8) {
   for (let attempt = 0; ; attempt++) {
     const a = await grants5.get(id2, mint2(ctx, id2));
@@ -22396,7 +27273,7 @@ var init_primeintellect = __esm({
             timeout_minutes: Math.max(1, Math.ceil(spec2.timeoutSec / 60)),
             environment_vars: spec2.env,
             labels: ["sandboxrouting"],
-            idempotency_key: spec2.metadata["sandboxrouting.id"] ?? randomUUID33(),
+            idempotency_key: spec2.metadata["sandboxrouting.id"] ?? randomUUID34(),
             ...team ? { team_id: team } : {}
           }
         });
@@ -22490,7 +27367,7 @@ var init_primeintellect = __esm({
 });
 
 // ../src/providers/sandboxer.ts
-import { randomUUID as randomUUID34 } from "node:crypto";
+import { randomUUID as randomUUID35 } from "node:crypto";
 function sandboxerType(cpu) {
   if (cpu <= 2) return { type: "small", cpu: 2, memoryMiB: 4096 };
   if (cpu <= 4) return { type: "default", cpu: 4, memoryMiB: 8192 };
@@ -22535,7 +27412,7 @@ var init_sandboxer = __esm({
         const size = sandboxerType(spec2.cpu);
         const template = spec2.nativeTemplate;
         const r = await httpJson(`${base64(ctx)}/sandboxes`, {
-          headers: { ...auth62(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID34() },
+          headers: { ...auth62(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID35() },
           body: {
             type: size.type,
             region: spec2.region,
@@ -22580,8 +27457,8 @@ var init_sandboxer = __esm({
         insideRoots("sandboxer", path, FILE_ROOTS);
         await http(box40(ctx, id2, "/files"), { method: "PUT", headers: auth62(ctx), body: { path, content: Buffer.from(data3).toString("base64"), encoding: "base64" } });
       },
-      async getUrl(id2, port, ctx) {
-        return (await httpJson(box40(ctx, id2, "/host"), { headers: auth62(ctx), body: { port, public: true } })).url;
+      async getUrl(id2, port2, ctx) {
+        return (await httpJson(box40(ctx, id2, "/host"), { headers: auth62(ctx), body: { port: port2, public: true } })).url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
         await http(box40(ctx, id2), { method: "PATCH", headers: auth62(ctx), body: { ttlSeconds: Math.max(1, Math.ceil(timeoutSec)) } });
@@ -22618,10 +27495,10 @@ var init_sandboxer = __esm({
 function voidrunSize(cpu, memoryMiB) {
   return { cpu: Math.min(8, Math.max(1, Math.ceil(cpu))), mem: Math.min(16384, Math.max(1024, Math.ceil(memoryMiB))) };
 }
-async function findByName(ctx, name) {
+async function findByName(ctx, name2) {
   for (let page = 1; page <= 50; page++) {
     const r = await httpJson(`${base65(ctx)}/sandboxes?page=${page}&limit=100`, { headers: auth63(ctx) });
-    const hit = (r.data ?? []).find((s2) => s2.name === name && s2.status !== "deleted");
+    const hit = (r.data ?? []).find((s2) => s2.name === name2 && s2.status !== "deleted");
     if (hit) return hit;
     if (!r.data?.length || page >= (r.meta?.totalPages ?? page)) return void 0;
   }
@@ -22669,13 +27546,13 @@ var init_voidrun = __esm({
       },
       async create(spec2, ctx) {
         const size = voidrunSize(spec2.cpu, spec2.memoryMiB);
-        const name = sbrName(spec2);
+        const name2 = sbrName(spec2);
         let s2;
         try {
           s2 = (await httpJson(`${base65(ctx)}/sandboxes`, {
             headers: auth63(ctx),
             body: {
-              name,
+              name: name2,
               image: spec2.nativeTemplate ?? ctx.options["image"],
               cpu: size.cpu,
               mem: size.mem,
@@ -22688,7 +27565,7 @@ var init_voidrun = __esm({
           })).data;
         } catch (err) {
           if (!(err instanceof HttpError && err.status === 409)) throw err;
-          const found = await findByName(ctx, name);
+          const found = await findByName(ctx, name2);
           if (!found) throw err;
           s2 = found;
         }
@@ -22735,15 +27612,15 @@ var init_voidrun = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return (r.data?.files ?? []).map((f) => ({ name: f.name, path: f.path ?? `${dir}${f.name}`, isDir: !!f.isDir, size: f.size }));
       },
-      async getUrl(id2, port, ctx) {
+      async getUrl(id2, port2, ctx) {
         const cur = await httpJson(box41(ctx, id2, "/public-urls"), { headers: auth63(ctx) });
-        const have = cur.data?.find((p) => p.port === port);
+        const have = cur.data?.find((p) => p.port === port2);
         if (have) return have.url;
-        const ports = [.../* @__PURE__ */ new Set([...(cur.data ?? []).map((p) => p.port), port])];
+        const ports = [.../* @__PURE__ */ new Set([...(cur.data ?? []).map((p) => p.port), port2])];
         await http(box41(ctx, id2, "/publish-ports"), { method: "PATCH", headers: auth63(ctx), body: { publishPorts: ports } });
         const now = await httpJson(box41(ctx, id2, "/public-urls"), { headers: auth63(ctx) });
-        const url6 = now.data?.find((p) => p.port === port)?.url;
-        if (!url6) throw new Error(`voidrun: port ${port} was published but has no URL yet`);
+        const url6 = now.data?.find((p) => p.port === port2)?.url;
+        if (!url6) throw new Error(`voidrun: port ${port2} was published but has no URL yet`);
         return url6;
       },
       async pause(id2, ctx) {
@@ -22773,14 +27650,14 @@ var init_voidrun = __esm({
 });
 
 // ../src/providers/agental.ts
-import { randomUUID as randomUUID35 } from "node:crypto";
+import { randomUUID as randomUUID36 } from "node:crypto";
 function agentalSize(cpu, memoryMiB) {
   return SIZES8.find((s2) => s2.cpu >= cpu && s2.memoryMiB >= memoryMiB) ?? SIZES8[SIZES8.length - 1];
 }
 function agentalMetadata(metadata3) {
   return Object.fromEntries(Object.entries(metadata3).filter(([k, v]) => /^[a-z0-9_.-]{1,40}$/.test(k) && v.length <= 500).slice(0, 50));
 }
-var ID4, base66, auth64, box42, refused9, SIZES8, idemKey, agentalProvider;
+var ID4, base66, auth64, box42, refused10, SIZES8, idemKey, agentalProvider;
 var init_agental = __esm({
   "../src/providers/agental.ts"() {
     "use strict";
@@ -22790,7 +27667,7 @@ var init_agental = __esm({
     base66 = (ctx) => String(ctx.env["AGENTAL_API_URL"] ?? "https://agental.io").replace(/\/+$/, "");
     auth64 = (ctx) => ({ authorization: `Bearer ${ctx.env["AGENTAL_API_KEY"]}` });
     box42 = (ctx, id2, path = "") => `${base66(ctx)}/v1/sandboxes/${encodeURIComponent(id2)}${path}`;
-    refused9 = refusals(ID4, [
+    refused10 = refusals(ID4, [
       { status: 429, body: /burst_budget_reached/, kind: "quota", why: "this month's burst-fee budget is spent" },
       { status: 409, body: /account_limit_reached/, kind: "rate_limit", why: "the account holds as many sandboxes as it may" }
     ]);
@@ -22800,7 +27677,7 @@ var init_agental = __esm({
       { size: "medium", cpu: 4, memoryMiB: 8192 },
       { size: "large", cpu: 8, memoryMiB: 16384 }
     ];
-    idemKey = (spec2) => `sbr-${spec2.metadata["sandboxrouting.id"] ?? randomUUID35()}`.slice(0, 200);
+    idemKey = (spec2) => `sbr-${spec2.metadata["sandboxrouting.id"] ?? randomUUID36()}`.slice(0, 200);
     agentalProvider = defineProvider({
       info: {
         id: ID4,
@@ -22842,7 +27719,7 @@ var init_agental = __esm({
             if (res.status === 202) await sleep(pollMs(ctx, 1e4));
             else sbx2 = await res.json();
           } catch (err) {
-            if (!(err instanceof HttpError && err.status === 503 && /admission_unavailable/.test(err.message))) throw refused9(err);
+            if (!(err instanceof HttpError && err.status === 503 && /admission_unavailable/.test(err.message))) throw refused10(err);
             await sleep(pollMs(ctx, 1e3));
           }
         }
@@ -22905,9 +27782,9 @@ var init_agental = __esm({
         const dir = (r.path || path).replace(/\/+$/, "");
         return r.entries.map((e) => ({ name: e.name, path: `${dir}/${e.name}`, isDir: e.kind === "folder", size: e.bytes }));
       },
-      async getUrl(id2, port, ctx) {
-        const r = await httpJson(box42(ctx, id2, "/host"), { headers: auth64(ctx), body: { port, title: "sandboxrouting", public: true } });
-        if (!r.url) throw new Error(`agental: port ${port} got no public address`);
+      async getUrl(id2, port2, ctx) {
+        const r = await httpJson(box42(ctx, id2, "/host"), { headers: auth64(ctx), body: { port: port2, title: "sandboxrouting", public: true } });
+        if (!r.url) throw new Error(`agental: port ${port2} got no public address`);
         return r.url;
       },
       async setTimeout(id2, timeoutSec, ctx) {
@@ -22920,7 +27797,7 @@ var init_agental = __esm({
         try {
           await http(box42(ctx, id2, "/start"), { method: "POST", headers: auth64(ctx) });
         } catch (err) {
-          throw refused9(err);
+          throw refused10(err);
         }
         for (let i = 0; i < 180; i++) {
           const s2 = await httpJson(box42(ctx, id2), { headers: auth64(ctx) });
@@ -22988,7 +27865,7 @@ var init_nirvana = __esm({
 });
 
 // ../src/providers/rayrun.ts
-import { randomUUID as randomUUID36 } from "node:crypto";
+import { randomUUID as randomUUID37 } from "node:crypto";
 function rayrunLabels(metadata3) {
   const ok = Object.entries(metadata3).filter(([k, v]) => /^[A-Za-z0-9_.-]{1,63}$/.test(k) && v.length > 0 && v.length <= 255 && ![...v].some((ch) => ch.charCodeAt(0) < 32));
   ok.sort(([a], [b]) => Number(b === "sandboxrouting.id") - Number(a === "sandboxrouting.id"));
@@ -23002,7 +27879,7 @@ async function run6(ctx, id2, command, o = {}) {
     timeoutMs: (timeout + 30) * 1e3
   });
 }
-var ID5, base67, auth65, box43, refused10, rayrunProvider;
+var ID5, base67, auth65, box43, refused11, rayrunProvider;
 var init_rayrun = __esm({
   "../src/providers/rayrun.ts"() {
     "use strict";
@@ -23013,7 +27890,7 @@ var init_rayrun = __esm({
     base67 = (ctx) => String(ctx.env["RAYRUN_API_URL"] ?? "https://api.rayrunos.com/v1").replace(/\/+$/, "");
     auth65 = (ctx) => ({ authorization: `Bearer ${ctx.env["RAYRUN_TOKEN"]}` });
     box43 = (ctx, id2, path = "") => `${base67(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
-    refused10 = refusals(ID5, [{ status: 403, body: /insufficient_balance|arrears/, kind: "quota", why: "balance used up" }]);
+    refused11 = refusals(ID5, [{ status: 403, body: /insufficient_balance|arrears/, kind: "quota", why: "balance used up" }]);
     rayrunProvider = defineProvider({
       info: {
         id: ID5,
@@ -23034,9 +27911,9 @@ var init_rayrun = __esm({
         surfaces: { rest: "https://api.rayrunos.com/v1", sdk: ["e2b (control plane only on the hosted service)"], cli: "rayrun" }
       },
       async create(spec2, ctx) {
-        const name = sbrName(spec2);
+        const name2 = sbrName(spec2);
         const body2 = {
-          name,
+          name: name2,
           // An image from GET /agents, e.g. claude-code@1 (the CLI's default) or ubuntu@1.
           agent: spec2.nativeTemplate ?? String(ctx.options["agent"] ?? "ubuntu@1"),
           cpu_cores: Math.max(1, Math.ceil(spec2.cpu)),
@@ -23048,16 +27925,16 @@ var init_rayrun = __esm({
         let sbx2;
         try {
           sbx2 = await httpJson(`${base67(ctx)}/sandboxes`, {
-            headers: { ...auth65(ctx), "idempotency-key": (spec2.metadata["sandboxrouting.id"] ?? randomUUID36()).slice(0, 128) },
+            headers: { ...auth65(ctx), "idempotency-key": (spec2.metadata["sandboxrouting.id"] ?? randomUUID37()).slice(0, 128) },
             body: body2,
             timeoutMs: 12e4
           });
         } catch (err) {
-          if (!(err instanceof HttpError && err.status === 409 && /name_conflict/.test(err.message))) throw refused10(err);
+          if (!(err instanceof HttpError && err.status === 409 && /name_conflict/.test(err.message))) throw refused11(err);
           const label2 = spec2.metadata["sandboxrouting.id"];
           const q = label2 ? `?label=${encodeURIComponent(`sandboxrouting.id=${label2}`)}` : "";
           const found = (await httpJson(`${base67(ctx)}/sandboxes${q}`, { headers: auth65(ctx) })).sandboxes.find(
-            (s2) => s2.name === name && s2.status !== "Terminated"
+            (s2) => s2.name === name2 && s2.status !== "Terminated"
           );
           if (!found) throw err;
           sbx2 = found;
@@ -23088,8 +27965,8 @@ var init_rayrun = __esm({
         if (r.stderr) o.onStderr?.(r.stderr);
         return { stdout: r.stdout, stderr: r.stderr, exitCode: r.exit_code ?? (r.timed_out ? 124 : 1) };
       },
-      async getUrl(id2, port, ctx) {
-        const r = await httpJson(box43(ctx, id2, `/ingress/${port}`), { method: "PUT", headers: auth65(ctx), body: { visibility: "public", protocol: "http" } });
+      async getUrl(id2, port2, ctx) {
+        const r = await httpJson(box43(ctx, id2, `/ingress/${port2}`), { method: "PUT", headers: auth65(ctx), body: { visibility: "public", protocol: "http" } });
         return r.url;
       },
       async pause(id2, ctx) {
@@ -23099,7 +27976,7 @@ var init_rayrun = __esm({
         try {
           await http(box43(ctx, id2, "/resume"), { method: "POST", headers: auth65(ctx) });
         } catch (err) {
-          throw refused10(err);
+          throw refused11(err);
         }
       },
       async kill(id2, ctx) {
@@ -23175,10 +28052,10 @@ var init_tama = __esm({
         surfaces: { rest: "gRPC-Web gateway.tama.computer (api.v1.ApiService)", sdk: ["@tama-computer/sdk (npm)", "tama-sdk (PyPI)"], cli: "tama" }
       },
       async create(spec2, ctx) {
-        const name = sbrName(spec2);
+        const name2 = sbrName(spec2);
         const image = spec2.nativeTemplate ? void 0 : spec2.image;
         const specFields = [
-          ...pb.str(1, name),
+          ...pb.str(1, name2),
           ...pb.str(2, image),
           // 1 vCPU and 1024 MiB are the service's floors.
           ...pb.msg(3, [...pb.uint(1, Math.max(1, spec2.cpu) * 1e3), ...pb.uint(2, Math.max(1024, Math.round(spec2.memoryMiB)))]),
@@ -23194,12 +28071,12 @@ var init_tama = __esm({
           m4 = machine2(get4.msg(await call7(ctx, "CreateMachine", pb.msg(1, specFields), 12e4), 1));
         } catch (err) {
           if (!(err instanceof HttpError && err.status === 409 && /exist/i.test(err.message))) throw err;
-          m4 = await getMachine(ctx, name);
+          m4 = await getMachine(ctx, name2);
         }
         try {
-          m4 = await waitReady5(ctx, m4.id || name, m4);
+          m4 = await waitReady5(ctx, m4.id || name2, m4);
         } catch (err) {
-          await call7(ctx, "DeleteMachine", pb.str(1, m4.id || name)).catch(() => void 0);
+          await call7(ctx, "DeleteMachine", pb.str(1, m4.id || name2)).catch(() => void 0);
           throw err;
         }
         return { providerSandboxId: m4.id, cpu: m4.cpu || void 0, memoryMiB: m4.memoryMiB || void 0 };
@@ -23219,8 +28096,8 @@ var init_tama = __esm({
         const prefix = dir.endsWith("/") ? dir : `${dir}/`;
         return get4.msgs(r, 2).map((e) => ({ name: get4.str(e, 1), path: `${prefix}${get4.str(e, 1)}`, isDir: get4.bool(e, 2), size: get4.int(e, 3) }));
       },
-      async getUrl(id2, port, ctx) {
-        return get4.str(await call7(ctx, "ExposePort", [...pb.str(1, id2), ...pb.uint(2, port)]), 1);
+      async getUrl(id2, port2, ctx) {
+        return get4.str(await call7(ctx, "ExposePort", [...pb.str(1, id2), ...pb.uint(2, port2)]), 1);
       },
       async pause(id2, ctx) {
         await call7(ctx, "StopMachine", pb.str(1, id2), 9e5);
@@ -23341,7 +28218,7 @@ var init_tangle = __esm({
 });
 
 // ../src/providers/workpaper.ts
-import { randomUUID as randomUUID37 } from "node:crypto";
+import { randomUUID as randomUUID38 } from "node:crypto";
 function workpaperSize(cpu, memoryMiB) {
   return cpu <= 2 && memoryMiB <= 4096 ? { templateID: "workpaper-2c4g", cpu: 2, memoryMiB: 4096 } : { templateID: "workpaper-4c8g", cpu: 4, memoryMiB: 8192 };
 }
@@ -23380,17 +28257,17 @@ var init_workpaper = __esm({
       },
       async create(spec2, ctx) {
         const size = workpaperSize(spec2.cpu, spec2.memoryMiB);
-        const name = sbrName(spec2);
+        const name2 = sbrName(spec2);
         let computer2;
         try {
           computer2 = await httpJson(`${base70(ctx)}/v1/computers`, {
             headers: auth67(ctx),
             // mode "full" keeps it a regular VM: Instant mode adds a CPU charge on top.
-            body: { name, mode: "full", templateID: spec2.nativeTemplate ?? size.templateID, timeout: 3600, metadata: spec2.metadata }
+            body: { name: name2, mode: "full", templateID: spec2.nativeTemplate ?? size.templateID, timeout: 3600, metadata: spec2.metadata }
           });
         } catch (err) {
           if (!(err instanceof HttpError && err.status === 409)) throw err;
-          const mine = (await httpJson(`${base70(ctx)}/v1/computers`, { headers: auth67(ctx) })).find((c) => nameOf(c) === name);
+          const mine = (await httpJson(`${base70(ctx)}/v1/computers`, { headers: auth67(ctx) })).find((c) => nameOf(c) === name2);
           if (!mine) throw err;
           computer2 = mine;
         }
@@ -23414,7 +28291,7 @@ var init_workpaper = __esm({
         return { providerSandboxId: id2, cpu: computer2.cpuCount || size.cpu, memoryMiB: computer2.memoryMB || size.memoryMiB };
       },
       async exec(id2, command, o, ctx) {
-        const requestID = randomUUID37();
+        const requestID = randomUUID38();
         const timeoutMs = o.timeoutSec ? Math.ceil(o.timeoutSec * 1e3) : void 0;
         const began = Date.now();
         for (; ; ) {
@@ -23485,7 +28362,7 @@ async function run7(ctx, routerId, body2, timeoutMs) {
     return (await send4()).data;
   }
 }
-var CYQLE_PLANS, override, regionBase, auth68, session3, routerIdOf, refused11, cyqleProvider;
+var CYQLE_PLANS, override, regionBase, auth68, session3, routerIdOf, refused12, cyqleProvider;
 var init_cyqle = __esm({
   "../src/providers/cyqle.ts"() {
     "use strict";
@@ -23506,7 +28383,7 @@ var init_cyqle = __esm({
       return `${url6}/sessions/${encodeURIComponent(id2)}${path}`;
     };
     routerIdOf = (s2) => s2.region ? `${s2.region}:${s2.id}` : s2.id;
-    refused11 = refusals("cyqle", [
+    refused12 = refusals("cyqle", [
       { status: 429, body: /DAILY_LIMIT_EXCEEDED|SUBSCRIPTION_EXPIRED/, kind: "quota", why: "the plan's allowance is used up" }
     ]);
     cyqleProvider = defineProvider({
@@ -23539,7 +28416,7 @@ var init_cyqle = __esm({
         try {
           created = (await httpJson(`${regionBase(ctx, spec2.region)}/sessions`, { headers: auth68(ctx), body: { slotId, snapshotId: spec2.nativeTemplate } })).data;
         } catch (err) {
-          throw refused11(err);
+          throw refused12(err);
         }
         const id2 = routerIdOf(created);
         try {
@@ -23711,8 +28588,8 @@ var init_hyperbrowser = __esm({
         const dir = path.endsWith("/") ? path : `${path}/`;
         return r.entries.map((e) => ({ name: e.name, path: e.path ?? `${dir}${e.name}`, isDir: /^dir/i.test(e.type ?? ""), size: e.size }));
       },
-      async getUrl(id2, port, ctx) {
-        const r = await httpJson(`${base71(ctx)}/sandbox/${encodeURIComponent(id2)}/expose`, { headers: auth69(ctx), body: { port, auth: false } });
+      async getUrl(id2, port2, ctx) {
+        const r = await httpJson(`${base71(ctx)}/sandbox/${encodeURIComponent(id2)}/expose`, { headers: auth69(ctx), body: { port: port2, auth: false } });
         return r.url;
       },
       async kill(id2, ctx) {
@@ -23752,7 +28629,7 @@ async function auth70(ctx) {
   });
   return { authorization: `Bearer ${token5}` };
 }
-var control2, compute, box46, sessions3, refused12, isloProvider;
+var control2, compute, box46, sessions3, refused13, isloProvider;
 var init_islo = __esm({
   "../src/providers/islo.ts"() {
     "use strict";
@@ -23761,9 +28638,9 @@ var init_islo = __esm({
     init_rest_helpers();
     control2 = (ctx) => String(ctx.env["ISLO_BASE_URL"] ?? "https://api.islo.dev").replace(/\/+$/, "");
     compute = (ctx) => String(ctx.env["ISLO_COMPUTE_URL"] ?? "https://ca.compute.islo.dev").replace(/\/+$/, "");
-    box46 = (ctx, name, path = "") => `${compute(ctx)}/sandboxes/${encodeURIComponent(name)}${path}`;
+    box46 = (ctx, name2, path = "") => `${compute(ctx)}/sandboxes/${encodeURIComponent(name2)}${path}`;
     sessions3 = grantCache();
-    refused12 = refusals("islo", [
+    refused13 = refusals("islo", [
       { status: 400, body: /BILLING_NOT_ALLOWED/, kind: "quota", why: "billing refused" },
       { status: 400, body: /RATE_LIMITED/, kind: "rate_limit" },
       { status: 409, body: /RATE_LIMITED/, kind: "rate_limit" },
@@ -23790,14 +28667,14 @@ var init_islo = __esm({
         surfaces: { rest: "https://ca.compute.islo.dev", sdk: ["@islo-labs/sdk (npm)", "islo (PyPI)"], cli: "islo", mcp: "https://docs.islo.dev/_mcp/server (docs)" }
       },
       async create(spec2, ctx) {
-        const name = sbrName(spec2);
+        const name2 = sbrName(spec2);
         const headers9 = await auth70(ctx);
         let s2;
         try {
           s2 = await httpJson(`${compute(ctx)}/sandboxes`, {
             headers: headers9,
             body: {
-              name,
+              name: name2,
               request_id: spec2.metadata["sandboxrouting.id"],
               image: spec2.image ?? spec2.nativeTemplate ?? String(ctx.options["image"] ?? "ubuntu:22.04"),
               vcpus: spec2.cpu ? Math.max(1, Math.round(spec2.cpu)) : void 0,
@@ -23809,18 +28686,18 @@ var init_islo = __esm({
           });
         } catch (err) {
           if (err instanceof HttpError && err.status === 409 && /SANDBOX_ALREADY_EXISTS/.test(err.message)) {
-            s2 = await httpJson(box46(ctx, name), { headers: headers9 });
-          } else throw refused12(err);
+            s2 = await httpJson(box46(ctx, name2), { headers: headers9 });
+          } else throw refused13(err);
         }
         try {
           for (let i = 0; i < 300 && s2.status !== "running"; i++) {
-            if (/fail|error|delet|stopp/i.test(s2.status)) throw new Error(`islo sandbox ${name} is ${s2.status}`);
+            if (/fail|error|delet|stopp/i.test(s2.status)) throw new Error(`islo sandbox ${name2} is ${s2.status}`);
             await sleep(pollMs(ctx, 1e3));
-            s2 = await httpJson(box46(ctx, name), { headers: await auth70(ctx) });
+            s2 = await httpJson(box46(ctx, name2), { headers: await auth70(ctx) });
           }
-          if (s2.status !== "running") throw new Error(`islo sandbox ${name} did not start (${s2.status})`);
+          if (s2.status !== "running") throw new Error(`islo sandbox ${name2} did not start (${s2.status})`);
         } catch (err) {
-          await this.kill(name, ctx).catch(() => void 0);
+          await this.kill(name2, ctx).catch(() => void 0);
           throw err;
         }
         return { providerSandboxId: s2.name, cpu: s2.spec?.vcpus, memoryMiB: s2.spec?.memory_mb };
@@ -23860,7 +28737,7 @@ var init_islo = __esm({
         try {
           await http(box46(ctx, id2, "/resume"), { method: "POST", headers: await auth70(ctx) });
         } catch (err) {
-          throw refused12(err);
+          throw refused13(err);
         }
       },
       async kill(id2, ctx) {
@@ -23966,8 +28843,8 @@ ${envFileBody(spec2.env)}SBR_ENV`, {}, ctx);
         }
       },
       async listAlive(ctx) {
-        const list = await httpJson(`${base72(ctx)}/computers?type=live`, { headers: auth71(ctx) });
-        return (list ?? []).filter((c) => c.status === "running" || c.status === "starting").map((c) => c.id);
+        const list2 = await httpJson(`${base72(ctx)}/computers?type=live`, { headers: auth71(ctx) });
+        return (list2 ?? []).filter((c) => c.status === "running" || c.status === "starting").map((c) => c.id);
       }
     });
   }
@@ -23977,10 +28854,10 @@ ${envFileBody(spec2.env)}SBR_ENV`, {}, ctx);
 function machine0Size(cpu, memoryMiB) {
   return SIZES9.find((s2) => s2.cpu >= cpu && s2.memoryMiB >= memoryMiB) ?? SIZES9[SIZES9.length - 1];
 }
-async function tool(ctx, name, args, timeoutMs = 12e4) {
+async function tool(ctx, name2, args, timeoutMs = 12e4) {
   const res = await http(endpoint4(ctx), {
     headers: { "x-api-key": String(ctx.env["MACHINE0_API_KEY"]), accept: "application/json, text/event-stream" },
-    body: { jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name, arguments: args } },
+    body: { jsonrpc: "2.0", id: ++rpcId, method: "tools/call", params: { name: name2, arguments: args } },
     timeoutMs
   });
   let msg;
@@ -23992,10 +28869,10 @@ async function tool(ctx, name, args, timeoutMs = 12e4) {
       }
     }
   } else msg = await res.json();
-  if (!msg) throw new Error(`machine0 ${name}: empty response`);
-  if (msg.error) throw new Error(`machine0 ${name}: ${msg.error.message}`);
+  if (!msg) throw new Error(`machine0 ${name2}: empty response`);
+  if (msg.error) throw new Error(`machine0 ${name2}: ${msg.error.message}`);
   const text5 = (msg.result?.content ?? []).filter((c) => c.type === "text").map((c) => c.text ?? "").join("\n");
-  if (msg.result?.isError) throw new ToolError(`machine0 ${name}: ${text5}`);
+  if (msg.result?.isError) throw new ToolError(`machine0 ${name2}: ${text5}`);
   if (msg.result?.structuredContent !== void 0) return msg.result.structuredContent;
   try {
     return JSON.parse(text5);
@@ -24082,14 +28959,14 @@ var init_machine0 = __esm({
       },
       async create(spec2, ctx) {
         const size = machine0Size(spec2.cpu || 2, spec2.memoryMiB || 4096);
-        const name = sbrName(spec2, 12);
+        const name2 = sbrName(spec2, 12);
         const sshKeyId = await managedKey(ctx);
         const minutes2 = Math.ceil(spec2.timeoutSec / 60);
         let vm2;
         try {
           vm2 = vmOf3(
             await tool(ctx, "vm_create", {
-              name,
+              name: name2,
               size: size.size,
               region: spec2.region && REGIONS3.has(spec2.region) ? spec2.region : String(ctx.options["region"] ?? "ams3"),
               imageName: spec2.nativeTemplate ?? String(ctx.options["image"] ?? "ubuntu-24-04-loaded"),
@@ -24100,7 +28977,7 @@ var init_machine0 = __esm({
           );
         } catch (err) {
           if (!(err instanceof ToolError && /exist|taken|in use|duplicate/i.test(err.message))) throw err;
-          vm2 = vmOf3(await tool(ctx, "vm_get_by_name", { name }));
+          vm2 = vmOf3(await tool(ctx, "vm_get_by_name", { name: name2 }));
         }
         try {
           if (vm2.status !== "RUNNING") await waitRunning2(ctx, vm2.id);
@@ -24149,14 +29026,14 @@ ${envFileBody(spec2.env)}SBR_ENV`, {}, ctx);
 });
 
 // ../src/providers/offstage.ts
-import { randomUUID as randomUUID38 } from "node:crypto";
+import { randomUUID as randomUUID39 } from "node:crypto";
 function relPath(path) {
   if (path.startsWith("/") || path.startsWith("~") || !/^[A-Za-z0-9._/-]+$/.test(path) || path.split("/").includes("..")) {
     throw new SandboxRouterError("unsupported", "offstage's file API only takes paths relative to the sandbox root", "offstage");
   }
   return path;
 }
-var base73, auth72, sbx, refused13, ENV_NAME2, offstageProvider;
+var base73, auth72, sbx, refused14, ENV_NAME2, offstageProvider;
 var init_offstage = __esm({
   "../src/providers/offstage.ts"() {
     "use strict";
@@ -24166,7 +29043,7 @@ var init_offstage = __esm({
     base73 = (ctx) => String(ctx.env["OFFSTAGE_API_URL"] ?? "https://api.offstage.cloud/v1").replace(/\/+$/, "");
     auth72 = (ctx) => ({ authorization: `Bearer ${ctx.env["OFFSTAGE_API_KEY"]}` });
     sbx = (ctx, id2, path = "") => `${base73(ctx)}/sandboxes/${encodeURIComponent(id2)}${path}`;
-    refused13 = refusals("offstage", [{ status: 409, body: /no-capacity|gui-paused/, kind: "rate_limit", why: "no Mac slot free" }]);
+    refused14 = refusals("offstage", [{ status: 409, body: /no-capacity|gui-paused/, kind: "rate_limit", why: "no Mac slot free" }]);
     ENV_NAME2 = /^[A-Z_][A-Z0-9_]*$/;
     offstageProvider = defineProvider({
       info: {
@@ -24196,12 +29073,12 @@ var init_offstage = __esm({
         let s2;
         try {
           s2 = await httpJson(`${base73(ctx)}/sandboxes`, {
-            headers: { ...auth72(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID38() },
+            headers: { ...auth72(ctx), "idempotency-key": spec2.metadata["sandboxrouting.id"] ?? randomUUID39() },
             // The idle timeout would otherwise close a sandbox left alone for 10 minutes.
             body: { session: String(ctx.options["session"] ?? "headless"), timeoutMs, idleTimeoutMs: timeoutMs }
           });
         } catch (err) {
-          throw refused13(err);
+          throw refused14(err);
         }
         try {
           for (let i = 0; i < 1e3 && s2.state === "pending"; i++) {
@@ -24624,9 +29501,9 @@ var init_providers = __esm({
 });
 
 // ../src/report/outbox.ts
-import { mkdir as mkdir3, open as open3, readFile as readFile8, rename as rename3, rm as rm4, stat as stat2, writeFile as writeFile4 } from "node:fs/promises";
-import { dirname as dirname4 } from "node:path";
-import { randomBytes as randomBytes10 } from "node:crypto";
+import { mkdir as mkdir5, open as open3, readFile as readFile10, rename as rename4, rm as rm6, stat as stat2, writeFile as writeFile6 } from "node:fs/promises";
+import { dirname as dirname5 } from "node:path";
+import { randomBytes as randomBytes12 } from "node:crypto";
 function parse(raw) {
   try {
     const d = JSON.parse(raw);
@@ -24648,7 +29525,7 @@ var init_outbox = __esm({
     "use strict";
     newOutbox = () => ({
       version: 1,
-      installId: `ins_${randomBytes10(12).toString("base64url")}`,
+      installId: `ins_${randomBytes12(12).toString("base64url")}`,
       seq: 0,
       observedAt: 0,
       seen: {},
@@ -24670,18 +29547,18 @@ var init_outbox = __esm({
       async read() {
         let raw;
         try {
-          raw = await readFile8(this.path, "utf8");
+          raw = await readFile10(this.path, "utf8");
         } catch (err) {
           if (err.code === "ENOENT") return newOutbox();
           throw err;
         }
         const data3 = parse(raw);
         if (data3) return data3;
-        await rename3(this.path, `${this.path}.corrupt-${Date.now()}`).catch(() => void 0);
+        await rename4(this.path, `${this.path}.corrupt-${Date.now()}`).catch(() => void 0);
         return newOutbox();
       }
       async update(fn) {
-        await mkdir3(dirname4(this.path), { recursive: true, mode: 448 });
+        await mkdir5(dirname5(this.path), { recursive: true, mode: 448 });
         await this.lock();
         try {
           const data3 = await this.read();
@@ -24691,11 +29568,11 @@ var init_outbox = __esm({
           if (after2 !== before2) await this.writeWhole(after2);
           return out2;
         } finally {
-          await rm4(this.lockPath, { force: true });
+          await rm6(this.lockPath, { force: true });
         }
       }
       async writeWhole(content) {
-        const tmp = `${this.path}.${process.pid}.${randomBytes10(4).toString("hex")}.tmp`;
+        const tmp = `${this.path}.${process.pid}.${randomBytes12(4).toString("hex")}.tmp`;
         try {
           const fh = await open3(tmp, "w", 384);
           try {
@@ -24704,9 +29581,9 @@ var init_outbox = __esm({
           } finally {
             await fh.close();
           }
-          await rename3(tmp, this.path);
+          await rename4(tmp, this.path);
         } catch (err) {
-          await rm4(tmp, { force: true }).catch(() => void 0);
+          await rm6(tmp, { force: true }).catch(() => void 0);
           throw err;
         }
       }
@@ -24714,7 +29591,7 @@ var init_outbox = __esm({
         const started = Date.now();
         for (; ; ) {
           try {
-            await writeFile4(this.lockPath, `${process.pid} ${(/* @__PURE__ */ new Date()).toISOString()}`, { flag: "wx" });
+            await writeFile6(this.lockPath, `${process.pid} ${(/* @__PURE__ */ new Date()).toISOString()}`, { flag: "wx" });
             return;
           } catch (err) {
             if (err.code !== "EEXIST") throw err;
@@ -24722,8 +29599,8 @@ var init_outbox = __esm({
           try {
             const st = await stat2(this.lockPath);
             if (Date.now() - st.mtimeMs > LOCK_STALE_MS2) {
-              const stolen = `${this.lockPath}.stale.${randomBytes10(4).toString("hex")}`;
-              await rename3(this.lockPath, stolen).then(() => rm4(stolen, { force: true }), () => void 0);
+              const stolen = `${this.lockPath}.stale.${randomBytes12(4).toString("hex")}`;
+              await rename4(this.lockPath, stolen).then(() => rm6(stolen, { force: true }), () => void 0);
               continue;
             }
           } catch {
@@ -24738,10 +29615,10 @@ var init_outbox = __esm({
 });
 
 // ../src/report/wire.ts
-import { createHash as createHash16 } from "node:crypto";
+import { createHash as createHash19 } from "node:crypto";
 function toWireSandbox(rec, metadataKeys) {
   const metadata3 = {};
-  for (const key4 of metadataKeys) {
+  for (const key4 of /* @__PURE__ */ new Set([...ALWAYS_REPORTED_METADATA, ...metadataKeys])) {
     const value = rec.metadata[key4];
     if (typeof value === "string") metadata3[key4.slice(0, 128)] = value.slice(0, 512);
   }
@@ -24846,22 +29723,22 @@ function entityKey(ev) {
   }
 }
 function digest(value) {
-  return createHash16("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24);
+  return createHash19("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 24);
 }
-var exactly, SANDBOX_STATES, STOP_REASONS, BILLINGS, MARK_KINDS, HEALTH_OPS, ERROR_KINDS, JOB_STATES, MIGRATION_REASONS, PLACEMENT_END_REASONS, FREE_TIER_KINDS, _jobListsAgree, iso5, id, providerId, usd2, wireSegmentSchema, wireSandboxSchema, wireMarkSchema, wireHealthSampleSchema, wireBoxSchema, wirePlacementSchema, wireJobSchema, freeTierSchema2, wireProviderSchema, envelope3, wireEventSchema, INSTALL_ID, MAX_BATCH_EVENTS, wireBatchSchema, pick2, segments;
+var exactly, SANDBOX_STATES, STOP_REASONS, BILLINGS, MARK_KINDS, HEALTH_OPS, ERROR_KINDS2, JOB_STATES, MIGRATION_REASONS, PLACEMENT_END_REASONS, FREE_TIER_KINDS, _jobListsAgree, iso6, id, providerId, usd2, wireSegmentSchema, wireSandboxSchema, wireMarkSchema, wireHealthSampleSchema, wireBoxSchema, wirePlacementSchema, wireJobSchema, freeTierSchema2, wireProviderSchema, envelope3, wireEventSchema, INSTALL_ID, MAX_BATCH_EVENTS, wireBatchSchema, pick2, ALWAYS_REPORTED_METADATA, segments;
 var init_wire = __esm({
   "../src/report/wire.ts"() {
     "use strict";
     init_zod();
     init_state();
     init_types3();
-    exactly = () => (list, ..._missing) => list;
+    exactly = () => (list2, ..._missing) => list2;
     SANDBOX_STATES = exactly()(["creating", "running", "paused", "stopped", "failed"]);
     STOP_REASONS = exactly()(["killed", "expired", "gone"]);
     BILLINGS = exactly()(["free", "self-hosted", "paid"]);
     MARK_KINDS = exactly()(["quota", "rate_limit", "auth"]);
     HEALTH_OPS = exactly()(["create", "lost"]);
-    ERROR_KINDS = exactly()(["quota", "rate_limit", "auth", "not_found", "unsupported", "invalid", "conflict", "transient"]);
+    ERROR_KINDS2 = exactly()(["quota", "rate_limit", "auth", "not_found", "unsupported", "invalid", "conflict", "transient"]);
     JOB_STATES = exactly()(["queued", "placing", "preparing", "running", "migrating", "succeeded", "failed", "cancelled"]);
     MIGRATION_REASONS = exactly()([
       "lost",
@@ -24879,39 +29756,39 @@ var init_wire = __esm({
     PLACEMENT_END_REASONS = [...MIGRATION_REASONS, "finished", "failed", "cancelled"];
     FREE_TIER_KINDS = exactly()(["none", "one-time-credit", "monthly-credit", "monthly-hours", "unlimited"]);
     _jobListsAgree = [...ACTIVE_JOB_STATES, ...TERMINAL_JOB_STATES, "queued"];
-    iso5 = external_exports.string().datetime({ offset: true });
+    iso6 = external_exports.string().datetime({ offset: true });
     id = external_exports.string().min(1).max(128);
     providerId = external_exports.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/);
     usd2 = external_exports.number().finite().nonnegative();
-    wireSegmentSchema = external_exports.object({ start: iso5, end: iso5.optional() }).strict();
+    wireSegmentSchema = external_exports.object({ start: iso6, end: iso6.optional() }).strict();
     wireSandboxSchema = external_exports.object({
       id,
       provider: providerId,
       state: external_exports.enum(SANDBOX_STATES),
       cpu: external_exports.number().finite().nonnegative(),
       memoryMiB: external_exports.number().int().nonnegative(),
-      createdAt: iso5,
+      createdAt: iso6,
       billing: external_exports.enum(BILLINGS).optional(),
       /** Creating only: the lifetime the create asked for. */
       timeoutSec: external_exports.number().finite().nonnegative().optional(),
       providerSandboxId: external_exports.string().min(1).max(256).optional(),
-      expiresAt: iso5.optional(),
+      expiresAt: iso6.optional(),
       segments: external_exports.array(wireSegmentSchema).max(1e4),
-      endedAt: iso5.optional(),
+      endedAt: iso6.optional(),
       reason: external_exports.enum(STOP_REASONS).optional(),
       /** Only the keys listed in `report.metadataKeys`. */
       metadata: external_exports.record(external_exports.string().max(128), external_exports.string().max(512))
     }).strict();
-    wireMarkSchema = external_exports.object({ at: iso5, until: iso5, refusals: external_exports.number().int().positive().optional() }).strict();
+    wireMarkSchema = external_exports.object({ at: iso6, until: iso6, refusals: external_exports.number().int().positive().optional() }).strict();
     wireHealthSampleSchema = external_exports.object({
-      at: iso5,
+      at: iso6,
       op: external_exports.enum(HEALTH_OPS),
       ok: external_exports.boolean(),
       ms: external_exports.number().finite().nonnegative().optional(),
-      kind: external_exports.enum(ERROR_KINDS).optional()
+      kind: external_exports.enum(ERROR_KINDS2).optional()
     }).strict();
-    wireBoxSchema = external_exports.object({ sandboxId: id, provider: providerId, lane: external_exports.string().max(64).optional(), billing: external_exports.enum(BILLINGS).optional(), placedAt: iso5 }).strict();
-    wirePlacementSchema = wireBoxSchema.extend({ endedAt: iso5.optional(), endReason: external_exports.enum(PLACEMENT_END_REASONS).optional() }).strict();
+    wireBoxSchema = external_exports.object({ sandboxId: id, provider: providerId, lane: external_exports.string().max(64).optional(), billing: external_exports.enum(BILLINGS).optional(), placedAt: iso6 }).strict();
+    wirePlacementSchema = wireBoxSchema.extend({ endedAt: iso6.optional(), endReason: external_exports.enum(PLACEMENT_END_REASONS).optional() }).strict();
     wireJobSchema = external_exports.object({
       id,
       state: external_exports.enum(JOB_STATES),
@@ -24919,11 +29796,11 @@ var init_wire = __esm({
       cursor: external_exports.number().int().nonnegative(),
       steps: external_exports.number().int().positive(),
       migrations: external_exports.number().int().nonnegative(),
-      createdAt: iso5,
-      updatedAt: iso5,
-      endedAt: iso5.optional(),
+      createdAt: iso6,
+      updatedAt: iso6,
+      endedAt: iso6.optional(),
       /** Active jobs only: when the runner's lease lapses (the job then reads as orphaned). Never the owner. */
-      leaseUntil: iso5.optional(),
+      leaseUntil: iso6.optional(),
       box: wireBoxSchema.optional(),
       /** Migrating only. */
       reason: external_exports.enum(MIGRATION_REASONS).optional(),
@@ -24968,7 +29845,7 @@ var init_wire = __esm({
       /** Per-install sequence, increasing. */
       seq: external_exports.number().int().positive(),
       /** When the router saw this state; never decreases within an install. Newer wins. */
-      observedAt: iso5
+      observedAt: iso6
     };
     wireEventSchema = external_exports.discriminatedUnion("type", [
       external_exports.object({ ...envelope3, type: external_exports.literal("sandbox"), sandbox: wireSandboxSchema }).strict(),
@@ -24993,7 +29870,8 @@ var init_wire = __esm({
       events: external_exports.array(external_exports.unknown()).min(1).max(MAX_BATCH_EVENTS)
     }).strict();
     pick2 = (v) => v === void 0 ? {} : v;
-    segments = (list) => list.map((s2) => s2.end ? { start: s2.start, end: s2.end } : { start: s2.start });
+    ALWAYS_REPORTED_METADATA = ["sandboxrouting.environment"];
+    segments = (list2) => list2.map((s2) => s2.end ? { start: s2.start, end: s2.end } : { start: s2.start });
   }
 });
 
@@ -25009,8 +29887,8 @@ __export(reporter_exports, {
   reportingLedger: () => reportingLedger,
   settle: () => settle7
 });
-import { join as join8 } from "node:path";
-import { randomBytes as randomBytes11 } from "node:crypto";
+import { join as join10 } from "node:path";
+import { randomBytes as randomBytes13 } from "node:crypto";
 function reportSettings(config2) {
   const r = config2.report;
   if (!r || r.enabled === false || !r.url || !r.token) return void 0;
@@ -25148,7 +30026,7 @@ function reportingLedger(inner, opts) {
   const reporter = new Reporter({
     ...settings,
     ledger: inner,
-    outbox: opts.outbox ?? new FileOutbox(join8(opts.home, "report", "outbox.json")),
+    outbox: opts.outbox ?? new FileOutbox(join10(opts.home, "report", "outbox.json")),
     providers: (data3, prior) => providerSnapshots(opts.providers(), opts.config, opts.env)(data3, prior),
     ...opts.now ? { now: opts.now } : {},
     ...opts.fetch ? { fetch: opts.fetch } : {}
@@ -25179,7 +30057,7 @@ var init_reporter = __esm({
       opts;
       now;
       fetch;
-      owner = `${process.pid}:${randomBytes11(4).toString("hex")}`;
+      owner = `${process.pid}:${randomBytes13(4).toString("hex")}`;
       running;
       again = false;
       retryTimer;
@@ -25302,9 +30180,12 @@ var init_reporter = __esm({
 });
 
 // ../src/core/router.ts
-import { join as join9 } from "node:path";
+import { dirname as dirname6, join as join11, resolve as resolvePath } from "node:path";
+import { randomBytes as randomBytes14 } from "node:crypto";
 function checkCallerSpec(spec2) {
   if (!spec2 || typeof spec2 !== "object") return;
+  const environment = spec2.environment;
+  if (environment !== void 0 && typeof environment !== "string") throw new SandboxRouterError("invalid", "environment must be a name (name or name@version); inline definitions are for the SDK only");
   const secrets = spec2.secrets;
   if (secrets && typeof secrets === "object") {
     for (const [k, v] of Object.entries(secrets)) {
@@ -25319,6 +30200,17 @@ function checkCallerSpec(spec2) {
     if (typeof v !== "string") throw new SandboxRouterError("invalid", `metadata.${k} must be a string`);
   }
 }
+async function checkCallerVersion(router2, ref2) {
+  if (typeof ref2 !== "string" || router2.config.environments.allowOldVersions) return;
+  const parsed = parseEnvironmentRef(ref2);
+  if (parsed?.version === void 0) return;
+  const current = await router2.environments.get(parsed.name);
+  if (current?.version === parsed.version) return;
+  throw new SandboxRouterError(
+    "invalid",
+    `environment ${ref2} isn't ${parsed.name}'s current version${current ? ` (${current.version})` : ""}; over REST and MCP only the current one can be used (config environments.allowOldVersions)`
+  );
+}
 function idempotentHit(data3, key4, owner2, now) {
   let hit;
   for (const rec of Object.values(data3.sandboxes)) {
@@ -25327,14 +30219,61 @@ function idempotentHit(data3, key4, owner2, now) {
   }
   return hit;
 }
+function overMax(rec, timeoutSec) {
+  const max = rec.environment?.maxTimeoutSec;
+  if (max !== void 0 && timeoutSec > max) {
+    throw new SandboxRouterError("invalid", `${rec.id} was made from environment ${rec.environment.name}, whose maxTimeoutSec is ${max}; ${timeoutSec} s is over it`);
+  }
+}
+function ownedBuild(data3, planned) {
+  data3.id ??= randomBytes14(LEDGER_ID_LENGTH / 2).toString("hex");
+  return { ...planned, artifact: artifactName(planned.environment, planned.hash, data3.id) };
+}
+function preparedApplied(applied) {
+  const out2 = { ...applied, repos: (applied.repos ?? []).filter((r) => !bakedRepo(r)) };
+  const s2 = applied.setup;
+  delete out2.setup;
+  if (s2?.ready) {
+    const first = applied.repos?.[0];
+    const cwd = s2.cwd ?? (first ? first.path ?? repoName(first.url) : void 0);
+    out2.setup = { ready: s2.ready, ...cwd === void 0 ? {} : { cwd } };
+  }
+  return out2;
+}
+function grantTemplates(before2, after2, token5, bindings) {
+  const names = new Set(bindings.map((b) => b.name));
+  const out2 = {};
+  for (const [k, v] of Object.entries(after2)) {
+    if (names.has(k) || before2[k] === v) continue;
+    out2[k] = v.split(token5).join(GRANT_MARK);
+  }
+  return Object.keys(out2).length ? out2 : void 0;
+}
+function withExecEnv(sbx2, env) {
+  if (!env) return sbx2;
+  const wrapped = Object.create(sbx2);
+  Object.defineProperty(wrapped, "commands", { value: { run: (c, o = {}) => sbx2.commands.run(c, { ...o, env: { ...env, ...o.env } }) } });
+  return wrapped;
+}
+function environmentStoreFor(config2, configPath, home) {
+  const base74 = configPath ? dirname6(configPath) : void 0;
+  const dir = config2.environments.dir ? resolvePath(base74 ?? process.cwd(), config2.environments.dir) : base74 ? join11(base74, "environments") : join11(home, "environments");
+  return new FileEnvironmentStore({
+    definitions: config2.environments.definitions,
+    configDir: base74 ?? process.cwd(),
+    dir,
+    versionsDir: join11(home, "environments", "versions")
+  });
+}
 async function createRouter(opts = {}) {
-  const { loadConfig: loadConfig2 } = await Promise.resolve().then(() => (init_config(), config_exports));
+  const { loadConfigFile: loadConfigFile2 } = await Promise.resolve().then(() => (init_config(), config_exports));
   const { builtinProviders: builtinProviders2 } = await Promise.resolve().then(() => (init_providers(), providers_exports));
   const { reportingLedger: reportingLedger2 } = await Promise.resolve().then(() => (init_reporter(), reporter_exports));
   const env = opts.env ?? process.env;
   const home = defaultHome(env);
-  const config2 = parseConfig(opts.config ?? await loadConfig2(env));
-  const ledger = reportingLedger2(opts.ledger ?? new FileLedger(join9(home, "ledger.json")), {
+  const loaded = opts.config === void 0 ? await loadConfigFile2(env) : void 0;
+  const config2 = parseConfig(opts.config ?? loaded.config);
+  const ledger = reportingLedger2(opts.ledger ?? new FileLedger(join11(home, "ledger.json")), {
     config: config2,
     env,
     home,
@@ -25348,11 +30287,13 @@ async function createRouter(opts = {}) {
     providers: opts.providers ?? builtinProviders2(),
     now: opts.now,
     strategies: opts.strategies,
-    checkpoints: opts.checkpoints ?? new FileCheckpointStore(join9(home, "checkpoints"), opts.now)
+    checkpoints: opts.checkpoints ?? new FileCheckpointStore(join11(home, "checkpoints"), opts.now),
+    environments: opts.environments ?? environmentStoreFor(config2, loaded?.path, home),
+    ...opts.bringUp ? { bringUp: opts.bringUp } : {}
   });
   return router2;
 }
-var ROUTER_METADATA_PREFIX, OWNER_KEY, IDEMPOTENCY_KEY, SECRETS_KEY, SECRET_PROTECTION_KEY, BROKER_KEY, GRANT_SLACK_MS, IDEMPOTENCY_WINDOW_MS, IDEMPOTENCY_KEY_SHAPE, DAY3, until, SandboxRouter;
+var ROUTER_METADATA_PREFIX, OWNER_KEY, IDEMPOTENCY_KEY, SECRETS_KEY, SECRET_PROTECTION_KEY, BROKER_KEY, ENVIRONMENT_KEY, PURPOSE_KEY, GRANT_SLACK_MS, IDEMPOTENCY_WINDOW_MS, IDEMPOTENCY_KEY_SHAPE, DAY4, until, errText, LEDGER_ID_LENGTH, GRANT_MARK, CREDENTIAL_RETRY_MS, SandboxRouter;
 var init_router = __esm({
   "../src/core/router.ts"() {
     "use strict";
@@ -25374,18 +30315,40 @@ var init_router = __esm({
     init_secrets();
     init_bindings();
     init_client();
+    init_policy2();
     init_version();
+    init_store();
+    init_merge();
+    init_plan();
+    init_network();
+    init_compile();
+    init_switch();
+    init_image();
+    init_presets();
+    init_check();
+    init_checks();
+    init_schema();
+    init_bringup();
+    init_store();
+    init_schema();
+    init_builds();
     ROUTER_METADATA_PREFIX = "sandboxrouting.";
     OWNER_KEY = "sandboxrouting.owner";
     IDEMPOTENCY_KEY = "sandboxrouting.idempotency";
     SECRETS_KEY = "sandboxrouting.secrets";
     SECRET_PROTECTION_KEY = "sandboxrouting.secretProtection";
     BROKER_KEY = "sandboxrouting.broker";
+    ENVIRONMENT_KEY = "sandboxrouting.environment";
+    PURPOSE_KEY = "sandboxrouting.purpose";
     GRANT_SLACK_MS = 6e4;
     IDEMPOTENCY_WINDOW_MS = 24 * 36e5;
     IDEMPOTENCY_KEY_SHAPE = /^[A-Za-z0-9._:-]{1,200}$/;
-    DAY3 = 864e5;
+    DAY4 = 864e5;
     until = (t) => t === void 0 ? {} : { until: t };
+    errText = (err) => err instanceof Error ? err.message : String(err);
+    LEDGER_ID_LENGTH = 8;
+    GRANT_MARK = "{grant}";
+    CREDENTIAL_RETRY_MS = 3e4;
     SandboxRouter = class {
       config;
       ledger;
@@ -25397,6 +30360,7 @@ var init_router = __esm({
       usageCache = /* @__PURE__ */ new Map();
       jobManager;
       maxLive;
+      unconfigured;
       owner;
       stamp;
       compactAfterMs;
@@ -25407,6 +30371,27 @@ var init_router = __esm({
       /** Why there is no broker, when config asked for one. */
       brokerProblem;
       presets;
+      /** Network presets: built-in, config's (`environments.networkPresets`), `llm-apis` from the secret presets. */
+      networkPresets;
+      /** Named environments (`spec.environment`). */
+      environmentStore;
+      bringUpTransport;
+      /**
+       * Per sandbox on a provider that takes no variables at create: the variables, resolved, that the
+       * router adds to every command. In this process's memory only; the record keeps them unresolved.
+       */
+      execEnvs = /* @__PURE__ */ new Map();
+      /**
+       * Per box whose grant-bearing variables couldn't be rebuilt on reconnect: why, and whether (and
+       * when) to ask the broker again. Warned about once per box in this process.
+       */
+      grantProblems = /* @__PURE__ */ new Map();
+      /** `environments.prepare` when config leaves it unset. */
+      prepareDefault;
+      /** Who holds the leases on builds this router runs. */
+      buildOwner = `bld_${randomBytes14(9).toString("base64url")}`;
+      /** The OCI image tier's build target (`oci-image`), when config turns it on. */
+      imageTarget;
       constructor(opts = {}) {
         this.config = parseConfig(opts.config ?? {});
         this.ledger = opts.ledger ?? new MemoryLedger();
@@ -25415,11 +30400,12 @@ var init_router = __esm({
         this.checkpoints = opts.checkpoints ?? new MemoryCheckpointStore(this.now);
         if (opts.maxLive !== void 0) this.maxLive = opts.maxLive;
         if (opts.owner) this.owner = opts.owner;
+        if (opts.unconfigured) this.unconfigured = opts.unconfigured;
         this.stamp = { ...opts.stamp };
         for (const k of Object.keys(this.stamp)) {
           if (k.startsWith(ROUTER_METADATA_PREFIX)) throw new Error(`stamp key ${k} is in the router's own namespace`);
         }
-        this.compactAfterMs = (opts.compactAfterDays ?? 62) * DAY3;
+        this.compactAfterMs = (opts.compactAfterDays ?? 62) * DAY4;
         const sc = this.config.secrets;
         this.secrets = opts.secrets ?? new Secrets({
           resolver: onePasswordResolver(sc.onepassword, this.env, packageVersion),
@@ -25430,6 +30416,7 @@ var init_router = __esm({
           now: this.now
         });
         this.presets = { ...SECRET_PRESETS, ...sc.broker.presets };
+        this.networkPresets = presetTable(this.config.environments.networkPresets, this.presets);
         if (opts.broker) this.broker = opts.broker;
         else if (sc.broker.url) {
           const token5 = this.env["SBR_BROKER_TOKEN"];
@@ -25438,10 +30425,17 @@ var init_router = __esm({
               url: sc.broker.url,
               ...sc.broker.adminUrl ? { adminUrl: sc.broker.adminUrl } : {},
               token: token5,
-              resolves: sc.broker.resolve === "broker"
+              resolves: sc.broker.resolve === "broker",
+              ...sc.broker.proxyUrl ? { proxyUrl: sc.broker.proxyUrl } : {}
             });
           } else this.brokerProblem = "secrets.broker.url is set, but SBR_BROKER_TOKEN (its admin token) isn't";
         }
+        this.environmentStore = opts.environments ?? new FileEnvironmentStore({ definitions: this.config.environments.definitions });
+        this.bringUpTransport = { ...opts.bringUp };
+        this.prepareDefault = opts.prepare ?? "explicit";
+        const ib = this.config.environments.imageBuilder;
+        if (opts.imageBuilder) this.imageTarget = opts.imageBuilder;
+        else if (ib) this.imageTarget = imageBuilderTarget(ib);
         this.registry = new StrategyRegistry();
         for (const s2 of opts.strategies ?? []) this.registry.register(s2);
         for (const p of opts.providers ?? []) this.register(p);
@@ -25468,8 +30462,166 @@ var init_router = __esm({
       }
       /** The plan for one request under every strategy, by strategy name (the request's own `strategy` doesn't matter). */
       async planAll(spec2 = {}) {
-        const plans = await Promise.all(this.strategies().map((s2) => this.plan({ ...spec2, strategy: s2.name })));
+        const base74 = await this.resolveRequest(spec2);
+        const data3 = await this.ledger.read();
+        const plans = this.strategies().map((s2) => {
+          return this.planWith(data3, { ...base74, strategy: s2.name });
+        });
         return Object.fromEntries(plans.map((p) => [p.strategy, p]));
+      }
+      /** The environments this router can use, and how each provider would honour one. */
+      get environments() {
+        return {
+          list: () => this.environmentStore.list(),
+          get: (ref2) => this.environmentStore.get(ref2),
+          plan: (environment, spec2 = {}) => this.planEnvironment(environment, spec2),
+          save: (name2, spec2, opts) => this.writableStore().save(name2, spec2, opts),
+          delete: (name2, opts) => this.writableStore().remove(name2, opts),
+          propose: (name2, spec2) => this.writableStore().saveDraft(name2, spec2),
+          draft: (name2) => this.writableStore().getDraft(name2),
+          promote: (name2, opts) => this.writableStore().promote(name2, opts),
+          prepare: (environment, opts = {}) => this.prepareEnvironment(environment, opts),
+          builds: (environment) => this.environmentBuilds(environment),
+          runBuilds: (opts = {}) => this.runBuilds(opts),
+          check: (environment, opts = {}) => checkEnvironment(this, environment, opts),
+          checks: async (opts = {}) => checkViews(latestChecks(await this.ledger.read(), opts), this.now(), this.config.environments.checks.maxAgeDays),
+          runScheduledChecks: (opts = {}) => this.runScheduledChecks(opts)
+        };
+      }
+      /** For check.ts only: the environment's plan with recorded check results left out, so a downgraded provider can be checked again. */
+      planForCheck(environment, spec2) {
+        return this.planEnvironment(environment, spec2, true);
+      }
+      /** For check.ts only: a box made the way a check makes it (see `BoxPurpose.check`). */
+      createForCheck(spec2) {
+        return this.createBox({ ...spec2, metadata: { ...spec2.metadata, [PURPOSE_KEY]: "check" } }, {}, { check: true });
+      }
+      /** For check.ts only: records what a check found on one provider (environments/checks.ts). */
+      async recordCheckResult(records) {
+        if (!records.length) return;
+        await this.ledger.update((data3) => recordCheck(data3, records, this.now(), this.config.environments.checks.maxAgeDays));
+      }
+      async runScheduledChecks(opts) {
+        const startedAt = this.now();
+        const report = { ran: [], passed: 0, failed: 0, deferred: 0, errors: [] };
+        const schedule = this.config.environments.checks.schedule;
+        if (!schedule.length) return report;
+        const data3 = await this.ledger.read();
+        const due = /* @__PURE__ */ new Map();
+        for (const entry of schedule) {
+          let name2;
+          let providers = entry.providers;
+          try {
+            name2 = (await this.lookupEnvironment(entry.environment)).name;
+            providers ??= (await this.planEnvironment(entry.environment, {}, true)).route.ordered.map((e) => e.provider);
+          } catch (err) {
+            report.errors.push({ environment: entry.environment, error: errText(err) });
+            continue;
+          }
+          for (const provider of providers) {
+            const d = checkDue(data3, name2, provider, entry.everyHours, startedAt);
+            const key4 = `${name2}/${provider}`;
+            const prev = due.get(key4);
+            if (d.due && (!prev || prev.everyHours > entry.everyHours)) due.set(key4, { environment: entry.environment, provider, everyHours: entry.everyHours, overdueMs: d.overdueMs });
+          }
+        }
+        const order = [...due.values()].sort((a, b) => b.overdueMs - a.overdueMs || a.provider.localeCompare(b.provider));
+        const budgetMs = opts.budgetMs ?? Number.POSITIVE_INFINITY;
+        const max = opts.maxProviders ?? Number.POSITIVE_INFINITY;
+        for (const d of order) {
+          if (report.ran.length >= max || this.now() - startedAt >= budgetMs) {
+            report.deferred++;
+            continue;
+          }
+          const fresh2 = await this.ledger.read();
+          const name2 = (await this.lookupEnvironment(d.environment).catch(() => void 0))?.name;
+          if (!name2 || !checkDue(fresh2, name2, d.provider, d.everyHours, this.now()).due) continue;
+          let r;
+          try {
+            r = await checkEnvironment(this, d.environment, { ...opts.check, providers: [d.provider] });
+          } catch (err) {
+            report.errors.push({ environment: d.environment, error: errText(err) });
+            continue;
+          }
+          const p = r.providers[0];
+          if (!p) continue;
+          report.ran.push({ environment: r.name, version: r.version, provider: p.provider, status: p.status, passed: p.passed, failed: p.failed, ...p.reason ? { reason: p.reason } : {} });
+          if (p.status === "failed" || p.failed > 0) report.failed++;
+          else if (p.status === "checked") report.passed++;
+        }
+        return report;
+      }
+      writableStore() {
+        if (!isWritable(this.environmentStore)) throw new SandboxRouterError("unsupported", "this router's environments can't be written to");
+        return this.environmentStore;
+      }
+      /** Sets what `environments.prepare` means when config leaves it unset (`sbr serve`: lazy). */
+      setPrepareDefault(mode2) {
+        this.prepareDefault = mode2;
+      }
+      /** Whether a create queues a prepared build where there is none: config, else the router's default. */
+      get prepareMode() {
+        return this.config.environments.prepare ?? this.prepareDefault;
+      }
+      async planEnvironment(environment, spec2, ignoreChecks = false) {
+        const resolved = await this.resolveRequest({ ...spec2, environment });
+        const applied = resolved.environment;
+        const data3 = await this.ledger.read();
+        const route = this.planWith(data3, resolved, ignoreChecks);
+        const skipped = new Map(route.skipped.map((s2) => [s2.provider, s2.reason]));
+        const now = this.now();
+        const ctx = this.environmentCaps();
+        return {
+          name: applied.name,
+          version: applied.version,
+          hash: applied.hash,
+          providers: this.providers().map((a) => {
+            const reason = skipped.get(a.info.id);
+            const build = preparedBuild(data3, resolved, a, now);
+            const maxAgeDays = this.config.environments.checks.maxAgeDays;
+            const checks = ignoreChecks ? {} : checkContext(data3, a.info.id, now, maxAgeDays);
+            const plan3 = environmentPlan(resolved, a, { ...ctx, ...checks, ...build?.ref ? { prepared: build.ref } : {} });
+            const lastCheck = lastCheckOf(data3, a.info.id, now, maxAgeDays);
+            return { provider: a.info.id, plan: plan3, ...reason === void 0 ? {} : { skipped: reason }, ...lastCheck ? { lastCheck } : {} };
+          }),
+          route
+        };
+      }
+      /** One environment version by reference or inline definition. Throws invalid when there is none. */
+      async lookupEnvironment(ref2) {
+        if (typeof ref2 !== "string") {
+          if (!ref2 || typeof ref2 !== "object" || Array.isArray(ref2)) throw new SandboxRouterError("invalid", "environment must be a name or, from the SDK, a definition object");
+          return contentVersion(await loadEnvironment(ref2, { baseDir: process.cwd(), where: "environment", inline: true }));
+        }
+        const v = await this.environmentStore.get(ref2);
+        if (!v) throw new SandboxRouterError("invalid", `environment ${JSON.stringify(ref2)} not found`);
+        return v;
+      }
+      /**
+       * The request with its environment (named, inline, or config's default) merged in, as an
+       * ordinary spec plus what bring-up still has to do. Unknown environments and broken merge rules
+       * are invalid here, before anything touches the ledger.
+       */
+      async applyEnvironment(spec2) {
+        if (spec2.network !== void 0) {
+          const n = networkPolicySchema.safeParse(spec2.network);
+          if (!n.success) throw new SandboxRouterError("invalid", formatIssues(n.error, "network"));
+        }
+        const ref2 = spec2.environment === void 0 ? this.config.environments.default : spec2.environment;
+        if (ref2 === void 0 || ref2 === "") {
+          const rest = { ...spec2 };
+          delete rest.environment;
+          if (rest.network) rest.network = expandPresets(rest.network, this.networkPresets);
+          return { spec: rest };
+        }
+        return mergeEnvironment(await this.lookupEnvironment(ref2), spec2, { presets: this.networkPresets, defaultTimeoutSec: this.config.defaults.timeoutSec });
+      }
+      /** `resolve`, after merging the request's environment: what create and plan route. */
+      async resolveRequest(spec2) {
+        const { spec: merged, applied } = await this.applyEnvironment(spec2);
+        const out2 = this.resolve(merged);
+        if (applied) out2.environment = applied;
+        return out2;
       }
       /** The strategy a request would use (its own `strategy`, else config). Throws if unknown. */
       strategyFor(spec2 = {}) {
@@ -25504,7 +30656,12 @@ var init_router = __esm({
         return moveSandbox(this, id2, opts);
       }
       // ------------------------------------------------------------------ routing
-      resolve(spec2) {
+      /** Defaults and checks for a request whose environment is already merged (`resolveRequest` does both). */
+      resolve(request) {
+        const { environment, ...spec2 } = request;
+        if (environment !== void 0 && environment !== "") {
+          throw new SandboxRouterError("invalid", "resolve() takes a request whose environment is merged already; use resolveRequest (create and plan do)");
+        }
         if (spec2.minIsolation !== void 0 && !Object.hasOwn(ISOLATION_STRENGTH, spec2.minIsolation)) {
           throw new SandboxRouterError("invalid", `minIsolation "${spec2.minIsolation}" is not one of ${Object.keys(ISOLATION_STRENGTH).join(", ")}`);
         }
@@ -25548,15 +30705,48 @@ var init_router = __esm({
           ...this.brokerProblem ? { noBroker: this.brokerProblem } : {}
         };
       }
+      /**
+       * Whether the router's forward proxy can enforce a network policy (plan 6.4, `router`): a broker
+       * that runs one (`secrets.broker.proxyUrl`, or a broker in this process with a CA), and where
+       * boxes reach it, which is what a lock to it allows.
+       */
+      routerProxy() {
+        const b = this.broker;
+        if (!b) return { available: false, reason: this.brokerProblem ? `the router's proxy needs the broker: ${this.brokerProblem}` : ROUTER_PROXY_UNAVAILABLE };
+        const p = b.proxy;
+        if (!p) return { available: false, reason: "the broker runs no forward proxy (secrets.broker.proxyUrl)" };
+        if ("unavailable" in p) return { available: false, reason: p.unavailable };
+        const u = new URL(p.url);
+        const addresses2 = this.config.secrets.broker.proxyAddresses;
+        return {
+          available: true,
+          endpoint: { host: u.hostname.replace(/^\[|\]$/g, ""), port: Number(u.port || (u.protocol === "https:" ? 443 : 80)), ...addresses2?.length ? { addresses: addresses2 } : {} }
+        };
+      }
+      /** What the environment facets know about this router. */
+      environmentCaps() {
+        const declared = {};
+        for (const [id2, p] of Object.entries(this.config.providers)) if (p.network?.declared) declared[id2] = p.network.declared;
+        return { secretCaps: this.secretCaps(), routerProxy: this.routerProxy(), presets: this.networkPresets, ...Object.keys(declared).length ? { declared } : {} };
+      }
+      /** The network policies the router hands this adapter, and when (create, after create, after setup). */
+      networkStepsFor(spec2, adapter, prepared = false) {
+        return networkSteps(spec2.network, adapter, this.environmentCaps(), prepared ? void 0 : spec2.environment?.setup?.network);
+      }
       /** How `adapter` would carry `spec`'s brokered secrets (routing already checked it can). */
-      secretPlan(spec2, adapter) {
+      secretPlan(spec2, adapter, data3) {
         const bindings = spec2.secretBindings;
         if (!bindings?.length) return void 0;
         const min = spec2.minSecretProtection ?? this.config.secrets.broker.minProtection;
         const override2 = this.config.providers[adapter.info.id]?.secretProtection;
+        const seal2 = SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed;
+        const checks = data3 ? checkContext(data3, adapter.info.id, this.now(), this.config.environments.checks.maxAgeDays) : {};
+        const failed3 = checks.secretChecks?.[adapter.info.id];
         const sp = planSecrets(adapter, bindings, {
           ...this.secretCaps(),
-          seal: SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed,
+          seal: seal2,
+          confinement: secretConfinement(spec2.network, adapter, { ...this.environmentCaps(), ...checks }, spec2.environment?.setup?.network, bindings.flatMap((b) => b.hosts), seal2),
+          ...failed3 ? { checkFailure: secretFailureText(failed3) } : {},
           ...override2 ? { override: override2 } : {}
         });
         if ("reason" in sp) throw new SandboxRouterError("invalid", `${adapter.info.id}: ${sp.reason}`);
@@ -25570,6 +30760,9 @@ var init_router = __esm({
           [SECRET_PROTECTION_KEY]: sp.level,
           ...Object.values(sp.delivery).includes("gateway") ? { [BROKER_KEY]: "1" } : {}
         } : {};
+        if (spec2.environment) secretMeta[ENVIRONMENT_KEY] = spec2.environment.ref;
+        const steps2 = this.networkStepsFor(spec2, adapter);
+        if (steps2.proxy) secretMeta[BROKER_KEY] = "1";
         const out2 = {
           ...spec2,
           cpu: spec2.cpu || pricing.defaultCpu,
@@ -25579,18 +30772,24 @@ var init_router = __esm({
           metadata: { ...spec2.metadata, ...this.stamp, ...this.owner ? { [OWNER_KEY]: this.owner.tag } : {}, ...secretMeta, "sandboxrouting.id": id2 }
         };
         delete out2.secretBindings;
+        delete out2.environment;
+        delete out2.network;
+        delete out2.compiledNetwork;
+        if (steps2.create) out2.compiledNetwork = steps2.create;
         return out2;
       }
       /**
        * Puts brokered secrets in a provider's spec: each variable holds its placeholder; native ones
        * go to the adapter resolved, gateway ones get a grant on the broker and their base-URL
-       * variable pointing at it. Returns whether a grant was made (so a failed create revokes it).
+       * variable pointing at it. Returns the grant's token when one was made (so a failed create
+       * revokes it, and a box that takes its variables per command records where the token goes).
+       * `readable`: the broker keeps the token so a process that reconnects can read it back.
        */
-      async applySecrets(spec2, bindings, sp, id2, values2) {
+      async applySecrets(spec2, bindings, sp, id2, values2, proxy2, readable = false) {
         const env = { ...spec2.env };
         const native = [];
         const gateway3 = [];
-        for (const b of bindings) {
+        for (const b of sp ? bindings : []) {
           env[b.name] = b.placeholder;
           if (sp.delivery[b.name] === "native") {
             const value = (await values2()).get(b.name);
@@ -25598,8 +30797,8 @@ var init_router = __esm({
           } else gateway3.push(b);
         }
         if (native.length) spec2.nativeSecrets = native;
-        let granted = false;
-        if (gateway3.length) {
+        let granted;
+        if (gateway3.length || proxy2) {
           const broker = this.broker;
           const byRouter = !broker.resolves || this.config.secrets.broker.resolve === "router";
           const vals = byRouter || gateway3.some((b) => b.value !== void 0) ? await values2() : void 0;
@@ -25611,10 +30810,23 @@ var init_router = __esm({
             format: b.format,
             placeholder: b.placeholder
           }));
-          const { token: token5 } = await broker.grant({ id: id2, expiresAt: this.now() + spec2.timeoutSec * 1e3 + GRANT_SLACK_MS, secrets });
-          granted = true;
+          const { token: token5 } = await broker.grant({
+            id: id2,
+            expiresAt: this.now() + spec2.timeoutSec * 1e3 + GRANT_SLACK_MS,
+            secrets,
+            ...proxy2 ? { network: toWireNetwork(proxy2.network), proxy: true } : {},
+            ...readable ? { readable: true } : {}
+          });
+          granted = token5;
           for (const b of gateway3) env[b.baseUrlEnv] = `${broker.url}/g/${token5}/${b.name}${b.baseUrlPath}`;
-          if (sp.level === "sealed") spec2.egressAllow = [new URL(broker.url).origin];
+          if (proxy2) {
+            const u = new URL(proxy2.info.url);
+            u.username = "sbr";
+            u.password = token5;
+            if (proxy2.reachAt) u.hostname = proxy2.reachAt.includes(":") ? `[${proxy2.reachAt}]` : proxy2.reachAt;
+            Object.assign(env, proxyVariables(u.toString().replace(/\/$/, "")));
+          }
+          if (sp?.level === "sealed" && !proxy2) spec2.egressAllow = [new URL(broker.url).origin];
         }
         spec2.env = env;
         return granted;
@@ -25648,10 +30860,11 @@ var init_router = __esm({
       }
       /** The ranked plan for a request, without creating anything. */
       async plan(spec2 = {}) {
+        const resolved = await this.resolveRequest(spec2);
         const data3 = await this.ledger.read();
-        return this.planWith(data3, this.resolve(spec2));
+        return this.planWith(data3, resolved);
       }
-      policyInput(data3, spec2) {
+      policyInput(data3, spec2, ignoreChecks = false) {
         const sized = { ...spec2, cpu: spec2.cpu || 2, memoryMiB: spec2.memoryMiB || 2048 };
         return {
           adapters: this.providers(),
@@ -25661,30 +30874,43 @@ var init_router = __esm({
           requested: { cpu: spec2.cpu, memoryMiB: spec2.memoryMiB },
           now: this.now(),
           ctxFor: (a) => this.ctxFor(a),
+          ...this.unconfigured ? { unconfigured: this.unconfigured } : {},
           reported: Object.fromEntries([...this.usageCache].map(([k, v]) => [k, v.usage])),
-          secretCaps: this.secretCaps()
+          secretCaps: this.secretCaps(),
+          environmentCaps: this.environmentCaps(),
+          ...ignoreChecks ? { ignoreChecks } : {}
         };
       }
-      planWith(data3, spec2) {
-        return plan({ ...this.policyInput(data3, spec2), strategy: this.strategyFor(spec2) });
+      planWith(data3, spec2, ignoreChecks = false) {
+        return plan({ ...this.policyInput(data3, spec2, ignoreChecks), strategy: this.strategyFor(spec2) });
       }
       async create(spec2 = {}, opts = {}) {
+        return this.createBox(spec2, opts, {});
+      }
+      /** `create`, or a box the router makes for itself (`purpose`: a prepared build's build or check box). */
+      async createBox(spec2, opts, purpose) {
         const key4 = opts.idempotencyKey;
         if (key4 !== void 0 && !IDEMPOTENCY_KEY_SHAPE.test(key4)) {
           throw new SandboxRouterError("invalid", "an idempotency key is 1 to 200 letters, digits, '.', '_', ':' or '-'");
         }
         await this.sweepLocal();
-        const resolved = this.resolve(key4 === void 0 ? spec2 : { ...spec2, metadata: { ...spec2.metadata, [IDEMPOTENCY_KEY]: key4 } });
+        const resolved = await this.resolveRequest(key4 === void 0 ? spec2 : { ...spec2, metadata: { ...spec2.metadata, [IDEMPOTENCY_KEY]: key4 } });
+        if (purpose.build && resolved.environment?.setup?.network) resolved.network = resolved.environment.setup.network;
         const snapshot = await this.ledger.read();
         if (key4 !== void 0) {
           const reused = this.reuse(snapshot, key4);
           if (reused) return reused;
         }
-        const first = this.planWith(snapshot, resolved);
+        const first = this.planWith(snapshot, resolved, purpose.check === true);
         const attempts = first.skipped.map((s2) => ({ provider: s2.provider, outcome: "skipped", detail: s2.reason, ...until(s2.until) }));
         const keep = this.config.routing.healthSamples;
+        const unresolved = { env: { ...resolved.env }, ...resolved.envFrom?.length ? { envFrom: resolved.envFrom } : {} };
         if (first.ordered.length && (hasSecretRefs(resolved.env) || resolved.envFrom?.length)) {
           resolved.env = await this.secrets.callerEnv(resolved.env, resolved.envFrom);
+          if (purpose.build) {
+            purpose.build.secrets = {};
+            for (const [k, v] of Object.entries(resolved.env)) if (unresolved.env[k] !== v) purpose.build.secrets[k] = v;
+          }
         }
         delete resolved.envFrom;
         const bindings = resolved.secretBindings ?? [];
@@ -25693,11 +30919,26 @@ var init_router = __esm({
         }
         let valuesP;
         const values2 = () => valuesP ??= this.bindingValues(bindings);
+        const archives = /* @__PURE__ */ new Map();
+        const archive = (repo) => {
+          let p = archives.get(repo);
+          if (!p) archives.set(repo, p = this.fetchArchive(resolved.environment, repo));
+          return p;
+        };
+        const refreshed = /* @__PURE__ */ new Set();
         for (const entry of first.ordered) {
           const adapter = this.adapter(entry.provider);
           const id2 = newSandboxId();
-          const sp = this.secretPlan(resolved, adapter);
+          const sp = this.secretPlan(resolved, adapter, purpose.check ? void 0 : snapshot);
           const forProvider = this.resolveFor(resolved, adapter, id2, sp);
+          const recordExecEnv = adapter.info.envAtCreate === false ? this.execEnvRecord(unresolved, bindings) : void 0;
+          let startRef;
+          let imageRef;
+          let envRecord;
+          let usedKey;
+          const caps = this.environmentCaps();
+          const requestedSec = forProvider.timeoutSec;
+          let lifetimeSec = requestedSec;
           const reserved = await this.ledger.update((data3) => {
             if (key4 !== void 0) {
               const reused = this.reuse(data3, key4);
@@ -25708,10 +30949,30 @@ var init_router = __esm({
               const live = Object.values(data3.sandboxes).filter((r) => isLive(r, now)).length;
               if (live >= this.maxLive) throw new SandboxRouterError("quota", `${live} sandboxes are live, and this account may have at most ${this.maxLive} at once; kill one first`);
             }
-            const again = eligibility(this.policyInput(data3, resolved), entry.provider);
+            const again = eligibility(this.policyInput(data3, resolved, purpose.check === true), entry.provider);
             if (!again.ok) return again;
+            if (purpose.check) {
+              const now = this.now();
+              const busy = Object.values(data3.sandboxes).find((r) => r.provider === entry.provider && r.metadata[PURPOSE_KEY] === "check" && isLive(r, now));
+              if (busy) return { reason: `a check is already running on ${entry.provider} (sandbox ${busy.id})` };
+            }
             const problem2 = billingProblem(again.candidate, entry.billing);
             if (problem2) return { reason: `planned as ${entry.billing}, but ${problem2}`, until: this.now() };
+            if (resolved.environment) {
+              const now = this.now();
+              const build = purpose.build || purpose.verify ? void 0 : preparedBuild(data3, resolved, adapter, now);
+              const image = build || purpose.build || purpose.verify ? void 0 : this.imageBuildFor(data3, resolved, adapter, now);
+              const used = build ?? image;
+              if (used) data3.environmentBuilds[used.key] = transitionBuild(used, { type: "used" }, now);
+              usedKey = build?.key;
+              startRef = purpose.verify?.ref ?? build?.ref;
+              imageRef = image?.ref;
+              const applied2 = startRef || imageRef ? preparedApplied(resolved.environment) : resolved.environment;
+              const startCtx = startRef ? { prepared: startRef } : imageRef ? { image: imageRef } : {};
+              envRecord = this.environmentRecord(applied2, environmentPlan(resolved, adapter, { ...caps, ...startCtx }), resolved.network, used?.key);
+              const extra = needsBringUp(applied2) ? bringUpTimeoutSec(applied2) : 0;
+              lifetimeSec = Math.min(requestedSec + extra, Math.max(requestedSec, adapter.info.maxTimeoutSec ?? Number.POSITIVE_INFINITY));
+            }
             data3.sandboxes[id2] = {
               id: id2,
               provider: entry.provider,
@@ -25721,7 +30982,9 @@ var init_router = __esm({
               createdAt: new Date(this.now()).toISOString(),
               metadata: forProvider.metadata,
               billing: entry.billing,
-              timeoutSec: forProvider.timeoutSec
+              timeoutSec: lifetimeSec,
+              ...envRecord ? { environment: envRecord } : {},
+              ...recordExecEnv ? { execEnv: recordExecEnv } : {}
             };
             return true;
           });
@@ -25730,10 +30993,35 @@ var init_router = __esm({
             attempts.push({ provider: entry.provider, outcome: "skipped", detail: reserved.reason, ...until(reserved.until) });
             continue;
           }
+          forProvider.timeoutSec = lifetimeSec;
+          if (startRef) forProvider.prepared = { ref: startRef };
+          if (imageRef) forProvider.image = imageRef;
+          const baked = startRef ?? imageRef;
+          const net2 = this.networkStepsFor(resolved, adapter, baked !== void 0);
+          delete forProvider.compiledNetwork;
+          if (net2.create) forProvider.compiledNetwork = net2.create;
           let granted = false;
-          if (sp) {
+          let grantEnv;
+          let proxyInfo;
+          if (sp || net2.proxy) {
             try {
-              granted = await this.applySecrets(forProvider, bindings, sp, id2, values2);
+              if (net2.proxy) {
+                if (!this.broker?.proxyInfo) throw new SandboxRouterError("invalid", "the broker can't say where its forward proxy is");
+                proxyInfo = await this.broker.proxyInfo();
+              }
+              const perExec = adapter.info.envAtCreate === false && !purpose.build;
+              const before2 = forProvider.env;
+              const token5 = await this.applySecrets(
+                forProvider,
+                bindings,
+                sp,
+                id2,
+                values2,
+                proxyInfo && net2.proxy ? { network: net2.proxy.initial, info: proxyInfo, reachAt: net2.proxy.reachAt } : void 0,
+                perExec && Boolean(this.broker?.credential)
+              );
+              granted = token5 !== void 0;
+              if (token5 !== void 0 && perExec) grantEnv = grantTemplates(before2, forProvider.env, token5, bindings);
             } catch (err) {
               await this.ledger.update((data3) => {
                 const rec = data3.sandboxes[id2];
@@ -25742,6 +31030,11 @@ var init_router = __esm({
               throw err;
             }
           }
+          let buildExecEnv;
+          if (purpose.build) {
+            buildExecEnv = { ...forProvider.env, [CANARY_ENV]: purpose.build.canary };
+            forProvider.env = {};
+          }
           const started = this.now();
           let made;
           try {
@@ -25749,6 +31042,25 @@ var init_router = __esm({
           } catch (raw) {
             if (granted) await this.broker.revoke(id2).catch(() => void 0);
             const err = classify(raw, entry.provider);
+            if (startRef && usedKey && !purpose.verify && (err.kind === "not_found" || err.kind === "invalid") && !refreshed.has(entry.provider)) {
+              const reason = `a create from it failed: ${err.message.slice(0, 300)}`;
+              await this.ledger.update((data3) => {
+                const now = this.now();
+                const rec = data3.sandboxes[id2];
+                if (rec?.state === "creating") data3.sandboxes[id2] = transition(rec, { type: "createFailed", error: `the prepared build is gone: ${err.message}` }, now);
+                const b = data3.environmentBuilds[usedKey];
+                if (b?.ref === startRef) {
+                  let next = transitionBuild(b, { type: "retire", reason }, now);
+                  if (next && err.kind === "not_found") next = transitionBuild(next, { type: "deleted" }, now);
+                  if (next) data3.environmentBuilds[usedKey] = next;
+                  else delete data3.environmentBuilds[usedKey];
+                }
+              });
+              refreshed.add(entry.provider);
+              attempts.push({ provider: entry.provider, outcome: "failed", kind: err.kind, detail: `its prepared build ${startRef} is gone; trying again from setup` });
+              first.ordered.splice(first.ordered.indexOf(entry) + 1, 0, entry);
+              continue;
+            }
             const marked = await this.ledger.update((data3) => {
               const now = this.now();
               const rec = data3.sandboxes[id2];
@@ -25760,27 +31072,72 @@ var init_router = __esm({
             attempts.push({ provider: entry.provider, outcome: "failed", kind: err.kind, detail: err.message.slice(0, 300), ...until(retry) });
             continue;
           }
+          const applied = resolved.environment && baked ? preparedApplied(resolved.environment) : resolved.environment;
+          const lock = this.networkLock(adapter, id2, made.providerSandboxId, net2, proxyInfo?.ca);
           let problem;
-          try {
-            problem = await this.ledger.update((data3) => {
-              const rec = data3.sandboxes[id2];
-              if (rec?.state !== "creating") return `its record was already ${rec?.state ?? "gone"}`;
-              const now = this.now();
-              data3.sandboxes[id2] = transition(
-                rec,
-                { type: "created", providerSandboxId: made.providerSandboxId, timeoutSec: forProvider.timeoutSec, cpu: made.cpu, memoryMiB: made.memoryMiB },
-                now
-              );
-              recordHealth(data3, entry.provider, { at: new Date(now).toISOString(), op: "create", ok: true, ms: Math.max(0, now - started) }, keep);
-              if (rec.billing === "free") freeCreateWorked(data3, entry.provider, now);
-              return void 0;
-            });
-          } catch (err) {
-            problem = `recording it failed: ${err instanceof Error ? err.message : String(err)}`;
+          if (lock && !needsBringUp(applied)) {
+            try {
+              problem = await this.ledger.update((data3) => {
+                const rec = data3.sandboxes[id2];
+                if (rec?.state !== "creating") return `its record was already ${rec?.state ?? "gone"}`;
+                data3.sandboxes[id2] = transition(rec, { type: "made", providerSandboxId: made.providerSandboxId }, this.now());
+                return void 0;
+              });
+            } catch (err) {
+              problem = `recording it failed: ${err instanceof Error ? err.message : String(err)}`;
+            }
+            if (problem === void 0) {
+              if (adapter.info.envAtCreate === false) this.execEnvs.set(id2, { ...forProvider.env });
+              const failed3 = await this.lockOnly(adapter, withExecEnv(new Sandbox(this, id2, entry.provider, made.providerSandboxId, attempts), buildExecEnv), lock, granted);
+              if (failed3) {
+                this.execEnvs.delete(id2);
+                attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: failed3.slice(0, 300), until: this.now() });
+                continue;
+              }
+            }
           }
           if (problem === void 0) {
+            try {
+              problem = await this.ledger.update((data3) => {
+                const rec = data3.sandboxes[id2];
+                if (rec?.state !== "creating") return `its record was already ${rec?.state ?? "gone"}`;
+                const now = this.now();
+                data3.sandboxes[id2] = transition(
+                  rec,
+                  { type: "created", providerSandboxId: made.providerSandboxId, timeoutSec: forProvider.timeoutSec, cpu: made.cpu, memoryMiB: made.memoryMiB, ...grantEnv ? { grantEnv } : {} },
+                  now
+                );
+                recordHealth(data3, entry.provider, { at: new Date(now).toISOString(), op: "create", ok: true, ms: Math.max(0, now - started) }, keep);
+                if (rec.billing === "free") freeCreateWorked(data3, entry.provider, now);
+                return void 0;
+              });
+            } catch (err) {
+              problem = `recording it failed: ${err instanceof Error ? err.message : String(err)}`;
+            }
+          }
+          if (problem === void 0) {
+            if (adapter.info.envAtCreate === false) this.execEnvs.set(id2, { ...forProvider.env });
+            let environment = envRecord;
+            if (needsBringUp(applied)) {
+              const handle = new Sandbox(this, id2, entry.provider, made.providerSandboxId, attempts);
+              let up3;
+              try {
+                up3 = await this.bringUpBox(withExecEnv(handle, buildExecEnv), adapter, applied, archive, granted, { replaceRepos: baked !== void 0, ...lock ? { network: lock } : {} });
+              } catch (err) {
+                this.execEnvs.delete(id2);
+                throw err;
+              }
+              if ("failed" in up3) {
+                this.execEnvs.delete(id2);
+                attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: up3.failed.slice(0, 300), until: this.now() });
+                continue;
+              }
+              environment = up3.environment;
+              if (lifetimeSec > requestedSec) await this.restoreLifetime(adapter, id2, made.providerSandboxId, requestedSec);
+            }
             attempts.push({ provider: entry.provider, outcome: "created", detail: entry.lane, lane: entry.lane, billing: entry.billing });
-            return new Sandbox(this, id2, entry.provider, made.providerSandboxId, attempts);
+            if (!baked && !purpose.build && !purpose.verify && !purpose.check && resolved.environment && this.prepareMode === "lazy") await this.queueLazy(resolved, adapter);
+            return new Sandbox(this, id2, entry.provider, made.providerSandboxId, attempts, false, environment);
           }
           const error2 = `created ${made.providerSandboxId}, but ${problem}`;
           await this.discard(adapter, id2, made.providerSandboxId, error2);
@@ -25790,16 +31147,628 @@ var init_router = __esm({
         throw new NoProviderAvailableError(attempts);
       }
       /**
+       * What the record of a box on a provider that takes no variables at create keeps of them: the
+       * request's variables and envFrom as given, plus brokered placeholders (not secret). Not the
+       * grant's token: the variables that carry it (gateway base URLs, the proxy URL) are recorded by
+       * `created` with the token written as `{grant}` (`grantTemplates`), and filled in from the broker.
+       */
+      execEnvRecord(unresolved, bindings) {
+        const env = { ...unresolved.env };
+        for (const b of bindings) env[b.name] = b.placeholder;
+        if (!Object.keys(env).length && !unresolved.envFrom?.length) return void 0;
+        return { env, ...unresolved.envFrom ? { envFrom: unresolved.envFrom } : {} };
+      }
+      /**
+       * The variables to add to every command in a box on a provider that takes none at create:
+       * this process's own copy when it made the box, else the record's, references read again (and
+       * checked against the allow list, as at create), and the grant-bearing ones rebuilt with the
+       * grant's credential read from the broker (`BrokerClient.credential`). Undefined for every other
+       * provider.
+       *
+       * When the credential can't be had (the grant was revoked or has expired, the broker can't be
+       * reached or can't read credentials back), commands still run, without the variables that need
+       * it: a process warning says so once per box, and `grantProblem` (and `connect`'s `warnings`)
+       * give the reason. A broker that couldn't be reached is asked again after 30 seconds; a refusal
+       * stands.
+       */
+      async execEnvFor(id2, provider) {
+        if (this.adapters.get(provider)?.info.envAtCreate !== false) return void 0;
+        const mine = this.execEnvs.get(id2);
+        if (mine) return mine;
+        const src = (await this.ledger.read()).sandboxes[id2]?.execEnv;
+        if (!src) {
+          this.execEnvs.set(id2, {});
+          return void 0;
+        }
+        const base74 = hasSecretRefs(src.env) || src.envFrom?.length ? await this.secrets.callerEnv(src.env, src.envFrom) : src.env;
+        if (!src.grant) {
+          this.execEnvs.set(id2, base74);
+          return base74;
+        }
+        const held3 = this.grantProblems.get(id2);
+        let token5;
+        let problem = held3 && (held3.retryAt === void 0 || held3.retryAt > this.now()) ? held3.problem : void 0;
+        if (problem === void 0) {
+          try {
+            if (!this.broker) throw new SandboxRouterError("invalid", this.brokerProblem ? `no broker: ${this.brokerProblem}` : "no broker is configured (secrets.broker.url)");
+            if (!this.broker.credential) throw new SandboxRouterError("invalid", "this router's broker can't read a grant's credential back");
+            token5 = (await this.broker.credential(id2)).token;
+          } catch (err) {
+            const e = classify(err, "broker");
+            problem = e.message.replace(/^broker: /, "");
+            this.grantProblems.set(id2, { problem, ...e.kind === "transient" || e.kind === "rate_limit" ? { retryAt: this.now() + CREDENTIAL_RETRY_MS } : {} });
+            if (!held3) {
+              const names = Object.entries(src.grant).filter(([, v]) => v.includes(GRANT_MARK)).map(([k]) => k);
+              process.emitWarning(`sandboxrouting: ${id2}: commands run without ${names.join(", ")}, which carry its broker grant: ${problem}`);
+            }
+          }
+        }
+        const env = { ...base74 };
+        for (const [k, v] of Object.entries(src.grant)) {
+          if (!v.includes(GRANT_MARK)) env[k] = v;
+          else if (token5 !== void 0) env[k] = v.split(GRANT_MARK).join(token5);
+        }
+        if (token5 === void 0) {
+          if (this.grantProblems.get(id2)?.retryAt === void 0) this.execEnvs.set(id2, env);
+          return env;
+        }
+        this.grantProblems.delete(id2);
+        this.execEnvs.set(id2, env);
+        return env;
+      }
+      /**
+       * Why a box's grant-bearing variables are missing from its commands in this process (see
+       * `execEnvFor`), or undefined when they aren't.
+       */
+      grantProblem(id2) {
+        return this.grantProblems.get(id2)?.problem;
+      }
+      // ------------------------------------------------------------------ preparation
+      /** A build's target: a provider, or the image tier's pseudo-provider. */
+      buildTarget(id2) {
+        return this.adapters.get(id2) ?? (id2 === IMAGE_TARGET ? this.imageTarget : void 0);
+      }
+      /** Every build target: the providers that can prepare, and the image tier when it is on. */
+      buildTargets() {
+        return [...this.providers(), ...this.imageTarget ? [this.imageTarget] : []];
+      }
+      /** The build `spec`'s environment would have on `target`; for the image tier, only an environment it can build. */
+      plannedFor(spec2, target2) {
+        if (target2 === this.imageTarget && imageBuildProblem(spec2) !== void 0) return void 0;
+        return plannedBuild(spec2, target2);
+      }
+      /**
+       * The image a create on `adapter` would start from: a usable image-tier build, for a provider
+       * that runs custom images and would start from the environment's `image` (no template for it).
+       */
+      imageBuildFor(data3, spec2, adapter, now) {
+        const t = this.imageTarget;
+        if (!t || !spec2.environment || spec2.template?.[adapter.info.id] || !canUseImage(adapter, this.config.environments.imageBuilder?.registry)) return void 0;
+        if (imageBuildProblem(spec2) !== void 0) return void 0;
+        return preparedBuild(data3, spec2, t, now);
+      }
+      /**
+       * Queues a build of `spec`'s environment on `adapter` if there is none (a lazy create). Only for
+       * environments the store knows (an SDK caller's inline definition isn't prepared), only when the
+       * request leaves what the artifact holds as the environment says, and only a ledger write:
+       * queued builds run in `runBuilds`, never inside a create.
+       */
+      async queueLazy(spec2, adapter) {
+        const viaImage = !canPrepare(adapter) && this.imageTarget && canUseImage(adapter, this.config.environments.imageBuilder?.registry) && !spec2.template?.[adapter.info.id];
+        const planned = viaImage ? this.plannedFor(spec2, this.imageTarget) : plannedBuild(spec2, adapter);
+        if (!planned) return;
+        try {
+          if ((await this.ledger.read()).environmentBuilds[planned.key]) return;
+          if (!await this.environmentStore.get(`${planned.environment}@${planned.version}`)) return;
+          const own = await this.resolveRequest({ environment: `${planned.environment}@${planned.version}` });
+          const base74 = viaImage ? this.plannedFor(own, this.imageTarget) : plannedBuild(own, adapter);
+          if (base74?.key !== planned.key) return;
+          await this.ledger.update((data3) => {
+            if (data3.environmentBuilds[planned.key]) return;
+            data3.environmentBuilds[planned.key] = transitionBuild(void 0, { type: "queue", build: ownedBuild(data3, planned) }, this.now());
+          });
+        } catch (err) {
+          process.emitWarning(`sandboxrouting: queueing a prepared build of ${planned.environment} on ${planned.provider} failed: ${errText(err)}`);
+        }
+      }
+      buildView(rec, now, current) {
+        const adapter = this.buildTarget(rec.provider);
+        const view = buildStatus(rec, now, { prepareVersion: adapter?.info.prepareVersion, maxAttempts: this.config.environments.maxBuildAttempts });
+        return current === void 0 ? view : { ...view, current };
+      }
+      /** For each provider, the key of the build the environment's current version would use there (none when it is gone). */
+      async currentBuildKeys(environment) {
+        let resolved;
+        try {
+          resolved = await this.resolveRequest({ environment });
+        } catch {
+          return void 0;
+        }
+        const out2 = /* @__PURE__ */ new Map();
+        for (const a of this.buildTargets()) {
+          const planned = this.plannedFor(resolved, a);
+          if (planned) out2.set(a.info.id, planned.key);
+        }
+        return out2;
+      }
+      async environmentBuilds(environment) {
+        const ref2 = parseEnvironmentRef(environment);
+        if (!ref2) throw new SandboxRouterError("invalid", `${JSON.stringify(environment)} is not an environment name`);
+        const current = await this.currentBuildKeys(ref2.name);
+        const data3 = await this.ledger.read();
+        const now = this.now();
+        return Object.values(data3.environmentBuilds).filter((b) => b.environment === ref2.name).map((b) => this.buildView(b, now, current?.get(b.provider) === b.key)).sort((a, b) => a.provider.localeCompare(b.provider) || b.createdAt.localeCompare(a.createdAt));
+      }
+      async prepareEnvironment(environment, opts) {
+        if (typeof environment !== "string") throw new SandboxRouterError("invalid", "prepare takes an environment's name (name or name@version)");
+        const resolved = await this.resolveRequest({ environment });
+        const applied = resolved.environment;
+        if (!cacheable(applied)) {
+          throw new SandboxRouterError(
+            "invalid",
+            applied.setup?.cacheable === false ? `environment ${applied.name}: setup.cacheable is false` : `environment ${applied.name} has nothing to prepare (no setup script, files or baked repositories)`
+          );
+        }
+        const data3 = await this.ledger.read();
+        const route = this.planWith(data3, resolved);
+        const routable = new Set(route.ordered.map((e) => e.provider));
+        const skippedBy = new Map(route.skipped.map((x) => [x.provider, x.reason]));
+        const registry2 = this.config.environments.imageBuilder?.registry;
+        const imageUsers = route.ordered.map((e) => this.adapter(e.provider)).filter((a) => !canPrepare(a) && canUseImage(a, registry2) && !resolved.template?.[a.info.id]);
+        const wanted = opts.providers ?? [...route.ordered.map((e) => e.provider).filter((p) => canPrepare(this.adapter(p))), ...this.imageTarget && imageUsers.length && !imageBuildProblem(resolved) ? [IMAGE_TARGET] : []];
+        const skipped = [];
+        const keys = [];
+        for (const provider of wanted) {
+          if (provider === IMAGE_TARGET) {
+            const problem = !this.imageTarget ? "the image tier is off (config environments.imageBuilder)" : imageBuildProblem(resolved) ?? (routable.size && !route.ordered.some((e) => canUseImage(this.adapter(e.provider), registry2)) ? `no provider routing would use can start from it (${registry2 ? "none runs custom images" : "without a registry, only the docker provider can"})` : void 0);
+            if (problem) {
+              skipped.push({ provider, reason: problem });
+              continue;
+            }
+          }
+          const adapter = provider === IMAGE_TARGET ? this.imageTarget : this.adapter(provider);
+          const planned = this.plannedFor(resolved, adapter);
+          if (!planned) {
+            skipped.push({ provider, reason: `${provider} can't prepare an environment (no snapshotForReuse or buildPrepared)` });
+            continue;
+          }
+          if (provider !== IMAGE_TARGET && !routable.has(provider)) {
+            skipped.push({ provider, reason: skippedBy.get(provider) ?? "routing wouldn't use it" });
+            continue;
+          }
+          const why = await this.ledger.update((d) => {
+            const cur = d.environmentBuilds[planned.key];
+            if (cur?.uncacheable) return `not cacheable: ${cur.uncacheable}`;
+            const next = transitionBuild(cur, { type: "queue", build: ownedBuild(d, planned), reset: true }, this.now());
+            if (next) d.environmentBuilds[planned.key] = next;
+            return void 0;
+          });
+          if (why) skipped.push({ provider, reason: why });
+          else keys.push(planned.key);
+        }
+        if (opts.wait && keys.length) await this.runBuilds({ keys });
+        const after2 = await this.ledger.read();
+        const now = this.now();
+        const builds = keys.flatMap((k) => after2.environmentBuilds[k] ? [this.buildView(after2.environmentBuilds[k], now, true)] : []);
+        return { name: applied.name, version: applied.version, builds, skipped };
+      }
+      /** Claims every claimable build (or those in `keys`) under a lease and runs them, in parallel. */
+      async runBuilds(opts = {}) {
+        const data3 = await this.ledger.read();
+        const max = this.config.environments.maxBuildAttempts;
+        const todo = Object.values(data3.environmentBuilds).filter((b) => (!opts.keys || opts.keys.includes(b.key)) && claimable(b, this.now(), max)).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.key.localeCompare(b.key)).slice(0, opts.max === void 0 ? void 0 : Math.max(0, opts.max));
+        const ran = await Promise.all(
+          todo.map(async (b) => {
+            let leaseSec = 3600;
+            try {
+              const v = await this.lookupEnvironment(`${b.environment}@${b.version}`);
+              const setup = v.spec.setup;
+              leaseSec = 2 * bringUpTimeoutSec({ name: v.name, version: v.version, hash: v.hash, ref: "", ...setup ? { setup } : {}, ...v.spec.repos ? { repos: v.spec.repos } : {} }) + 900;
+            } catch {
+            }
+            const claimed = await this.ledger.update((d) => {
+              const cur = d.environmentBuilds[b.key];
+              const next = cur && transitionBuild(cur, { type: "claim", owner: this.buildOwner, leaseSec, maxAttempts: max }, this.now());
+              if (!next || next === cur) return void 0;
+              d.environmentBuilds[b.key] = next;
+              return next;
+            });
+            return claimed ? this.runBuild(claimed) : void 0;
+          })
+        );
+        return ran.filter((v) => v !== void 0);
+      }
+      /** Writes a build event under the lock; returns the record after it (unchanged when it didn't apply). */
+      async buildEvent(key4, ev) {
+        return this.ledger.update((d) => {
+          const next = transitionBuild(d.environmentBuilds[key4], ev, this.now());
+          if (next) d.environmentBuilds[key4] = next;
+          else delete d.environmentBuilds[key4];
+          return next;
+        });
+      }
+      /**
+       * One attempt at a claimed build. Box then snapshot: a create routed to the provider with the
+       * environment's start and setup network, every variable (and a random marker) passed per exec,
+       * brought up exactly as any create; then `snapshotForReuse`, whose ref goes on the record at once;
+       * then a check box started from the artifact, where the marker is searched for (a hit fails the
+       * build for good: setup wrote a secret to disk). Declarative: `buildPrepared` from a recipe.
+       */
+      async runBuild(rec) {
+        const owner2 = this.buildOwner;
+        const started = this.now();
+        const adapter = this.buildTarget(rec.provider);
+        let ref2;
+        const kill = (sbx2) => sbx2?.kill().catch(() => void 0);
+        const removeArtifact = async () => {
+          if (ref2 === void 0 || !adapter?.deletePrepared) return;
+          const r = ref2;
+          await this.contextFor(adapter).then((ctx) => adapter.deletePrepared(r, ctx)).catch((err) => process.emitWarning(`sandboxrouting: deleting ${rec.provider} artifact ${r} failed (the sweep retries): ${errText(err)}`));
+        };
+        const finish = async (ev) => {
+          const after2 = await this.buildEvent(rec.key, ev);
+          return this.buildView(after2 ?? rec, this.now());
+        };
+        let box47;
+        let check2;
+        try {
+          if (!adapter || !canPrepare(adapter)) throw new Error(`${rec.provider} can't prepare environments`);
+          const envRef = `${rec.environment}@${rec.version}`;
+          const resolved = await this.resolveRequest({ environment: envRef });
+          const planned = this.plannedFor(resolved, adapter);
+          if (planned?.key !== rec.key) throw new Error(`the build for ${envRef} on ${rec.provider} is now ${planned?.key ?? "nothing"} (the adapter's prepare version changed?)`);
+          const applied = resolved.environment;
+          const ctx = await this.contextFor(adapter);
+          if (adapter.listPrepared && adapter.deletePrepared) {
+            for (const a of await adapter.listPrepared(rec.artifact, ctx)) if (a.name === rec.artifact) await adapter.deletePrepared(a.ref, ctx);
+          }
+          const spec2 = { environment: envRef, providers: [rec.provider], metadata: { [PURPOSE_KEY]: "prepare" } };
+          if (rec.via === "recipe" || !adapter.snapshotForReuse) {
+            if (applied.repos?.length) throw new Error("a recipe build can't fetch repositories; this provider needs snapshotForReuse for this environment");
+            const base74 = resolved.template?.[rec.provider] ?? resolved.image ?? "";
+            const files = {};
+            for (const [to, f] of Object.entries(applied.files ?? {})) {
+              if ("content" in f) files[to] = { content: f.encoding === "base64" ? Buffer.from(f.content, "base64") : new TextEncoder().encode(f.content), ...f.mode === void 0 ? {} : { mode: f.mode } };
+            }
+            const pricing = adapter.info.pricing;
+            const res2 = await adapter.buildPrepared(
+              {
+                name: rec.artifact,
+                base: { ...resolved.image ? { image: resolved.image } : {}, ...resolved.template?.[rec.provider] ? { template: resolved.template[rec.provider] } : {} },
+                dockerfile: recipeDockerfile(base74 || "scratch", applied),
+                files,
+                ...applied.setup?.script === void 0 ? {} : { script: applied.setup.script },
+                cpu: resolved.cpu || pricing.defaultCpu,
+                memoryMiB: resolved.memoryMiB || pricing.defaultMemoryMiB,
+                timeoutSec: bringUpTimeoutSec(applied),
+                metadata: { [PURPOSE_KEY]: "prepare", [ENVIRONMENT_KEY]: applied.ref },
+                ...applied.setup?.network ?? resolved.network ? { setupNetwork: applied.setup?.network ?? resolved.network } : {}
+              },
+              ctx
+            );
+            ref2 = res2.ref;
+            await this.buildEvent(rec.key, { type: "snapshotted", owner: owner2, ...res2 });
+            return await finish({ type: "built", owner: owner2, buildMs: Math.max(0, this.now() - started), ...res2 });
+          }
+          const build = { canary: `sbrc_${randomBytes14(18).toString("hex")}` };
+          box47 = await this.createBox(spec2, {}, { build });
+          const setupMs = box47.environment?.bringUp?.setupMs;
+          const res = await adapter.snapshotForReuse(box47.providerSandboxId, rec.artifact, ctx);
+          ref2 = res.ref;
+          const noted = await this.buildEvent(rec.key, { type: "snapshotted", owner: owner2, ...res, sandboxId: box47.id });
+          if (noted?.ref !== ref2) {
+            await kill(box47);
+            await removeArtifact();
+            return this.buildView(noted ?? rec, this.now());
+          }
+          await kill(box47);
+          box47 = void 0;
+          check2 = await this.createBox(spec2, {}, { verify: { ref: ref2 } });
+          const needles = searchNeedles(build.canary, build.secrets ?? {});
+          const found = await check2.commands.run(canarySearchScript(needles.length), { env: needleEnv(needles), timeoutSec: Math.max(1, Math.min(120, adapter.info.maxExecSec ?? 120)) });
+          await kill(check2);
+          check2 = void 0;
+          const out2 = found.stdout.trim();
+          const hit = /^hit (\d+) (.*)$/s.exec(out2);
+          if (hit) {
+            await removeArtifact();
+            const what = needles[Number(hit[1])]?.what ?? "a secret";
+            return await finish({ type: "failed", owner: owner2, error: `setup writes a secret to disk: ${what} was found (${hit[2].slice(0, 300)})`, uncacheable: "setup writes a secret to disk; use brokered secrets for what setup needs" });
+          }
+          if (found.exitCode !== 0 || out2 !== "clean") throw new Error(`checking the artifact for baked secrets failed (exit ${found.exitCode}): ${(found.stderr || out2).slice(0, 300)}`);
+          return await finish({ type: "built", owner: owner2, buildMs: Math.max(0, this.now() - started), ...res, ...setupMs === void 0 ? {} : { setupMs } });
+        } catch (err) {
+          await kill(box47);
+          await kill(check2);
+          await removeArtifact();
+          const msg = err instanceof NoProviderAvailableError ? `no box for the build: ${err.attempts.map((a) => `${a.provider}: ${a.detail ?? a.outcome}`).join("; ")}` : errText(err);
+          return finish({ type: "failed", owner: owner2, error: msg });
+        }
+      }
+      /**
+       * Converges prepared builds. Locally: builds whose holder died (lease lapsed) go back to the queue,
+       * builds of superseded versions are retired a grace period after their last use, expired ones at
+       * once, and each provider keeps at most `maxPreparedPerProvider` ready builds. With `remote`:
+       * retired artifacts are deleted, an artifact a dead holder left is deleted before its build is
+       * queued again, and artifacts named like ours that no build record knows (a crash between the
+       * snapshot and its ledger write) are deleted.
+       */
+      async sweepBuilds(remote) {
+        const max = this.config.environments.maxBuildAttempts;
+        let data3 = await this.ledger.read();
+        const lapsed2 = (b, now) => b.state === "building" && b.lease !== void 0 && Date.parse(b.lease.until) <= now;
+        for (const b of Object.values(data3.environmentBuilds)) {
+          if (!lapsed2(b, this.now())) continue;
+          if (b.ref !== void 0) {
+            const adapter = this.buildTarget(b.provider);
+            if (!remote || !adapter?.deletePrepared) continue;
+            try {
+              await adapter.deletePrepared(b.ref, await this.contextFor(adapter));
+            } catch {
+              continue;
+            }
+          }
+          await this.ledger.update((d) => {
+            const cur = d.environmentBuilds[b.key];
+            if (!cur || !lapsed2(cur, this.now()) || cur.ref !== void 0 && cur.ref !== b.ref) return;
+            const next = transitionBuild(cur, { type: "leaseLapsed", maxAttempts: max }, this.now());
+            if (next) d.environmentBuilds[b.key] = next;
+          });
+        }
+        data3 = await this.ledger.read();
+        const names = [...new Set(Object.values(data3.environmentBuilds).map((b) => b.environment))];
+        const current = /* @__PURE__ */ new Map();
+        for (const n of names) current.set(n, await this.currentBuildKeys(n));
+        const grace = this.config.environments.retireAfterSec * 1e3;
+        const cap = this.config.environments.maxPreparedPerProvider;
+        const lastUse = (b) => Math.max(Date.parse(b.readyAt ?? b.createdAt), Date.parse(b.usedAt ?? b.createdAt));
+        const retireWhy = (b, now) => {
+          const isCurrent = current.get(b.environment)?.get(b.provider) === b.key;
+          if (b.state === "ready") {
+            if (b.expiresAt !== void 0 && Date.parse(b.expiresAt) <= now) return "the provider's artifact expired";
+            if (!isCurrent && now - lastUse(b) >= grace) return "superseded by a newer version";
+          } else if ((b.state === "queued" || b.state === "failed") && !isCurrent) return "superseded by a newer version";
+          return void 0;
+        };
+        await this.ledger.update((d) => {
+          const now = this.now();
+          for (const [k, b] of Object.entries(d.environmentBuilds)) {
+            const why = retireWhy(b, now);
+            if (!why) continue;
+            const next = transitionBuild(b, { type: "retire", reason: why }, now);
+            if (next) d.environmentBuilds[k] = next;
+            else delete d.environmentBuilds[k];
+          }
+          const ready2 = /* @__PURE__ */ new Map();
+          for (const b of Object.values(d.environmentBuilds)) if (b.state === "ready") ready2.set(b.provider, [...ready2.get(b.provider) ?? [], b]);
+          for (const list2 of ready2.values()) {
+            for (const b of list2.sort((x, y) => lastUse(y) - lastUse(x)).slice(cap)) {
+              d.environmentBuilds[b.key] = transitionBuild(b, { type: "retire", reason: `over environments.maxPreparedPerProvider (${cap})` }, now);
+            }
+          }
+        });
+        if (!remote) return;
+        data3 = await this.ledger.read();
+        for (const b of Object.values(data3.environmentBuilds)) {
+          if (b.state !== "retired" || b.ref === void 0) continue;
+          const adapter = this.buildTarget(b.provider);
+          if (!adapter?.deletePrepared) continue;
+          try {
+            await adapter.deletePrepared(b.ref, await this.contextFor(adapter));
+          } catch (err) {
+            if (classify(err, b.provider).kind !== "not_found") continue;
+          }
+          await this.buildEvent(b.key, { type: "deleted" });
+        }
+        const ours = /* @__PURE__ */ new Set([...names, ...(await this.environmentStore.list().catch(() => [])).map((e) => e.name)]);
+        const ledgerId = data3.id;
+        for (const adapter of this.buildTargets()) {
+          if (!adapter.listPrepared || !adapter.deletePrepared || !isConfigured(adapter, this.ctxFor(adapter))) continue;
+          let listed;
+          let ctx;
+          try {
+            ctx = await this.contextFor(adapter);
+            listed = await adapter.listPrepared(ARTIFACT_PREFIX, ctx);
+          } catch {
+            continue;
+          }
+          const fresh2 = await this.ledger.read();
+          const now = this.now();
+          const known = /* @__PURE__ */ new Set();
+          const inProgress = /* @__PURE__ */ new Set();
+          for (const b of Object.values(fresh2.environmentBuilds)) {
+            if (b.provider !== adapter.info.id) continue;
+            if (b.ref !== void 0) known.add(b.ref);
+            if (b.state === "building" && !lapsed2(b, now)) inProgress.add(b.artifact);
+          }
+          for (const a of listed) {
+            if (known.has(a.ref) || inProgress.has(a.name)) continue;
+            const m4 = /^sbr-(.+)-([0-9a-f]{12})-([0-9a-f]{8})$/.exec(a.name);
+            if (!m4 || ledgerId === void 0 || m4[3] !== ledgerId || ![...ours].some((env) => artifactName(env, m4[2], ledgerId) === a.name)) continue;
+            await adapter.deletePrepared(a.ref, ctx).catch(() => void 0);
+          }
+        }
+      }
+      /**
+       * After bring-up: the box gets the lifetime its create asked for, from now (it was made with the
+       * bring-up's time limit on top). Where the provider can't change a live box's timeout, or
+       * refuses, it keeps the longer one, and its record says so.
+       */
+      async restoreLifetime(adapter, id2, providerSandboxId, timeoutSec) {
+        if (!adapter.setTimeout) return;
+        try {
+          await adapter.setTimeout(providerSandboxId, timeoutSec, await this.contextFor(adapter));
+          await this.ledger.update((data3) => {
+            const rec = data3.sandboxes[id2];
+            if (rec?.state === "running" && effectiveState(rec, this.now()) === "running") data3.sandboxes[id2] = transition(rec, { type: "timeoutSet", timeoutSec }, this.now());
+          });
+          await this.extendGrant((await this.ledger.read()).sandboxes[id2]);
+        } catch (err) {
+          process.emitWarning(`sandboxrouting: setting ${id2}'s lifetime back to ${timeoutSec} s after bring-up failed (it keeps the longer one): ${errText(err)}`);
+        }
+      }
+      /**
+       * What bring-up does to the network for these steps, or undefined when nothing: setNetwork calls
+       * (a lock after create, the runtime policy after setup), and behind the router's proxy the CA put
+       * in the box and the grant's policy replaced after setup.
+       */
+      networkLock(adapter, id2, providerSandboxId, steps2, ca) {
+        const proxy2 = steps2.proxy;
+        if (!steps2.afterCreate && !steps2.afterSetup && !proxy2) return void 0;
+        const apply = (n, when) => async () => {
+          if (!adapter.setNetwork) throw new BringUpError("infrastructure", `${adapter.info.id} can't set egress ${when}`);
+          try {
+            await adapter.setNetwork(providerSandboxId, n, await this.contextFor(adapter));
+          } catch (err) {
+            throw new BringUpError("infrastructure", `setting the network policy ${when} failed: ${err instanceof Error ? err.message : String(err)}`, void 0, {}, { cause: err });
+          }
+        };
+        const narrowGrant = proxy2?.afterSetup ? async () => {
+          if (!this.broker?.setNetwork) throw new BringUpError("infrastructure", "the broker can't replace a grant's network policy");
+          try {
+            await this.broker.setNetwork(id2, toWireNetwork(proxy2.afterSetup));
+          } catch (err) {
+            throw new BringUpError("infrastructure", `narrowing the proxy's policy after setup failed: ${err instanceof Error ? err.message : String(err)}`, void 0, {}, { cause: err });
+          }
+        } : void 0;
+        const afterSetup = steps2.afterSetup ? apply(steps2.afterSetup, "after setup") : void 0;
+        return {
+          ...steps2.afterCreate ? { afterCreate: apply(steps2.afterCreate, "after create") } : {},
+          ...proxy2 && ca !== void 0 ? {
+            bootstrap: async (sbx2) => {
+              await installProxyCa(sbx2, ca, Math.max(1, Math.min(60, adapter.info.maxExecSec ?? 60)));
+            }
+          } : {},
+          ...afterSetup || narrowGrant ? {
+            afterSetup: async () => {
+              await afterSetup?.();
+              await narrowGrant?.();
+            }
+          } : {}
+        };
+      }
+      /** Applies a network lock (and the proxy's CA) to a box with nothing else to bring up. Answers why it failed (the box is then killed), or undefined. */
+      async lockOnly(adapter, sbx2, lock, granted) {
+        const id2 = sbx2.id;
+        const providerSandboxId = sbx2.providerSandboxId;
+        try {
+          await lock.afterCreate?.();
+          await lock.bootstrap?.(sbx2);
+          await lock.afterSetup?.();
+          return void 0;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await this.ledger.update((data3) => {
+            const now = this.now();
+            recordHealth(data3, adapter.info.id, { at: new Date(now).toISOString(), op: "create", ok: false, kind: "transient" }, this.config.routing.healthSamples);
+          }).catch(() => void 0);
+          await this.discard(adapter, id2, providerSandboxId, `network lock: ${msg}`);
+          if (granted) await this.broker.revoke(id2).catch(() => void 0);
+          return `network lock: ${msg}`;
+        }
+      }
+      /** What a box made from `applied` records at reservation, on the provider `plan` is for. */
+      environmentRecord(applied, plan3, policy, build) {
+        return {
+          name: applied.name,
+          version: applied.version,
+          hash: applied.hash,
+          start: plan3.start.via,
+          ...build ? { build } : {},
+          network: { mode: plan3.network.mode, enforcement: plan3.network.enforcement, ...restricts(policy) ? { policy } : {} },
+          ...needsBringUp(applied) ? { bringUp: { state: "pending", timeoutSec: bringUpTimeoutSec(applied) } } : {},
+          ...applied.maxTimeoutSec !== void 0 ? { maxTimeoutSec: applied.maxTimeoutSec } : {}
+        };
+      }
+      /** A repository's archive, fetched by the router with the binding's value when it names one (the box never sees it). */
+      async fetchArchive(applied, repo) {
+        let token5;
+        if (repo.auth) {
+          const name2 = repo.auth.secret;
+          const b = applied.secrets?.[name2];
+          if (b?.value !== void 0) {
+            this.secrets.learn(b.value);
+            token5 = b.value;
+          } else if (b?.ref !== void 0) {
+            try {
+              token5 = (await this.secrets.callerEnv({ [name2]: b.ref }))[name2];
+            } catch (err) {
+              throw new BringUpError("environment", `reading ${name2} for ${repo.url}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          } else throw new BringUpError("environment", `${repo.url}: auth.secret ${name2} has no reference to read`);
+        }
+        return fetchRepoArchive(repo, token5, this.bringUpTransport.fetch);
+      }
+      /**
+       * Brings up a box made from an environment (bringup.ts) and records how it went. The
+       * environment's own failure kills the box and throws invalid, with the setup log's tail: no
+       * mark, no health sample, no failover, since the next provider would most likely fail the same
+       * way. An infrastructure failure kills the box, counts against the provider's health, and
+       * answers `failed` so create tries the next candidate.
+       */
+      async bringUpBox(sbx2, adapter, applied, archive, granted, opts = {}) {
+        const id2 = sbx2.id;
+        const provider = adapter.info.id;
+        let err;
+        try {
+          const out2 = await bringUp({ sbx: sbx2, id: id2, info: adapter.info, applied, archive, mask: (t) => this.secrets.mask(t), transport: this.bringUpTransport, replaceRepos: opts.replaceRepos ?? false, ...opts.network ? { network: opts.network } : {} });
+          const done = await this.ledger.update((data3) => {
+            const rec = data3.sandboxes[id2];
+            if (!rec || !inBringUp(rec)) return `its record was already ${rec?.state ?? "gone"}`;
+            const next = transition(rec, { type: "bringUpDone", ...out2 }, this.now());
+            data3.sandboxes[id2] = next;
+            return next.environment;
+          });
+          if (typeof done !== "string") return { environment: done };
+          err = new BringUpError("infrastructure", `brought up, but ${done}`);
+        } catch (raw) {
+          err = raw instanceof BringUpError ? raw : new BringUpError("infrastructure", raw instanceof Error ? raw.message : String(raw), void 0, {}, { cause: raw });
+        }
+        if (err.fault === "infrastructure") {
+          const rec = (await this.ledger.read().catch(() => void 0))?.sandboxes[id2];
+          const ranOut = rec !== void 0 && (effectiveState(rec, this.now()) === "expired" || rec.state === "stopped" && rec.reason === "expired");
+          if (ranOut) err = new BringUpError("environment", `the box's lifetime ran out during bring-up (${err.message}); give it a longer timeoutSec`, err.logTail, err.detail, { cause: err });
+        }
+        const keep = this.config.routing.healthSamples;
+        await this.ledger.update((data3) => {
+          const rec = data3.sandboxes[id2];
+          const now = this.now();
+          if (rec?.environment?.bringUp?.state === "pending") {
+            data3.sandboxes[id2] = transition(
+              rec,
+              {
+                type: "bringUpFailed",
+                error: `environment ${applied.name}: ${err.message}`.slice(0, 2e3),
+                ...err.logTail === void 0 ? {} : { logTail: err.logTail },
+                ...err.detail.setupMs === void 0 ? {} : { setupMs: err.detail.setupMs },
+                ...err.detail.asRoot === void 0 ? {} : { asRoot: err.detail.asRoot }
+              },
+              now
+            );
+          }
+          if (err.fault === "infrastructure") recordHealth(data3, provider, { at: new Date(now).toISOString(), op: "create", ok: false, kind: "transient" }, keep);
+        }).catch(() => void 0);
+        await this.contextFor(adapter).then((ctx) => adapter.kill(sbx2.providerSandboxId, ctx)).catch(() => void 0);
+        if (granted) await this.broker.revoke(id2).catch(() => void 0);
+        if (err.fault === "environment") {
+          const log = err.logTail ? `
+--- setup log (last 4 KiB) ---
+${err.logTail}` : "";
+          throw new SandboxRouterError("invalid", `environment ${applied.name}: ${err.message} (on ${provider}, sandbox ${id2}, now killed)${log}`, void 0, { cause: err });
+        }
+        return { failed: `environment ${applied.name}: bring-up failed: ${err.message}` };
+      }
+      /**
        * What a create with this idempotency key gets instead of a new sandbox: the live one the key
        * made (`reused`), a conflict while that one is still being made, or nothing (none, or it ended).
        */
       reuse(data3, key4) {
         const hit = idempotentHit(data3, key4, this.owner?.tag, this.now());
         if (!hit) return void 0;
-        if (hit.state === "creating") throw new SandboxRouterError("conflict", `a create with idempotency key ${key4} is still in progress; retry in a few seconds`);
+        if (hit.state === "creating" || inBringUp(hit)) throw new SandboxRouterError("conflict", `a create with idempotency key ${key4} is still in progress; retry in a few seconds`);
         if (hit.state !== "running" && hit.state !== "paused") return void 0;
         if (effectiveState(hit, this.now()) === "expired") return void 0;
-        return new Sandbox(this, hit.id, hit.provider, hit.providerSandboxId, [], true);
+        return new Sandbox(this, hit.id, hit.provider, hit.providerSandboxId, [], true, hit.environment);
       }
       /**
        * A box the provider made that nobody will use: its record couldn't be written, or the sweep
@@ -25825,14 +31794,17 @@ var init_router = __esm({
         if (found && !rec) throw new SandboxRouterError("not_found", `no sandbox ${id2}`);
         if (rec) {
           if (rec.state === "creating") throw new SandboxRouterError("invalid", `${id2} is still being created`);
+          if (inBringUp(rec)) throw new SandboxRouterError("invalid", `${id2} is still being set up (environment ${rec.environment.name})`);
           if (!rec.providerSandboxId) throw new SandboxRouterError("not_found", `${id2} never started (${rec.state})`);
-          return new Sandbox(this, id2, rec.provider, rec.providerSandboxId, []);
+          const sbx2 = new Sandbox(this, id2, rec.provider, rec.providerSandboxId, [], false, rec.environment);
+          sbx2.warnings.push(...await this.connectWarnings(rec));
+          return sbx2;
         }
-        const sep = id2.indexOf(":");
-        if (sep > 0) {
+        const sep2 = id2.indexOf(":");
+        if (sep2 > 0) {
           if (this.owner?.sees) throw new SandboxRouterError("invalid", "adopting a sandbox by provider id isn't allowed with this credential");
-          const provider = id2.slice(0, sep);
-          const psid = id2.slice(sep + 1);
+          const provider = id2.slice(0, sep2);
+          const psid = id2.slice(sep2 + 1);
           const adapter = this.adapter(provider);
           const routerId = newSandboxId();
           await this.ledger.update((data3) => {
@@ -25860,6 +31832,30 @@ var init_router = __esm({
         const rec = data3.sandboxes[id2];
         return rec && this.visible(rec) ? this.view(rec, this.now()) : void 0;
       }
+      /**
+       * What `connect(id)` would put in the handle's `warnings`, for a sandbox this caller sees (empty
+       * for any other id): REST's GET /v1/sandboxes/{id} answers with them, so a caller of a router
+       * elsewhere hears what a local `connect` says.
+       */
+      async sandboxWarnings(id2) {
+        const rec = (await this.ledger.read()).sandboxes[id2];
+        return rec && this.visible(rec) ? this.connectWarnings(rec) : [];
+      }
+      /**
+       * What is wrong with a box that doesn't stop it working: for now, variables that carry its broker
+       * grant (on a provider that takes them with every command) that this process can't rebuild. They
+       * are rebuilt now, so a missing credential is said at connect rather than found by the first
+       * command that needed it.
+       */
+      async connectWarnings(rec) {
+        const grant2 = rec.execEnv?.grant;
+        if (!grant2 || !isLive(rec, this.now()) || this.adapters.get(rec.provider)?.info.envAtCreate !== false) return [];
+        await this.execEnvFor(rec.id, rec.provider);
+        const problem = this.grantProblem(rec.id);
+        if (!problem) return [];
+        const names = Object.keys(grant2).filter((k) => grant2[k].includes(GRANT_MARK));
+        return [`commands run without the variables that carry its broker grant (${names.join(", ")}): ${problem}`];
+      }
       async list(opts = {}) {
         const data3 = await this.ledger.read();
         const now = this.now();
@@ -25869,6 +31865,78 @@ var init_router = __esm({
       async kill(id2) {
         const sbx2 = await this.connect(id2);
         await sbx2.kill();
+      }
+      /**
+       * Switches a running box's network (Claude's "network only" switch): to another environment's
+       * network (`"name"`, `"name@version"`, `{ environment }`) or to a policy of its own (`{ network }`),
+       * through the provider's live update (`info.egress.liveUpdate`), confirmed by the adapter before
+       * the record says so. Only for a box made from an environment, running and handed over, on a
+       * provider whose own control (or Docker's proxy) can express the new policy exactly.
+       *
+       * `mayWiden` (default true: the SDK and CLI are a person's surfaces) lets the new network reach
+       * what the box's current one doesn't; false (MCP, REST without environments.restWrites) refuses
+       * that, so an agent can only narrow its own box.
+       */
+      async switchNetwork(id2, target2, opts = {}) {
+        const mayWiden = opts.mayWiden !== false;
+        const rec = (await this.ledger.read()).sandboxes[id2];
+        if (!rec || !this.visible(rec)) throw new SandboxRouterError("not_found", `no sandbox ${id2}`);
+        const now = this.now();
+        if (effectiveState(rec, now) !== "running") throw new SandboxRouterError("invalid", `${id2} is ${effectiveState(rec, now)}; only a running box can switch networks`);
+        if (!rec.environment) throw new SandboxRouterError("invalid", `${id2} wasn't made from an environment, so the router doesn't know its network; switching applies to boxes made from one`);
+        if (inBringUp(rec)) throw new SandboxRouterError("invalid", `${id2} is still being set up`);
+        const psid = rec.providerSandboxId;
+        let policy;
+        let from;
+        const ref2 = typeof target2 === "string" ? target2 : "environment" in target2 ? target2.environment : void 0;
+        if (ref2 !== void 0) {
+          const v = await this.lookupEnvironment(ref2);
+          policy = v.spec.network ? expandPresets(v.spec.network, this.networkPresets) : OPEN_NETWORK;
+          from = `${v.name}@${v.version}`;
+        } else {
+          const n = networkPolicySchema.safeParse(target2.network);
+          if (!n.success) throw new SandboxRouterError("invalid", formatIssues(n.error, "network"));
+          policy = expandPresets(n.data, this.networkPresets);
+        }
+        const cur = rec.environment.network;
+        const current = cur.policy ?? (cur.mode === "open" ? OPEN_NETWORK : void 0);
+        const wider = current === void 0 ? policy.mode === "none" ? void 0 : `the box's current ${cur.mode} network isn't on its record` : widerNetwork(current, policy, this.networkPresets);
+        if (wider !== void 0 && !mayWiden) {
+          throw new SandboxRouterError("invalid", `switching ${id2}'s network would widen it (${wider}); only a person can widen a box's network`);
+        }
+        const adapter = this.adapter(rec.provider);
+        const eg = adapter.info.egress;
+        if (!eg?.liveUpdate || !adapter.setNetwork) throw new SandboxRouterError("unsupported", `${rec.provider} can't change a running box's network`, rec.provider);
+        if (eg.liveUpdate === "unconfirmed") throw new SandboxRouterError("unsupported", `${rec.provider} can't confirm a running box's new network (its API doesn't read the policy back), so the router won't say the box has it`, rec.provider);
+        const checks = checkContext(await this.ledger.read(), rec.provider, this.now(), this.config.environments.checks.maxAgeDays);
+        const facet = networkFacet(restricts(policy) ? policy : void 0, adapter, { ...this.environmentCaps(), ...checks });
+        if ("problem" in facet) throw new SandboxRouterError("invalid", `${rec.provider} can't take that network: ${facet.problem}`, rec.provider);
+        if (facet.enforcement === "advisory" || facet.enforcement === "router" && eg.control !== "force-proxy" || this.config.providers[rec.provider]?.network?.declared) {
+          throw new SandboxRouterError("unsupported", `${rec.provider} would enforce that network through ${facet.via ?? facet.enforcement}, which a live switch can't change`, rec.provider);
+        }
+        const ctx = await this.contextFor(adapter);
+        await adapter.setNetwork(psid, compileNetwork(policy), ctx);
+        const network = { mode: facet.mode, enforcement: facet.enforcement, ...restricts(policy) ? { policy } : {}, ...from ? { from } : {}, ...wider !== void 0 ? { widened: true } : {} };
+        const before2 = JSON.stringify(cur);
+        const outcome = await this.ledger.update((data3) => {
+          const r = data3.sandboxes[id2];
+          if (!r?.environment || JSON.stringify(r.environment.network) !== before2) return r?.environment ? "its network changed meanwhile" : "its record is gone";
+          let next;
+          try {
+            next = transition(r, { type: "networkSwitched", network }, this.now());
+          } catch {
+            return `it is ${effectiveState(r, this.now())} now`;
+          }
+          data3.sandboxes[id2] = next;
+          return next.environment.network;
+        });
+        if (typeof outcome === "string") {
+          const fresh2 = (await this.ledger.read()).sandboxes[id2];
+          const keep = fresh2?.environment?.network.policy ?? (fresh2?.environment?.network.mode === "open" ? OPEN_NETWORK : void 0);
+          if (fresh2 && effectiveState(fresh2, this.now()) === "running" && keep) await adapter.setNetwork(psid, compileNetwork(keep), ctx).catch(() => void 0);
+          throw new SandboxRouterError("conflict", `switching ${id2}'s network: ${outcome}`);
+        }
+        return { id: id2, provider: rec.provider, network: outcome };
       }
       // ------------------------------------------------------------------ status
       async status(opts = {}) {
@@ -25931,6 +31999,8 @@ var init_router = __esm({
       }
       /** Records a kill: a running or paused sandbox becomes stopped ("killed"); any other stays as it is. */
       async recordKill(id2) {
+        this.execEnvs.delete(id2);
+        this.grantProblems.delete(id2);
         const rec = await this.ledger.update((data3) => {
           const rec2 = data3.sandboxes[id2];
           if (rec2?.state === "running" || rec2?.state === "paused") data3.sandboxes[id2] = transition(rec2, { type: "stopped", reason: "killed" }, this.now());
@@ -25951,6 +32021,7 @@ var init_router = __esm({
           if (!rec || rec.state !== "running" || effectiveState(rec, now) !== "running") {
             throw new SandboxRouterError("invalid", `${id2} isn't running, so its deadline can't move`);
           }
+          overMax(rec, timeoutSec);
           const problem = holdProblem({ adapters: this.providers(), config: this.config, data: data3, now }, rec, timeoutSec);
           if (problem) throw new SandboxRouterError("quota", `can't keep ${id2} for ${timeoutSec} s: ${problem}`, rec.provider);
           data3.sandboxes[id2] = transition(rec, { type: "timeoutSet", timeoutSec }, now);
@@ -25978,6 +32049,9 @@ var init_router = __esm({
         await this.ledger.update((data3) => {
           const rec = data3.sandboxes[id2];
           if (rec?.state !== "paused") throw new SandboxRouterError("invalid", `${id2} isn't paused`);
+          const max = rec.environment?.maxTimeoutSec;
+          timeoutSec ??= max === void 0 ? this.config.defaults.timeoutSec : Math.min(this.config.defaults.timeoutSec, max);
+          overMax(rec, timeoutSec);
           const now = this.now();
           const problem = holdProblem({ adapters: this.providers(), config: this.config, data: data3, now }, rec, timeoutSec);
           if (problem) throw new SandboxRouterError("quota", `can't resume ${id2} for ${timeoutSec} s: ${problem}`, rec.provider);
@@ -26000,6 +32074,8 @@ var init_router = __esm({
        * provider's health, in the same write.
        */
       async markGone(id2) {
+        this.execEnvs.delete(id2);
+        this.grantProblems.delete(id2);
         await this.ledger.update((data3) => {
           const rec = data3.sandboxes[id2];
           if (!rec || rec.state === "creating" || rec.state === "stopped" || rec.state === "failed") return;
@@ -26029,10 +32105,12 @@ var init_router = __esm({
        * Reconciles the ledger with reality. Locally: records past their deadline become
        * stopped at the deadline, and creates a crash left half done become failed. With
        * `remote`, asks each provider which sandboxes are alive, closes the rest, and deletes
-       * the alive ones the ledger has already closed.
+       * the alive ones the ledger has already closed. Then runs queued builds, unless `builds` is
+       * false (the hosted sweep runs them itself, with a cap and a time budget).
        */
       async sweep(opts = {}) {
         const result = await this.sweepLocal();
+        await this.sweepBuilds(opts.remote === true).catch((err) => process.emitWarning(`sandboxrouting: sweeping prepared builds failed: ${errText(err)}`));
         if (!opts.remote) return result;
         for (const adapter of this.providers()) {
           if (!adapter.listAlive || !isConfigured(adapter, this.ctxFor(adapter))) continue;
@@ -26071,13 +32149,15 @@ var init_router = __esm({
             );
           }
         }
+        if (opts.builds === false) return result;
+        await this.runBuilds().catch((err) => process.emitWarning(`sandboxrouting: running prepared builds failed: ${errText(err)}`));
         return result;
       }
       async sweepLocal() {
         const now = this.now();
         const data3 = await this.ledger.read();
         const due = Object.values(data3.sandboxes).some(
-          (r) => effectiveState(r, now) === "expired" || r.state === "creating" && now - Date.parse(r.createdAt) > 10 * 6e4
+          (r) => effectiveState(r, now) === "expired" || r.state === "creating" && now - Date.parse(r.createdAt) > 10 * 6e4 || bringUpOverdue(r, now)
         );
         if (!due) {
           await this.compactIfDue(data3);
@@ -26096,6 +32176,11 @@ var init_router = __esm({
               stopped++;
             } else if (rec.state === "creating" && now - Date.parse(rec.createdAt) > 10 * 6e4) {
               d.sandboxes[id2] = transition(rec, { type: "lost", error: "create never finished (process exited?)" }, now);
+              if (rec.providerSandboxId !== void 0) toKill.push({ provider: rec.provider, psid: rec.providerSandboxId });
+              failed3++;
+            } else if (bringUpOverdue(rec, now)) {
+              d.sandboxes[id2] = transition(rec, { type: "bringUpFailed", error: `environment ${rec.environment.name}: bring-up never finished (process exited?)` }, now);
+              if (rec.state === "running") toKill.push({ provider: rec.provider, psid: rec.providerSandboxId });
               failed3++;
             }
           }
@@ -26147,10 +32232,226 @@ var init_router = __esm({
           endedAt: rec.state === "stopped" || rec.state === "failed" ? rec.endedAt : void 0,
           costUsd: pricing ? secs * ratePerSecond(pricing, rec.cpu, rec.memoryMiB) : 0,
           metadata: rec.metadata,
-          error: rec.state === "failed" ? rec.error : void 0
+          error: rec.state === "failed" ? rec.error : void 0,
+          ...rec.environment ? { environment: `${rec.environment.name}@${rec.environment.version}` } : {}
         };
       }
     };
+  }
+});
+
+// ../src/core/environments/widen.ts
+function stableJson(v) {
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v)) return `[${v.map((x) => x === void 0 ? "null" : stableJson(x)).join(",")}]`;
+  const entries = Object.entries(v).filter(([, x]) => x !== void 0).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return `{${entries.map(([k, x]) => `${JSON.stringify(k)}:${stableJson(x)}`).join(",")}}`;
+}
+function net(v) {
+  const n = obj(v);
+  const m4 = n["mode"];
+  return {
+    mode: m4 === "none" || m4 === "limited" || m4 === "open" ? m4 : "open",
+    allow: strings(n["allow"]).map((s2) => s2.toLowerCase()),
+    presets: strings(n["presets"]),
+    deny: strings(n["deny"]).map((s2) => s2.toLowerCase()),
+    minEnforcement: typeof n["minEnforcement"] === "string" && Object.hasOwn(NETWORK_ENFORCEMENT_STRENGTH2, n["minEnforcement"]) ? n["minEnforcement"] : "router",
+    dns: n["dns"] !== false
+  };
+}
+function uncovered(d, before2, after2) {
+  const had = before2.map((raw) => d.parse(raw)).filter((e) => typeof e !== "string");
+  return after2.filter((raw) => {
+    if (before2.includes(raw)) return false;
+    const e = d.parse(raw);
+    return typeof e === "string" || !d.coveredBy(had, e);
+  });
+}
+function networkWidens(d, a, b, label2) {
+  const out2 = [];
+  if (NETWORK_MODE_WIDTH2[b.mode] > NETWORK_MODE_WIDTH2[a.mode]) {
+    out2.push(b.mode === "open" ? `${label2} is open: any host` : `${label2} goes from "${a.mode}" to "${b.mode}"`);
+  }
+  if (b.mode === "limited" && a.mode !== "open") {
+    const was = a.mode === "limited" ? a : NOTHING;
+    const hosts = uncovered(d, was.allow, b.allow);
+    if (hosts.length) out2.push(`${label2} may reach ${list(hosts)}`);
+    const presets = added(was.presets, b.presets);
+    if (presets.length) out2.push(`${label2} may reach the hosts of preset${presets.length === 1 ? "" : "s"} ${list(presets)}`);
+    if (b.dns && !was.dns) out2.push(`${label2} may use any DNS resolver`);
+  }
+  if (b.mode !== "none" && a.mode !== "none") {
+    const unrefused = added(b.deny, a.deny);
+    if (unrefused.length) out2.push(`${label2} no longer refuses ${list(unrefused)}`);
+  }
+  if (!unrestricted(b) && !unrestricted(a) && strength(NETWORK_ENFORCEMENT_STRENGTH2, b.minEnforcement, 1) < strength(NETWORK_ENFORCEMENT_STRENGTH2, a.minEnforcement, 1)) {
+    out2.push(
+      b.minEnforcement === "advisory" ? `${label2} may be advisory only (nothing stops code that ignores the proxy)` : `${label2} may be enforced by the router's proxy, not only by the provider`
+    );
+  }
+  return out2;
+}
+function repoKey(r) {
+  const url6 = str2(r["url"]) ?? "";
+  const path = str2(r["path"]) ?? (url6.replace(/\/+$/, "").split("/").pop() ?? "repo").replace(/\.git$/, "");
+  return `${url6}
+${path || "repo"}`;
+}
+function wideningsWith(d) {
+  return (before2, after2) => widen(d, before2, after2);
+}
+function widen(d, before2, after2) {
+  const fresh2 = before2 === void 0;
+  const a = obj(before2);
+  const b = obj(after2);
+  const out2 = [];
+  const aNet = fresh2 ? NOTHING : net(a["network"]);
+  const bNet = net(b["network"]);
+  out2.push(...networkWidens(d, aNet, bNet, "network"));
+  const aSetup = obj(a["setup"]);
+  const bSetup = obj(b["setup"]);
+  if (aSetup["network"] !== void 0 || bSetup["network"] !== void 0) {
+    const aSetupNet = fresh2 ? NOTHING : aSetup["network"] !== void 0 ? net(aSetup["network"]) : aNet;
+    const bSetupNet = bSetup["network"] !== void 0 ? net(bSetup["network"]) : bNet;
+    out2.push(...networkWidens(d, aSetupNet, bSetupNet, "setup network"));
+  }
+  const aSecrets = obj(a["secrets"]);
+  for (const [k, v] of Object.entries(obj(b["secrets"]))) {
+    const s2 = obj(v);
+    const where = typeof s2["preset"] === "string" ? `preset ${s2["preset"]}` : strings(s2["hosts"]).length ? list(strings(s2["hosts"])) : "its hosts";
+    const was = aSecrets[k];
+    if (was === void 0) {
+      out2.push(`secret ${k} (${str2(s2["ref"]) ?? "a reference"}), sent to ${where}`);
+      continue;
+    }
+    const w = obj(was);
+    if (stableJson(w) === stableJson(s2)) continue;
+    const before3 = out2.length;
+    if (s2["preset"] !== w["preset"] && s2["preset"] !== void 0) out2.push(`secret ${k} is now sent to preset ${String(s2["preset"])}`);
+    const moreHosts = uncovered(d, strings(w["hosts"]), strings(s2["hosts"]));
+    if (moreHosts.length) out2.push(`secret ${k} is now sent to ${list(moreHosts)}`);
+    if (s2["ref"] !== w["ref"] && typeof s2["ref"] === "string") out2.push(`secret ${k} reads another reference: ${s2["ref"]}`);
+    if (out2.length === before3) {
+      const changed = [.../* @__PURE__ */ new Set([...Object.keys(w), ...Object.keys(s2)])].filter((f) => stableJson(w[f]) !== stableJson(s2[f])).sort();
+      out2.push(`secret ${k} is sent differently (${changed.join(", ")})`);
+    }
+  }
+  const aEnv = obj(a["env"]);
+  for (const [k, v] of Object.entries(obj(b["env"]))) {
+    if (isRef(v) && aEnv[k] !== v) out2.push(`variable ${k} reads ${String(v)}`);
+  }
+  const aFrom = (Array.isArray(a["envFrom"]) ? a["envFrom"] : []).map(stableJson);
+  for (const src of Array.isArray(b["envFrom"]) ? b["envFrom"] : []) {
+    if (aFrom.includes(stableJson(src))) continue;
+    const env = obj(obj(src)["onepassword"])["environment"];
+    out2.push(`every variable of 1Password Environment ${typeof env === "string" ? env : "(unknown)"}`);
+  }
+  const aRepos = new Map((Array.isArray(a["repos"]) ? a["repos"] : []).map((r) => [repoKey(obj(r)), obj(r)]));
+  for (const raw of Array.isArray(b["repos"]) ? b["repos"] : []) {
+    const r = obj(raw);
+    const url6 = str2(r["url"]);
+    if (url6 === void 0) continue;
+    const secret = str2(obj(r["auth"])["secret"]);
+    const was = aRepos.get(repoKey(r));
+    if (!was) out2.push(`checks out ${url6}${secret ? ` with secret ${secret}` : ""}${r["path"] !== void 0 ? ` to ${String(r["path"])}` : ""}`);
+    else if (secret !== void 0 && secret !== str2(obj(was["auth"])["secret"])) out2.push(`checks out ${url6} with secret ${secret}`);
+  }
+  const aFiles = obj(a["files"]);
+  for (const [path, f] of Object.entries(obj(b["files"]))) {
+    if (!(path in aFiles)) out2.push(`writes file ${path}`);
+    else if (stableJson(aFiles[path]) !== stableJson(f)) out2.push(`file ${path} changes`);
+  }
+  const script = bSetup["script"];
+  const asRoot = bSetup["asRoot"] !== false;
+  if (script !== void 0 && stableJson(script) !== stableJson(aSetup["script"])) {
+    out2.push(aSetup["script"] === void 0 ? `a setup script${asRoot ? ", run as root" : ""}` : "the setup script changes");
+  }
+  if (!fresh2 && aSetup["script"] !== void 0 && script !== void 0 && asRoot && aSetup["asRoot"] === false) out2.push("setup runs as root");
+  const ready2 = str2(obj(bSetup["ready"])["command"]);
+  if (ready2 !== void 0 && ready2 !== str2(obj(aSetup["ready"])["command"])) out2.push(`the ready check runs ${ready2}`);
+  if (!fresh2) {
+    const aIso = a["minIsolation"];
+    const bIso = b["minIsolation"];
+    if (typeof aIso === "string" && (bIso === void 0 || strength(ISOLATION_STRENGTH2, bIso, 0) < strength(ISOLATION_STRENGTH2, aIso, 0))) {
+      out2.push(`isolation floor lowered from ${aIso} to ${typeof bIso === "string" ? bIso : "any"}`);
+    }
+    const aProt = a["minSecretProtection"];
+    const bProt = b["minSecretProtection"];
+    if (typeof aProt === "string" && (bProt === void 0 || strength(SECRET_PROTECTION_STRENGTH2, bProt, 0) < strength(SECRET_PROTECTION_STRENGTH2, aProt, 0))) {
+      out2.push(`secret protection floor lowered from ${aProt} to ${typeof bProt === "string" ? bProt : "any"}`);
+    }
+    if (Array.isArray(a["providers"])) {
+      if (!Array.isArray(b["providers"])) out2.push("may run on any provider (no list any more)");
+      else {
+        const more = added(strings(a["providers"]), strings(b["providers"]));
+        if (more.length) out2.push(`may run on ${list(more)}`);
+      }
+    }
+    const unexcluded = added(strings(b["exclude"]), strings(a["exclude"]));
+    if (unexcluded.length) out2.push(`may run on ${list(unexcluded)} (no longer excluded)`);
+    const aMax = a["maxTimeoutSec"];
+    const bMax = b["maxTimeoutSec"];
+    if (typeof aMax === "number" && (typeof bMax !== "number" || bMax > aMax)) out2.push(`boxes may live ${typeof bMax === "number" ? `up to ${bMax}s` : "without a cap"} (was ${aMax}s)`);
+    const unlocked = added(strings(b["locked"]), strings(a["locked"]));
+    if (unlocked.length) out2.push(`a request may now set ${list(unlocked)} (no longer locked)`);
+  }
+  return out2;
+}
+var NETWORK_MODE_WIDTH2, NETWORK_ENFORCEMENT_STRENGTH2, ISOLATION_STRENGTH2, SECRET_PROTECTION_STRENGTH2, isObj, obj, strings, str2, strength, NOTHING, added, list, unrestricted, isRef;
+var init_widen = __esm({
+  "../src/core/environments/widen.ts"() {
+    "use strict";
+    NETWORK_MODE_WIDTH2 = { none: 0, limited: 1, open: 2 };
+    NETWORK_ENFORCEMENT_STRENGTH2 = { advisory: 0, router: 1, provider: 2 };
+    ISOLATION_STRENGTH2 = { container: 0, gvisor: 1, microvm: 2, vm: 2 };
+    SECRET_PROTECTION_STRENGTH2 = { injected: 0, brokered: 1, sealed: 2, native: 3 };
+    isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+    obj = (v) => isObj(v) ? v : {};
+    strings = (v) => Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+    str2 = (v) => typeof v === "string" ? v : void 0;
+    strength = (table3, v, fallback) => typeof v === "string" && Object.hasOwn(table3, v) ? table3[v] : fallback;
+    NOTHING = { mode: "none", allow: [], presets: [], deny: [], minEnforcement: "router", dns: false };
+    added = (before2, after2) => after2.filter((x) => !before2.includes(x));
+    list = (xs, max = 8) => xs.length <= max ? xs.join(", ") : `${xs.slice(0, max).join(", ")} and ${xs.length - max} more`;
+    unrestricted = (n) => n.mode === "open" && n.deny.length === 0;
+    isRef = (v) => typeof v === "string" && v.startsWith("op://");
+  }
+});
+
+// ../src/core/environments/diff.ts
+function diffEnvironments(a, b) {
+  const out2 = [];
+  const keys = [.../* @__PURE__ */ new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => k !== "name").sort();
+  for (const k of keys) {
+    const x = a[k];
+    const y = b[k];
+    if (canonicalJson(x) === canonicalJson(y)) continue;
+    const plain = (v) => v && typeof v === "object" && !Array.isArray(v);
+    if (BY_KEY.has(k) && (plain(x) || x === void 0) && (plain(y) || y === void 0)) {
+      const xo = x ?? {};
+      const yo = y ?? {};
+      for (const sub of [.../* @__PURE__ */ new Set([...Object.keys(xo), ...Object.keys(yo)])].sort()) {
+        if (canonicalJson(xo[sub]) === canonicalJson(yo[sub])) continue;
+        out2.push(change(`${k}.${sub}`, xo[sub], yo[sub]));
+      }
+      continue;
+    }
+    out2.push(change(k, x, y));
+  }
+  return out2;
+}
+function change(path, before2, after2) {
+  return { path, ...before2 === void 0 ? {} : { before: before2 }, ...after2 === void 0 ? {} : { after: after2 } };
+}
+var BY_KEY, widenings;
+var init_diff = __esm({
+  "../src/core/environments/diff.ts"() {
+    "use strict";
+    init_entries();
+    init_store();
+    init_widen();
+    BY_KEY = /* @__PURE__ */ new Set(["env", "secrets", "template", "files", "metadata", "setup", "network"]);
+    widenings = wideningsWith({ parse: parseNetworkEntry, coveredBy });
   }
 });
 
@@ -26170,11 +32471,11 @@ __export(runner_host_exports, {
   runnerHostLine: () => runnerHostLine
 });
 function imageName(image) {
-  let name = image.split("@")[0];
-  const lastSlash = name.lastIndexOf("/");
-  const colon = name.lastIndexOf(":");
-  if (colon > lastSlash) name = name.slice(0, colon);
-  const parts = name.split("/");
+  let name2 = image.split("@")[0];
+  const lastSlash = name2.lastIndexOf("/");
+  const colon = name2.lastIndexOf(":");
+  if (colon > lastSlash) name2 = name2.slice(0, colon);
+  const parts = name2.split("/");
   if (parts.length > 1 && (/[.:]/.test(parts[0]) || parts[0] === "localhost")) parts.shift();
   if (parts[0] === "library") parts.shift();
   return parts.join("/");
@@ -26220,9 +32521,9 @@ async function auditRunnerHost(router2, provider, opts = {}) {
   const adapter = router2.adapter(provider);
   const isolation = router2.config.providers[provider]?.isolation ?? adapter.info.isolation;
   const result = { provider, outcome: "fail", ...isolation ? { isolation } : {}, steps: pending() };
-  const steps = result.steps;
+  const steps2 = result.steps;
   if (!adapter.info.capabilities.includes("customImage")) {
-    for (const s2 of RUNNER_HOST_STEPS) steps[s2] = { status: "skip" };
+    for (const s2 of RUNNER_HOST_STEPS) steps2[s2] = { status: "skip" };
     return { ...result, outcome: "skip", error: "cannot run a custom image (no customImage capability)" };
   }
   const image = opts.image ?? RUNNER_HOST_DEFAULT_IMAGE;
@@ -26246,12 +32547,12 @@ async function auditRunnerHost(router2, provider, opts = {}) {
       }
     } catch (err) {
       const e = err instanceof NoProviderAvailableError ? err : classify(err, provider);
-      steps.image = { status: "fail", error: `create: ${words(e)}` };
+      steps2.image = { status: "fail", error: `create: ${words(e)}` };
       result.error = `image: create: ${words(e)}`;
       return result;
     }
     const box47 = sbx2;
-    await step(steps, "image", async () => {
+    await step(steps2, "image", async () => {
       const r = await box47.commands.run("cat /etc/os-release", { timeoutSec: EXEC_SEC });
       result.createSeconds = Math.round((Date.now() - started) / 100) / 10;
       if (r.exitCode !== 0) throw new Error(`cat /etc/os-release gave ${said(r)}`);
@@ -26263,7 +32564,7 @@ async function auditRunnerHost(router2, provider, opts = {}) {
       if (!ids.includes(want)) throw new Error(`asked for ${image}, the sandbox runs ${seen} (ID ${os["ID"] ?? "unknown"}, not ${want})`);
       return seen;
     });
-    await step(steps, "detached", async () => {
+    await step(steps2, "detached", async () => {
       const start2 = await box47.commands.run(detachCommand(dir), { timeoutSec: EXEC_SEC });
       const pid = start2.stdout.trim().split("\n").pop()?.trim() ?? "";
       if (start2.exitCode !== 0 || !/^\d+$/.test(pid)) throw new Error(`starting it gave ${said(start2)}`);
@@ -26276,7 +32577,7 @@ async function auditRunnerHost(router2, provider, opts = {}) {
       await alive(`after ${holdSec} s with no exec open`);
       return `process ${pid} lived ${holdSec} s with no exec open`;
     });
-    await step(steps, "reach", async () => {
+    await step(steps2, "reach", async () => {
       const seen = [];
       const failed4 = [];
       for (const url6 of reach2) {
@@ -26291,16 +32592,16 @@ async function auditRunnerHost(router2, provider, opts = {}) {
       if (failed4.length) throw new Error(failed4.join("; "));
       return seen.join(", ");
     });
-    await step(steps, "files", async () => {
+    await step(steps2, "files", async () => {
       const path = `${dir}/new/runner-secret`;
-      await box47.files.write(path, PROBE);
+      await box47.files.write(path, PROBE2);
       const r = await box47.commands.run(`id -un 2>/dev/null || id -u; cat ${shellQuote(path)}`, { timeoutSec: EXEC_SEC });
       const [user, ...rest] = r.stdout.split("\n");
       if (r.exitCode !== 0) throw new Error(`the exec's user (${user?.trim() || "unknown"}) couldn't read ${path}: ${said(r)}`);
-      if (rest.join("\n") !== PROBE) throw new Error(`${path} read back ${JSON.stringify(rest.join("\n").slice(0, 80))}, not the 40 bytes written`);
+      if (rest.join("\n") !== PROBE2) throw new Error(`${path} read back ${JSON.stringify(rest.join("\n").slice(0, 80))}, not the 40 bytes written`);
       return `40 bytes under a new folder, read by ${user?.trim() || "the exec's user"}`;
     });
-    await step(steps, "life", async () => {
+    await step(steps2, "life", async () => {
       const view = await box47.info();
       if (!view?.expiresAt) throw new Error("the sandbox's record has no expiresAt");
       const granted = Math.floor((Date.parse(view.expiresAt) - Date.parse(view.createdAt)) / 1e3);
@@ -26314,15 +32615,15 @@ async function auditRunnerHost(router2, provider, opts = {}) {
   } finally {
     await sbx2?.kill().catch(() => void 0);
   }
-  const failed3 = RUNNER_HOST_STEPS.filter((s2) => steps[s2].status === "fail");
+  const failed3 = RUNNER_HOST_STEPS.filter((s2) => steps2[s2].status === "fail");
   if (!failed3.length) return { ...result, outcome: "ok" };
-  return { ...result, error: failed3.map((s2) => `${s2}: ${steps[s2].error}`).join("; ") };
+  return { ...result, error: failed3.map((s2) => `${s2}: ${steps2[s2].error}`).join("; ") };
 }
-async function step(steps, name, fn) {
+async function step(steps2, name2, fn) {
   try {
-    steps[name] = { status: "ok", detail: await fn() };
+    steps2[name2] = { status: "ok", detail: await fn() };
   } catch (err) {
-    steps[name] = { status: "fail", error: words(err) };
+    steps2[name2] = { status: "fail", error: words(err) };
   }
 }
 function runnerHostLine(r) {
@@ -26331,7 +32632,7 @@ function runnerHostLine(r) {
   if (r.outcome === "ok") return `ok    ${head}  image, detached, reach, files, life (${r.grantedTimeoutSec} s)`;
   return `FAIL  ${head}  ${r.error}`;
 }
-var RUNNER_HOST_STEPS, RUNNER_HOST_LIFE_SEC, RUNNER_HOST_DEFAULT_IMAGE, RUNNER_HOST_DEFAULT_REACH, RUNNER_HOST_DEFAULT_HOLD_SEC, PROBE, EXEC_SEC, DISTROS, words, said, pending;
+var RUNNER_HOST_STEPS, RUNNER_HOST_LIFE_SEC, RUNNER_HOST_DEFAULT_IMAGE, RUNNER_HOST_DEFAULT_REACH, RUNNER_HOST_DEFAULT_HOLD_SEC, PROBE2, EXEC_SEC, DISTROS, words, said, pending;
 var init_runner_host = __esm({
   "../src/core/runner-host.ts"() {
     "use strict";
@@ -26342,7 +32643,7 @@ var init_runner_host = __esm({
     RUNNER_HOST_DEFAULT_IMAGE = "debian:stable-slim";
     RUNNER_HOST_DEFAULT_REACH = ["https://example.com"];
     RUNNER_HOST_DEFAULT_HOLD_SEC = 90;
-    PROBE = "sbr runner-host audit: files step probe\n";
+    PROBE2 = "sbr runner-host audit: files step probe\n";
     EXEC_SEC = 60;
     DISTROS = {
       alpine: "alpine",
@@ -26436,14 +32737,17 @@ async function execStream2(res, run8, heartbeatMs = HEARTBEAT_MS) {
 }
 function metadataFilter(params) {
   const filter = /* @__PURE__ */ new Map();
-  for (const [name, value] of params) {
-    if (!name.startsWith("metadata.")) continue;
-    const key4 = name.slice("metadata.".length);
+  for (const [name2, value] of params) {
+    if (!name2.startsWith("metadata.")) continue;
+    const key4 = name2.slice("metadata.".length);
     if (!key4) throw new SandboxRouterError("invalid", "a metadata filter needs a key: metadata.<key>=<value>");
     if (filter.has(key4) && filter.get(key4) !== value) return "none";
     filter.set(key4, value);
   }
   return filter.size ? Object.fromEntries(filter) : void 0;
+}
+function withWarnings(view, warnings) {
+  return view && warnings.length ? { ...view, warnings } : view;
 }
 function idempotencyKey(req) {
   const raw = req.headers["idempotency-key"];
@@ -26457,9 +32761,9 @@ function callerSpec(spec2) {
 }
 function start(go) {
   let done;
-  const first = new Promise((resolve2, reject) => {
-    done = go({ onClaimed: (job2) => resolve2({ claimed: job2 }) });
-    done.then((job2) => resolve2({ ended: job2 }), reject);
+  const first = new Promise((resolve4, reject) => {
+    done = go({ onClaimed: (job2) => resolve4({ claimed: job2 }) });
+    done.then((job2) => resolve4({ ended: job2 }), reject);
   });
   return { first, done };
 }
@@ -26470,6 +32774,72 @@ async function conflictOr(res, jobs, id2, raw) {
   const err = classify(raw);
   if (err.kind !== "conflict") throw raw;
   send2(res, 409, { error: err.message, kind: err.kind, job: await jobs.get(id2) });
+}
+async function environments2(router2, req, res, url6, method, ref2, sub) {
+  const api13 = router2.environments;
+  if (!ref2) {
+    if (method === "GET") return send2(res, 200, await api13.list());
+    return send2(res, 404, { error: "not found" });
+  }
+  if (sub === "plan" && method === "POST") {
+    const b2 = await json2(req);
+    if (!b2 || typeof b2 !== "object" || Array.isArray(b2)) return send2(res, 400, { error: "the body is {spec?}" });
+    const spec2 = b2.spec === void 0 ? {} : callerSpec(b2.spec);
+    if (spec2.environment !== void 0) throw new SandboxRouterError("invalid", "spec.environment: the environment is the one in the path");
+    return send2(res, 200, await api13.plan(ref2, spec2));
+  }
+  if (sub === "draft" && method === "GET") {
+    const d = await api13.draft(ref2);
+    return d ? send2(res, 200, d) : send2(res, 404, { error: `environment ${ref2} has no draft` });
+  }
+  const promote = sub === "promote" && method === "POST";
+  if (sub && !promote) return send2(res, 404, { error: "not found" });
+  if (method === "GET") {
+    const version2 = url6.searchParams.get("version");
+    if (version2 !== null && ref2.includes("@")) throw new SandboxRouterError("invalid", "give the version once: in the path (name@version) or as ?version=");
+    const full = version2 === null ? ref2 : `${ref2}@${version2}`;
+    const v = await api13.get(full);
+    return v ? send2(res, 200, v) : send2(res, 404, { error: `environment ${JSON.stringify(full)} not found` });
+  }
+  if (method !== "PUT" && method !== "DELETE" && !promote) return send2(res, 404, { error: "not found" });
+  if (!router2.config.environments.restWrites) {
+    return send2(
+      res,
+      405,
+      { error: "this router doesn't take writes to environments over REST (config environments.restWrites is off): its definitions are files on the router's own machine, changed there, or turn environments.restWrites on in its config", kind: "unsupported" },
+      promote ? {} : { allow: "GET" }
+    );
+  }
+  if (promote) {
+    const b2 = await json2(req);
+    if (b2 !== void 0 && (!b2 || typeof b2 !== "object" || Array.isArray(b2))) return send2(res, 400, { error: "the body is {draft?}" });
+    if (b2?.draft !== void 0 && typeof b2.draft !== "string") return send2(res, 400, { error: "draft is the hash of the draft you reviewed" });
+    const reviewed = b2?.draft;
+    const current = await api13.get(ref2);
+    const saved2 = await conflictBody(res, () => api13.promote(ref2, reviewed === void 0 ? {} : { draft: reviewed }));
+    if (saved2 === void 0) return;
+    return send2(res, 200, { ...saved2, was: current?.version ?? null, widens: widenings(current?.spec, saved2.spec) });
+  }
+  if (method === "DELETE") {
+    const base74 = url6.searchParams.get("baseVersion") ?? void 0;
+    const deleted = await conflictBody(res, () => api13.delete(ref2, base74 === void 0 ? {} : { baseVersion: base74 }));
+    if (deleted === void 0) return;
+    return deleted ? send2(res, 200, { name: ref2, deleted: true }) : send2(res, 404, { error: `environment ${JSON.stringify(ref2)} not found` });
+  }
+  const b = await json2(req);
+  if (!b || typeof b !== "object" || Array.isArray(b) || b.spec === void 0) return send2(res, 400, { error: "the body is {spec, baseVersion}" });
+  if (b.baseVersion !== void 0 && b.baseVersion !== null && typeof b.baseVersion !== "string") return send2(res, 400, { error: "baseVersion is the version the change was made from, or null for a new environment" });
+  const saved = await conflictBody(res, () => api13.save(ref2, b.spec, { baseVersion: b.baseVersion ?? null }));
+  if (saved !== void 0) send2(res, 201, saved);
+}
+async function conflictBody(res, write) {
+  try {
+    return await write();
+  } catch (raw) {
+    if (!(raw instanceof SandboxRouterError) || raw.kind !== "conflict") throw raw;
+    send2(res, 409, { error: raw.message, kind: raw.kind, current: raw.current ?? null });
+    return void 0;
+  }
 }
 function createServer(router2, opts = {}) {
   return createHttpServer(async (req, res) => {
@@ -26500,7 +32870,7 @@ async function handleRequest(router2, req, res, opts = {}) {
       return send2(res, 200, await router2.secrets.list({ ...vault ? { vault } : {}, ...item ? { item } : {} }));
     }
     if (resource === "route" && method === "POST") {
-      const spec2 = await json2(req);
+      const spec2 = callerSpec(await json2(req));
       return send2(res, 200, url6.searchParams.get("compare") === "1" ? await router2.planAll(spec2) : await router2.plan(spec2));
     }
     if (resource === "sweep" && method === "POST") {
@@ -26508,11 +32878,39 @@ async function handleRequest(router2, req, res, opts = {}) {
       if (!withJobs) return send2(res, 200, { sandboxes });
       return send2(res, 200, { sandboxes, jobs: await jobs().sweep({ resumeOrphans: true }) });
     }
+    if (resource === "environments" && id2 === "checks" && !sub && method === "GET") {
+      const provider = url6.searchParams.get("provider");
+      const environment = url6.searchParams.get("environment");
+      return send2(res, 200, await router2.environments.checks({ ...provider ? { provider } : {}, ...environment ? { environment } : {} }));
+    }
+    if (resource === "environments" && id2 && !subsub && (sub === "builds" || sub === "prepare")) {
+      if (sub === "builds" && method === "GET") return send2(res, 200, await router2.environments.builds(id2));
+      if (sub === "prepare" && method === "POST") {
+        const b = await json2(req);
+        if (b.providers !== void 0 && !(Array.isArray(b.providers) && b.providers.every((x) => typeof x === "string"))) return send2(res, 400, { error: "providers must be a list of provider ids" });
+        const wait = b.wait === true;
+        const report = await router2.environments.prepare(id2, { ...b.providers ? { providers: b.providers } : {}, wait });
+        return send2(res, wait ? 200 : 202, report);
+      }
+    }
+    if (resource === "environments" && id2 && sub === "check" && !subsub && method === "POST") {
+      if (!router2.config.environments.restWrites) {
+        return send2(res, 405, { error: "this router doesn't run environment checks over REST (config environments.restWrites is off): run sbr environment check on the router's own machine, or turn environments.restWrites on in its config", kind: "unsupported" });
+      }
+      const b = await json2(req);
+      if (!b || typeof b !== "object" || Array.isArray(b)) return send2(res, 400, { error: "the body is {providers?, record?}" });
+      if (b.providers !== void 0 && !(Array.isArray(b.providers) && b.providers.every((x) => typeof x === "string"))) return send2(res, 400, { error: "providers must be a list of provider ids" });
+      if (b.record !== void 0 && typeof b.record !== "boolean") return send2(res, 400, { error: "record is true or false" });
+      await checkCallerVersion(router2, id2);
+      return send2(res, 200, await router2.environments.check(id2, { ...b.providers ? { providers: b.providers } : {}, ...b.record === false ? { record: false } : {} }));
+    }
+    if (resource === "environments") return await environments2(router2, req, res, url6, method, id2, sub);
     if (resource === "sandboxes") {
       if (!id2) {
         if (method === "POST") {
           const key4 = idempotencyKey(req);
           const spec2 = callerSpec(await json2(req));
+          await checkCallerVersion(router2, spec2.environment);
           let sbx2;
           try {
             sbx2 = await router2.create(spec2, key4 === void 0 ? {} : { idempotencyKey: key4 });
@@ -26531,15 +32929,26 @@ async function handleRequest(router2, req, res, opts = {}) {
       } else {
         if (!sub && method === "GET") {
           const view = await router2.get(id2);
-          return view ? send2(res, 200, view) : send2(res, 404, { error: `no sandbox ${id2}` });
+          return view ? send2(res, 200, withWarnings(view, await router2.sandboxWarnings(id2))) : send2(res, 404, { error: `no sandbox ${id2}` });
         }
         if (!sub && method === "DELETE") {
           await router2.kill(id2);
           return send2(res, 200, await router2.get(id2));
         }
+        if (sub === "network" && method === "POST") {
+          const b = await json2(req);
+          if (!b || typeof b !== "object" || Array.isArray(b) || b.environment === void 0 === (b.network === void 0)) return send2(res, 400, { error: "the body is {environment} (a name) or {network} (a policy), not both" });
+          if (b.environment !== void 0 && typeof b.environment !== "string") return send2(res, 400, { error: "environment is a name, or name@version" });
+          if (b.widen !== void 0 && typeof b.widen !== "boolean") return send2(res, 400, { error: "widen is true or false" });
+          await checkCallerVersion(router2, b.environment);
+          const target2 = b.environment !== void 0 ? { environment: b.environment } : { network: b.network };
+          const mayWiden = router2.config.environments.restWrites && b.widen !== false;
+          return send2(res, 200, await router2.switchNetwork(id2, target2, { mayWiden }));
+        }
         if (sub === "move" && method === "POST") {
           const b = await json2(req);
           if (b.workdir !== void 0 && typeof b.workdir !== "string") return send2(res, 400, { error: "workdir must be a path" });
+          if (b.spec !== void 0) await checkCallerVersion(router2, callerSpec(b.spec).environment);
           const sbx3 = await router2.move(id2, { workdir: b.workdir, spec: b.spec === void 0 ? void 0 : callerSpec(b.spec) });
           return send2(res, 201, { ...await sbx3.info(), route: sbx3.route });
         }
@@ -26568,15 +32977,15 @@ async function handleRequest(router2, req, res, opts = {}) {
         if (sub === "url" && method === "GET") return send2(res, 200, { url: await sbx2.getUrl(Number(url6.searchParams.get("port"))) });
         if (sub === "timeout" && method === "POST") {
           await sbx2.setTimeout((await json2(req)).timeoutSec);
-          return send2(res, 200, await sbx2.info());
+          return send2(res, 200, withWarnings(await sbx2.info(), sbx2.warnings));
         }
         if (sub === "pause" && method === "POST") {
           await sbx2.pause();
-          return send2(res, 200, await sbx2.info());
+          return send2(res, 200, withWarnings(await sbx2.info(), sbx2.warnings));
         }
         if (sub === "resume" && method === "POST") {
           await sbx2.resume();
-          return send2(res, 200, await sbx2.info());
+          return send2(res, 200, withWarnings(await sbx2.info(), sbx2.warnings));
         }
       }
     }
@@ -26586,7 +32995,7 @@ async function handleRequest(router2, req, res, opts = {}) {
       if (!id2) {
         if (method === "POST") {
           const spec2 = await json2(req);
-          if (spec2 && typeof spec2 === "object" && spec2.sandbox !== void 0) callerSpec(spec2.sandbox);
+          if (spec2 && typeof spec2 === "object" && spec2.sandbox !== void 0) await checkCallerVersion(router2, callerSpec(spec2.sandbox)?.environment);
           const { first, done } = start((opts2) => jobsApi.run(spec2, opts2));
           const started = await first;
           if ("ended" in started) return send2(res, 200, started.ended);
@@ -26644,6 +33053,7 @@ var init_http = __esm({
     "use strict";
     init_router();
     init_errors2();
+    init_diff();
     STATUS3 = {
       quota: 402,
       rate_limit: 429,
@@ -26672,28 +33082,28 @@ function ordered(swaps) {
   return swaps.filter((s2) => s2.from.length > 0).sort((a, b) => b.from.length - a.from.length);
 }
 function scrubStream(swaps) {
-  const list = ordered(swaps).map((s2) => ({ from: Buffer.from(s2.from), to: Buffer.from(s2.to) }));
-  const keep = Math.max(0, ...list.map((s2) => s2.from.length)) - 1;
-  let tail2 = Buffer.alloc(0);
+  const list2 = ordered(swaps).map((s2) => ({ from: Buffer.from(s2.from), to: Buffer.from(s2.to) }));
+  const keep = Math.max(0, ...list2.map((s2) => s2.from.length)) - 1;
+  let tail3 = Buffer.alloc(0);
   const swapAll = (buf) => {
     let out2 = buf;
-    for (const s2 of list) out2 = replaceAll(out2, s2.from, s2.to);
+    for (const s2 of list2) out2 = replaceAll(out2, s2.from, s2.to);
     return out2;
   };
   return new Transform({
     transform(chunk, _enc, cb) {
-      if (!list.length) return cb(null, chunk);
-      const all2 = Buffer.concat([tail2, chunk]);
+      if (!list2.length) return cb(null, chunk);
+      const all2 = Buffer.concat([tail3, chunk]);
       const swapped = swapAll(all2);
       if (swapped.length <= keep) {
-        tail2 = swapped;
+        tail3 = swapped;
         return cb();
       }
-      tail2 = swapped.subarray(swapped.length - keep);
+      tail3 = swapped.subarray(swapped.length - keep);
       cb(null, swapped.subarray(0, swapped.length - keep));
     },
     flush(cb) {
-      cb(null, tail2.length ? swapAll(tail2) : void 0);
+      cb(null, tail3.length ? swapAll(tail3) : void 0);
     }
   });
 }
@@ -26727,8 +33137,10 @@ function redactGatewayPath(path) {
   return path.replace(/^\/g\/[^/]+/, "/g/\u2026").split("?")[0];
 }
 async function forwardGateway(req, res, s2, value, rest, opts = {}) {
-  const host = s2.hosts[0];
-  const target2 = new URL(opts.upstream?.(host) ?? `https://${host}`);
+  return forwardWithSecrets(req, res, s2.hosts[0], [{ secret: s2, value }], rest, opts);
+}
+async function forwardWithSecrets(req, res, host, secrets, rest, opts = {}) {
+  const target2 = new URL(opts.upstream?.(host) ?? `https://${host}${opts.port && opts.port !== 443 ? `:${opts.port}` : ""}`);
   const headers9 = {};
   for (const [k, v] of Object.entries(req.headers)) {
     if (v === void 0 || HOP.has(k) || k.startsWith("x-forwarded-")) continue;
@@ -26736,8 +33148,11 @@ async function forwardGateway(req, res, s2, value, rest, opts = {}) {
   }
   headers9["host"] = host;
   headers9["accept-encoding"] = "identity";
-  headers9[s2.header.toLowerCase()] = headerValue(s2, value);
-  const swaps = [{ from: value, to: s2.placeholder }];
+  const swaps = [];
+  for (const { secret, value } of secrets) {
+    headers9[secret.header.toLowerCase()] = headerValue(secret, value);
+    swaps.push({ from: value, to: secret.placeholder });
+  }
   const open4 = target2.protocol === "http:" ? httpRequest2 : httpsRequest2;
   const upstream = open4({
     protocol: target2.protocol,
@@ -26750,7 +33165,7 @@ async function forwardGateway(req, res, s2, value, rest, opts = {}) {
     servername: host,
     ...opts.lookup ? { lookup: opts.lookup } : {}
   });
-  return new Promise((resolve2) => {
+  return new Promise((resolve4) => {
     res.on("close", () => upstream.destroy());
     upstream.on("response", (up3) => {
       const out2 = {};
@@ -26760,12 +33175,12 @@ async function forwardGateway(req, res, s2, value, rest, opts = {}) {
       }
       res.writeHead(up3.statusCode ?? 502, up3.statusMessage, out2);
       up3.pipe(scrubStream(swaps)).pipe(res);
-      res.on("close", () => resolve2(up3.statusCode ?? 0));
+      res.on("close", () => resolve4(up3.statusCode ?? 0));
     });
     upstream.on("error", (err) => {
       if (!res.headersSent) sendJson(res, 502, { error: `upstream ${host}: ${err.message}` });
       else res.destroy();
-      resolve2(0);
+      resolve4(0);
     });
     req.pipe(upstream);
   });
@@ -26784,21 +33199,569 @@ var init_gateway = __esm({
   }
 });
 
+// ../src/broker/ca.ts
+var ca_exports = {};
+__export(ca_exports, {
+  CertificateAuthority: () => CertificateAuthority,
+  generateCa: () => generateCa,
+  loadOrCreateCa: () => loadOrCreateCa
+});
+import { createHash as createHash20, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes as randomBytes15, sign, X509Certificate } from "node:crypto";
+import { chmod, mkdir as mkdir6, readFile as readFile13, writeFile as writeFile8 } from "node:fs/promises";
+import { isIP as isIP2 } from "node:net";
+import { join as join14 } from "node:path";
+function len(n) {
+  if (n < 128) return Buffer.from([n]);
+  const bytes = [];
+  for (let v = n; v > 0; v = Math.floor(v / 256)) bytes.unshift(v & 255);
+  return Buffer.from([128 | bytes.length, ...bytes]);
+}
+function integer(b) {
+  let v = b;
+  while (v.length > 1 && v[0] === 0 && (v[1] & 128) === 0) v = v.subarray(1);
+  if (v[0] & 128) v = Buffer.concat([Buffer.from([0]), v]);
+  return tlv(2, v);
+}
+function oid(dotted) {
+  const parts = dotted.split(".").map(Number);
+  const out2 = [40 * parts[0] + parts[1]];
+  for (const p of parts.slice(2)) {
+    const chunk = [p & 127];
+    for (let v = Math.floor(p / 128); v > 0; v = Math.floor(v / 128)) chunk.unshift(128 | v & 127);
+    out2.push(...chunk);
+  }
+  return tlv(6, Buffer.from(out2));
+}
+function time(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  const y = d.getUTCFullYear();
+  const rest = `${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`;
+  return y < 2050 ? tlv(23, Buffer.from(`${p(y % 100)}${rest}`)) : tlv(24, Buffer.from(`${y}${rest}`));
+}
+function ipBytes(ip) {
+  if (isIP2(ip) === 4) return Buffer.from(ip.split(".").map(Number));
+  let s2 = ip;
+  const v4 = /(\d+\.\d+\.\d+\.\d+)$/.exec(s2);
+  if (v4) {
+    const b = v4[1].split(".").map(Number);
+    s2 = s2.slice(0, -v4[1].length) + `${(b[0] << 8 | b[1]).toString(16)}:${(b[2] << 8 | b[3]).toString(16)}`;
+  }
+  const [head, tail3] = s2.split("::");
+  const h = head ? head.split(":") : [];
+  const t = tail3 ? tail3.split(":") : [];
+  const groups = tail3 === void 0 ? h : [...h, ...Array(8 - h.length - t.length).fill("0"), ...t];
+  const out2 = Buffer.alloc(16);
+  groups.forEach((g, i) => out2.writeUInt16BE(parseInt(g || "0", 16), i * 2));
+  return out2;
+}
+function keyId(spki) {
+  const pub = createPublicKey({ key: spki, format: "der", type: "spki" }).export({ format: "jwk" });
+  const point = Buffer.concat([Buffer.from([4]), Buffer.from(pub.x, "base64url"), Buffer.from(pub.y, "base64url")]);
+  return createHash20("sha1").update(point).digest();
+}
+function certificate(c) {
+  const spki = c.publicKey.export({ format: "der", type: "spki" });
+  const exts = [
+    ext("2.5.29.19", true, c.ca ? seq(bool(true), integer(Buffer.from([0]))) : seq()),
+    // keyCertSign + cRLSign for the CA; digitalSignature for a leaf.
+    ext("2.5.29.15", true, c.ca ? tlv(3, Buffer.from([1, 6])) : tlv(3, Buffer.from([7, 128]))),
+    ext("2.5.29.14", false, octets(keyId(spki))),
+    ext("2.5.29.35", false, seq(tlv(128, c.issuerKeyId)))
+  ];
+  if (!c.ca) {
+    exts.push(ext("2.5.29.37", false, seq(oid("1.3.6.1.5.5.7.3.1"))));
+    const alt = (c.sans ?? []).map((s2) => isIP2(s2) ? tlv(135, ipBytes(s2)) : tlv(130, Buffer.from(s2, "ascii")));
+    exts.push(ext("2.5.29.17", false, seq(...alt)));
+  }
+  const serial2 = randomBytes15(16);
+  serial2[0] &= 127;
+  const tbs = seq(
+    explicit(0, integer(Buffer.from([2]))),
+    integer(serial2),
+    ECDSA_SHA256,
+    name(c.issuer),
+    seq(time(c.notBefore), time(c.notAfter)),
+    name(c.subject),
+    spki,
+    explicit(3, seq(...exts))
+  );
+  const sig = sign("sha256", tbs, c.signer);
+  const der = seq(tbs, ECDSA_SHA256, bits(sig));
+  return `-----BEGIN CERTIFICATE-----
+${der.toString("base64").replace(/(.{64})/g, "$1\n").replace(/\n$/, "")}
+-----END CERTIFICATE-----
+`;
+}
+function generateCa(now = Date.now()) {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const cert = certificate({
+    subject: CA_NAME,
+    issuer: CA_NAME,
+    publicKey,
+    signer: privateKey,
+    issuerKeyId: keyId(spki),
+    notBefore: new Date(now - HOUR3),
+    notAfter: new Date(now + CA_YEARS * 365 * 24 * HOUR3),
+    ca: true
+  });
+  return { cert, key: privateKey.export({ format: "pem", type: "pkcs8" }) };
+}
+async function loadOrCreateCa(dir) {
+  const certPath = join14(dir, "ca.crt");
+  const keyPath = join14(dir, "ca.key");
+  try {
+    const [cert, key4] = await Promise.all([readFile13(certPath, "utf8"), readFile13(keyPath, "utf8")]);
+    return { cert, key: key4 };
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+  const m4 = generateCa();
+  await mkdir6(dir, { recursive: true, mode: 448 });
+  await writeFile8(keyPath, m4.key, { mode: 384, flag: "wx" });
+  await chmod(keyPath, 384);
+  await writeFile8(certPath, m4.cert, { mode: 420, flag: "wx" });
+  return m4;
+}
+var tlv, seq, set, explicit, octets, bits, bool, utf82, name, ECDSA_SHA256, ext, CA_NAME, CA_YEARS, LEAF_DAYS, HOUR3, CertificateAuthority;
+var init_ca = __esm({
+  "../src/broker/ca.ts"() {
+    "use strict";
+    tlv = (tag, ...body2) => {
+      const b = Buffer.concat(body2);
+      return Buffer.concat([Buffer.from([tag]), len(b.length), b]);
+    };
+    seq = (...items) => tlv(48, ...items);
+    set = (...items) => tlv(49, ...items);
+    explicit = (n, inner) => tlv(160 + n, inner);
+    octets = (b) => tlv(4, b);
+    bits = (b) => tlv(3, Buffer.from([0]), b);
+    bool = (v) => tlv(1, Buffer.from([v ? 255 : 0]));
+    utf82 = (s2) => tlv(12, Buffer.from(s2, "utf8"));
+    name = (cn) => seq(set(seq(oid("2.5.4.10"), utf82("sandboxrouting"))), set(seq(oid("2.5.4.3"), utf82(cn.slice(0, 64)))));
+    ECDSA_SHA256 = seq(oid("1.2.840.10045.4.3.2"));
+    ext = (id2, critical, value) => seq(oid(id2), ...critical ? [bool(true)] : [], octets(value));
+    CA_NAME = "sandboxrouting broker CA";
+    CA_YEARS = 10;
+    LEAF_DAYS = 30;
+    HOUR3 = 36e5;
+    CertificateAuthority = class {
+      constructor(material, now = Date.now) {
+        this.now = now;
+        this.cert = material.cert;
+        this.key = createPrivateKey(material.key);
+        const x = new X509Certificate(material.cert);
+        if (!x.ca) throw new Error("the broker's CA certificate isn't a CA");
+        if (!x.checkPrivateKey(this.key)) throw new Error("the broker's CA key doesn't match its certificate");
+        this.keyId = keyId(x.publicKey.export({ format: "der", type: "spki" }));
+        this.notAfter = Date.parse(x.validTo);
+        const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+        this.leafPublic = pair.publicKey;
+        this.leafKeyPem = pair.privateKey.export({ format: "pem", type: "pkcs8" });
+      }
+      now;
+      cert;
+      key;
+      keyId;
+      notAfter;
+      leafPublic;
+      leafKeyPem;
+      cache = /* @__PURE__ */ new Map();
+      /** The leaves' private key (PEM), for a TLS server's `key` beside `leaf()`. */
+      get leafKey() {
+        return this.leafKeyPem;
+      }
+      /** A leaf certificate (PEM) for a host name or an IP address, valid for 30 days (or to the CA's end). */
+      leaf(host) {
+        const h = host.toLowerCase().replace(/^\[|\]$/g, "");
+        const now = this.now();
+        const hit = this.cache.get(h);
+        if (hit && hit.until - 24 * HOUR3 > now) return hit.cert;
+        const until2 = Math.min(now + LEAF_DAYS * 24 * HOUR3, this.notAfter);
+        const cert = certificate({
+          subject: h,
+          issuer: CA_NAME,
+          publicKey: this.leafPublic,
+          signer: this.key,
+          issuerKeyId: this.keyId,
+          notBefore: new Date(now - HOUR3),
+          notAfter: new Date(until2),
+          ca: false,
+          sans: [h]
+        });
+        if (this.cache.size > 1e4) this.cache.clear();
+        this.cache.set(h, { cert, until: until2 });
+        return cert;
+      }
+    };
+  }
+});
+
+// ../src/broker/proxy.ts
+import { createServer as createHttpServer2, request as httpRequest3 } from "node:http";
+import { connect as netConnect, isIP as isIP3 } from "node:net";
+import { createSecureContext, TLSSocket } from "node:tls";
+function proxyToken(header) {
+  if (!header) return void 0;
+  const bearer3 = /^Bearer\s+(\S+)$/i.exec(header);
+  if (bearer3) return bearer3[1];
+  const basic = /^Basic\s+(\S+)$/i.exec(header);
+  if (!basic) return void 0;
+  const text5 = Buffer.from(basic[1], "base64").toString("utf8");
+  const at3 = text5.indexOf(":");
+  const user = at3 < 0 ? text5 : text5.slice(0, at3);
+  const pass = at3 < 0 ? "" : text5.slice(at3 + 1);
+  return pass || user || void 0;
+}
+function splitTarget(t) {
+  const m4 = /^(\[[0-9a-fA-F:.]+\]|[^:[\]]+):(\d{1,5})$/.exec(t);
+  return m4 ? { host: m4[1].replace(/^\[|\]$/g, ""), port: Number(m4[2]) } : void 0;
+}
+function socksReply(code) {
+  return Buffer.from([5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
+}
+function reader(socket) {
+  let buf = Buffer.alloc(0);
+  let want;
+  let ended = false;
+  const pump = () => {
+    if (want && buf.length >= want.n) {
+      const out2 = buf.subarray(0, want.n);
+      buf = buf.subarray(want.n);
+      const w = want;
+      want = void 0;
+      w.resolve(out2);
+    } else if (want && ended) {
+      const w = want;
+      want = void 0;
+      w.reject(new Error("closed"));
+    }
+  };
+  const onData = (c) => {
+    buf = Buffer.concat([buf, c]);
+    if (buf.length > 1024) socket.destroy();
+    pump();
+  };
+  socket.on("data", onData);
+  socket.on("end", () => {
+    ended = true;
+    pump();
+  });
+  socket.on("close", () => {
+    ended = true;
+    pump();
+  });
+  const read2 = ((n) => new Promise((resolve4, reject) => {
+    want = { n, resolve: resolve4, reject };
+    pump();
+  }));
+  read2.rest = () => {
+    socket.off("data", onData);
+    socket.pause();
+    const r = buf;
+    buf = Buffer.alloc(0);
+    return r;
+  };
+  return read2;
+}
+var HOP2, shown, ForwardProxy;
+var init_proxy = __esm({
+  "../src/broker/proxy.ts"() {
+    "use strict";
+    init_gateway();
+    init_policy2();
+    HOP2 = /* @__PURE__ */ new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"]);
+    shown = (host, port2) => `${isIP3(host) === 6 ? `[${host}]` : host}:${port2}`;
+    ForwardProxy = class {
+      constructor(opts) {
+        this.opts = opts;
+        this.lookup = opts.lookup ?? systemLookup;
+        this.inner = createHttpServer2((req, res) => {
+          this.intercepted(req, res).catch((err) => {
+            if (!res.headersSent) sendJson(res, 502, { error: "broker error", detail: err instanceof Error ? err.message : String(err) });
+            else res.destroy();
+          });
+        });
+      }
+      opts;
+      lookup;
+      contexts = /* @__PURE__ */ new Map();
+      /** Serves the requests inside an intercepted tunnel. */
+      inner;
+      tunnels = /* @__PURE__ */ new WeakMap();
+      /** Open connections per grant id (tunnels, intercepted or not, and plain-HTTP forwards in flight), to cut when its policy narrows. */
+      live = /* @__PURE__ */ new Map();
+      /** A TLS context for a name or an address, from the broker's CA. */
+      contextFor(host) {
+        const h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/, "$1");
+        let c = this.contexts.get(h);
+        if (!c) {
+          c = createSecureContext({ key: this.opts.ca.leafKey, cert: this.opts.ca.leaf(h) });
+          if (this.contexts.size > 1e4) this.contexts.clear();
+          this.contexts.set(h, c);
+        }
+        return c;
+      }
+      /**
+       * Holds an allowed connection under its grant until it closes. Checked again against the grant's
+       * policy as it is now: a policy replaced while `decide` was resolving the name applies here.
+       * Answers false (nothing kept) when that policy refuses it.
+       */
+      track(grant2, host, port2, address2, cut2, closed) {
+        if (!stillAllowed(grant2.network, host, port2, address2)) return false;
+        let set2 = this.live.get(grant2.id);
+        if (!set2) this.live.set(grant2.id, set2 = /* @__PURE__ */ new Set());
+        const entry = { grant: grant2, host, port: port2, address: address2, cut: cut2 };
+        set2.add(entry);
+        closed.once("close", () => {
+          set2.delete(entry);
+          if (!set2.size && this.live.get(grant2.id) === set2) this.live.delete(grant2.id);
+        });
+        return true;
+      }
+      /**
+       * After a grant's policy was replaced (or the grant revoked: `all`): cuts its open connections
+       * that the policy now refuses. Answers how many were cut.
+       */
+      recheck(id2, all2 = false) {
+        let n = 0;
+        for (const c of [...this.live.get(id2) ?? []]) {
+          if (!all2 && stillAllowed(c.grant.network, c.host, c.port, c.address)) continue;
+          this.refuse(all2 ? "grant revoked" : "no longer allowed by the grant's network policy", shown(c.host, c.port), id2);
+          c.cut();
+          n++;
+        }
+        return n;
+      }
+      refuse(reason, path, id2) {
+        this.opts.audit?.({ type: "refused", reason, path, ...id2 ? { id: id2 } : {} });
+      }
+      async grantFor(header) {
+        const token5 = proxyToken(header);
+        return token5 ? await this.opts.grant(token5) : void 0;
+      }
+      // ------------------------------------------------------------------ HTTP proxy
+      /** An `http.Server`'s `connect` event. */
+      async onConnect(req, socket, head) {
+        socket.on("error", () => void 0);
+        const answer = (status2, text5, extra = "") => {
+          const body2 = `${text5}
+`;
+          socket.end(`HTTP/1.1 ${status2} ${text5}\r
+${extra}content-type: text/plain\r
+content-length: ${Buffer.byteLength(body2)}\r
+connection: close\r
+\r
+${body2}`);
+        };
+        const t = splitTarget(req.url ?? "");
+        if (!t) {
+          this.refuse("not host:port", "CONNECT");
+          return answer(400, "Bad Request");
+        }
+        const target2 = shown(t.host, t.port);
+        const grant2 = await this.grantFor(req.headers["proxy-authorization"]);
+        if (!grant2) {
+          this.refuse("unknown or expired grant", target2);
+          return answer(407, "Proxy Authentication Required", 'proxy-authenticate: Basic realm="sandboxrouting"\r\n');
+        }
+        const d = await decide(grant2.network, t.host, t.port, this.lookup);
+        if (!d.ok) {
+          this.refuse(d.reason, target2, grant2.id);
+          return answer(403, "Forbidden", "x-sbr-egress: denied\r\n");
+        }
+        await this.open(socket, grant2, t.host, t.port, d.address, "connect", head, () => socket.write("HTTP/1.1 200 Connection Established\r\n\r\n"), () => answer(502, "Bad Gateway"));
+      }
+      /** A plain-HTTP request with an absolute URI (`GET http://host/path`). Answers whether it was one. */
+      async onRequest(req, res) {
+        let u;
+        try {
+          u = new URL(req.url ?? "");
+        } catch {
+          return sendJson(res, 400, { error: "not an absolute URI" });
+        }
+        if (u.protocol !== "http:") return sendJson(res, 400, { error: "send https:// through CONNECT" });
+        const host = u.hostname.replace(/^\[|\]$/g, "");
+        const port2 = Number(u.port || 80);
+        const target2 = shown(host, port2);
+        const grant2 = await this.grantFor(req.headers["proxy-authorization"]);
+        if (!grant2) {
+          this.refuse("unknown or expired grant", target2);
+          req.resume();
+          res.writeHead(407, { "proxy-authenticate": 'Basic realm="sandboxrouting"', "content-type": "application/json" }).end(JSON.stringify({ error: "proxy authentication required" }));
+          return;
+        }
+        const d = await decide(grant2.network, host, port2, this.lookup);
+        if (!d.ok) {
+          this.refuse(d.reason, target2, grant2.id);
+          req.resume();
+          res.writeHead(403, { "x-sbr-egress": "denied", "content-type": "application/json" }).end(JSON.stringify({ error: `blocked by the sandbox's network policy: ${d.reason}` }));
+          return;
+        }
+        const headers9 = {};
+        for (const [k, v] of Object.entries(req.headers)) if (v !== void 0 && !HOP2.has(k)) headers9[k] = v;
+        const up3 = httpRequest3({ host: d.address, port: port2, method: req.method, path: `${u.pathname}${u.search}`, headers: headers9 });
+        if (!this.track(grant2, host, port2, d.address, () => (up3.destroy(), res.destroy()), res)) {
+          up3.destroy();
+          this.refuse("no longer allowed by the grant's network policy", target2, grant2.id);
+          req.resume();
+          res.writeHead(403, { "x-sbr-egress": "denied", "content-type": "application/json" }).end(JSON.stringify({ error: "blocked by the sandbox's network policy" }));
+          return;
+        }
+        this.opts.audit?.({ type: "proxy", id: grant2.id, via: "http", target: target2, action: "forward" });
+        res.on("close", () => up3.destroy());
+        up3.on("response", (r) => {
+          const out2 = {};
+          for (const [k, v] of Object.entries(r.headers)) if (v !== void 0 && !HOP2.has(k)) out2[k] = v;
+          res.writeHead(r.statusCode ?? 502, r.statusMessage, out2);
+          r.pipe(res);
+        });
+        up3.on("error", (err) => {
+          if (!res.headersSent) sendJson(res, 502, { error: `upstream ${target2}: ${err.message}` });
+          else res.destroy();
+        });
+        req.pipe(up3);
+      }
+      // ------------------------------------------------------------------ SOCKS5
+      /** A connection whose first byte was 5 (SOCKS version 5). */
+      async onSocks(socket) {
+        socket.on("error", () => void 0);
+        const read2 = reader(socket);
+        try {
+          const [ver, nmethods] = await read2(2);
+          if (ver !== 5) return void socket.destroy();
+          const methods = await read2(nmethods);
+          if (!methods.includes(2)) {
+            this.refuse("SOCKS5 without username/password authentication", "socks5");
+            return void socket.end(Buffer.from([5, 255]));
+          }
+          socket.write(Buffer.from([5, 2]));
+          const [aver, ulen] = await read2(2);
+          if (aver !== 1) return void socket.destroy();
+          const user = (await read2(ulen)).toString("utf8");
+          const [plen] = await read2(1);
+          const pass = (await read2(plen)).toString("utf8");
+          const grant2 = await this.opts.grant(pass || user);
+          if (!grant2) {
+            this.refuse("unknown or expired grant", "socks5");
+            return void socket.end(Buffer.from([1, 1]));
+          }
+          socket.write(Buffer.from([1, 0]));
+          const [rver, cmd, , atyp] = await read2(4);
+          if (rver !== 5) return void socket.destroy();
+          let host;
+          if (atyp === 1) host = [...await read2(4)].join(".");
+          else if (atyp === 3) host = (await read2((await read2(1))[0])).toString("utf8");
+          else if (atyp === 4) {
+            const b = await read2(16);
+            host = new URL(`http://[${Array.from({ length: 8 }, (_, i) => b.readUInt16BE(i * 2).toString(16)).join(":")}]`).hostname.replace(/^\[|\]$/g, "");
+          } else return void socket.end(socksReply(8));
+          const port2 = (await read2(2)).readUInt16BE(0);
+          const target2 = shown(host, port2);
+          if (cmd !== 1) {
+            this.refuse("SOCKS5 command other than CONNECT", target2, grant2.id);
+            return void socket.end(socksReply(7));
+          }
+          const d = await decide(grant2.network, host, port2, this.lookup);
+          if (!d.ok) {
+            this.refuse(d.reason, target2, grant2.id);
+            return void socket.end(socksReply(2));
+          }
+          await this.open(socket, grant2, host.replace(/^\[|\]$/g, "").toLowerCase(), port2, d.address, "socks5", read2.rest(), () => socket.write(socksReply(0)), () => socket.end(socksReply(5)));
+        } catch {
+          socket.destroy();
+        }
+      }
+      // ------------------------------------------------------------------ tunnels
+      /** Opens an allowed tunnel: intercepted when a brokered secret is bound to the host (on 443), else straight through. */
+      async open(socket, grant2, host, port2, address2, via, head, ok, fail) {
+        const target2 = shown(host, port2);
+        const bound = port2 === 443 && !isIP3(host) && grant2.secrets.some((s2) => s2.hosts.includes(host));
+        if (!this.track(grant2, host, port2, address2, () => socket.destroy(), socket)) {
+          this.refuse("no longer allowed by the grant's network policy", target2, grant2.id);
+          return fail();
+        }
+        if (bound) {
+          this.opts.audit?.({ type: "proxy", id: grant2.id, via, target: target2, action: "intercept" });
+          ok();
+          const tls = new TLSSocket(socket, { isServer: true, secureContext: this.contextFor(host), ALPNProtocols: ["http/1.1"] });
+          tls.on("error", () => socket.destroy());
+          this.tunnels.set(tls, { grant: grant2, host, address: address2, port: port2 });
+          if (head.length) socket.unshift(head);
+          this.inner.emit("connection", tls);
+          return;
+        }
+        const up3 = netConnect({ host: address2, port: port2 });
+        let opened2 = false;
+        up3.on("connect", () => {
+          opened2 = true;
+          this.opts.audit?.({ type: "proxy", id: grant2.id, via, target: target2, action: "tunnel" });
+          ok();
+          if (head.length) up3.write(head);
+          up3.pipe(socket);
+          socket.pipe(up3);
+        });
+        up3.on("error", (err) => {
+          if (opened2) socket.destroy();
+          else {
+            this.refuse(`upstream ${target2}: ${err.message}`, target2, grant2.id);
+            fail();
+          }
+        });
+        socket.on("close", () => up3.destroy());
+      }
+      /** A request inside an intercepted tunnel: the bound secrets' headers added, their values scrubbed from the answer. */
+      async intercepted(req, res) {
+        const t = this.tunnels.get(req.socket);
+        if (!t) return sendJson(res, 400, { error: "not an intercepted tunnel" });
+        const path = req.url ?? "/";
+        if (!path.startsWith("/") && !(path === "*" && req.method === "OPTIONS")) {
+          this.refuse("an intercepted request must give a path, not an absolute URI", `${shown(t.host, t.port)} ${path.split("?")[0].slice(0, 200)}`, t.grant.id);
+          req.resume();
+          return sendJson(res, 400, { error: "send the request with a path (origin form): an absolute URI isn't forwarded here" });
+        }
+        const bound = t.grant.secrets.filter((s2) => s2.hosts.includes(t.host));
+        const injections = await Promise.all(bound.map(async (secret) => ({ secret, value: await t.grant.value(secret.name) })));
+        const pinned = (_name, options, cb) => {
+          const family = isIP3(t.address);
+          if (options.all) cb(null, [{ address: t.address, family }]);
+          else cb(null, t.address, family);
+        };
+        const status2 = await forwardWithSecrets(req, res, t.host, injections, path, { lookup: pinned, port: t.port, ...this.opts.upstream ? { upstream: this.opts.upstream } : {} });
+        for (const s2 of bound) this.opts.audit?.({ type: "request", id: t.grant.id, name: s2.name, host: t.host, method: req.method ?? "GET", path: path.split("?")[0], status: status2 });
+      }
+      close() {
+        this.inner.closeAllConnections?.();
+      }
+    };
+  }
+});
+
 // ../src/broker/server.ts
 var server_exports = {};
 __export(server_exports, {
   Broker: () => Broker,
   BrokerError: () => BrokerError,
   LocalBrokerClient: () => LocalBrokerClient,
-  checkGrant: () => checkGrant
+  checkGrant: () => checkGrant,
+  grantNetwork: () => grantNetwork
 });
-import { createHash as createHash18, randomBytes as randomBytes13, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+import { createHash as createHash21, randomBytes as randomBytes16, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 import { createServer as createServer2 } from "node:http";
+import { createServer as createNetServer, isIP as isIP4 } from "node:net";
+import { TLSSocket as TLSSocket2 } from "node:tls";
 function checkGrant(req) {
   if (!req || typeof req !== "object") throw new BrokerError(400, "a grant is an object");
   if (typeof req.id !== "string" || !ID9.test(req.id)) throw new BrokerError(400, "id must be 1 to 200 letters, digits, '.', '_', ':' or '-'");
   if (typeof req.expiresAt !== "number" || !Number.isFinite(req.expiresAt)) throw new BrokerError(400, "expiresAt must be a time in ms");
-  if (!Array.isArray(req.secrets) || !req.secrets.length) throw new BrokerError(400, "secrets must be a non-empty list");
+  if (req.proxy !== void 0 && typeof req.proxy !== "boolean") throw new BrokerError(400, "proxy must be true or false");
+  if (req.readable !== void 0 && typeof req.readable !== "boolean") throw new BrokerError(400, "readable must be true or false");
+  if (req.network !== void 0) {
+    const problem = wireNetworkProblem(req.network);
+    if (problem) throw new BrokerError(400, problem);
+  }
+  const forProxy = req.proxy === true || req.network !== void 0;
+  if (!Array.isArray(req.secrets) || !req.secrets.length && !forProxy) throw new BrokerError(400, "secrets must be a non-empty list (or the grant is for the forward proxy: network or proxy)");
   for (const s2 of req.secrets) {
     if (!s2 || typeof s2.name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(s2.name)) throw new BrokerError(400, "each secret needs a variable name");
     if (s2.ref === void 0 === (s2.value === void 0)) throw new BrokerError(400, `${s2.name}: give exactly one of ref or value`);
@@ -26808,6 +33771,11 @@ function checkGrant(req) {
     if (typeof s2.format !== "string" || !s2.format.includes("{value}") || /[\r\n]/.test(s2.format)) throw new BrokerError(400, `${s2.name}: format must contain {value}`);
     if (typeof s2.placeholder !== "string" || s2.placeholder.length < 12) throw new BrokerError(400, `${s2.name}: placeholder must be at least 12 characters`);
   }
+}
+function grantNetwork(req) {
+  if (req.network) return fromWireNetwork(req.network);
+  if (req.proxy) return fromWireNetwork({ mode: "open", allow: [], deny: [], dns: true });
+  return void 0;
 }
 function send3(res, status2, body2) {
   sendJson(res, status2, body2);
@@ -26826,57 +33794,134 @@ async function readJson(req) {
     throw new BrokerError(400, "body must be JSON");
   }
 }
-var MAX_ADMIN_BODY, KEEP_EXPIRED_MS, ID9, hash, Broker, BrokerError, LocalBrokerClient;
+var MAX_ADMIN_BODY, NO_NETWORK, KEEP_EXPIRED_MS, ID9, hash, Broker, BrokerError, LocalBrokerClient;
 var init_server = __esm({
   "../src/broker/server.ts"() {
     "use strict";
-    init_types4();
+    init_types5();
+    init_errors2();
     init_gateway();
+    init_ca();
+    init_proxy();
+    init_policy2();
     MAX_ADMIN_BODY = 1 << 20;
+    NO_NETWORK = { mode: "none", allow: [], deny: [], dns: false };
     KEEP_EXPIRED_MS = 7 * 24 * 36e5;
     ID9 = /^[A-Za-z0-9._:-]{1,200}$/;
-    hash = (token5) => createHash18("sha256").update(token5).digest("hex");
+    hash = (token5) => createHash21("sha256").update(token5).digest("hex");
     Broker = class {
       constructor(opts) {
         this.opts = opts;
         if (!opts.adminToken || opts.adminToken.length < 16) throw new Error("the broker's admin token must be at least 16 characters");
         this.adminHash = Buffer.from(hash(opts.adminToken), "hex");
         this.now = opts.now ?? Date.now;
+        if (opts.proxy) {
+          this.ca = new CertificateAuthority(opts.proxy.ca, this.now);
+          this.forward = new ForwardProxy({
+            ca: this.ca,
+            grant: (token5) => this.proxyGrant(token5),
+            ...opts.proxy.lookup ? { lookup: opts.proxy.lookup } : {},
+            ...opts.upstream ? { upstream: opts.upstream } : {},
+            ...opts.audit ? { audit: opts.audit } : {}
+          });
+        }
       }
       opts;
       grants = /* @__PURE__ */ new Map();
       byToken = /* @__PURE__ */ new Map();
       now;
       server;
+      front;
+      sockets = /* @__PURE__ */ new Set();
       sweepTimer;
       adminHash;
+      ca;
+      forward;
       url = "";
+      /** The forward proxy as boxes reach it, once listening (empty without one). */
+      proxyUrl = "";
+      /** The CA certificate (PEM) boxes trust for the forward proxy, when the broker runs one. */
+      get caCert() {
+        return this.ca?.cert;
+      }
       /** Starts listening. Default 127.0.0.1 on a free port; the URL is in `url`. */
-      async listen(port = 0, host = "127.0.0.1") {
+      async listen(port2 = 0, host = "127.0.0.1") {
         const server2 = createServer2((req, res) => {
           this.handle(req, res).catch((err) => {
             if (!res.headersSent) send3(res, 502, { error: "broker error", detail: err instanceof Error ? err.message : String(err) });
             else res.destroy();
           });
         });
-        await new Promise((resolve2, reject) => {
-          server2.once("error", reject);
-          server2.listen(port, host, () => resolve2());
+        const forward = this.forward;
+        if (forward) server2.on("connect", (req, socket, head) => void forward.onConnect(req, socket, head).catch(() => socket.destroy()));
+        const front = createNetServer((sock) => {
+          this.sockets.add(sock);
+          sock.on("close", () => this.sockets.delete(sock));
+          sock.on("error", () => void 0);
+          const onReadable = () => {
+            const chunk = sock.read();
+            if (!chunk) return;
+            sock.off("readable", onReadable);
+            sock.unshift(chunk);
+            if (chunk[0] === 5 && forward) return void forward.onSocks(sock);
+            if (chunk[0] === 22 && forward) {
+              const named = this.proxyUrl ? new URL(this.proxyUrl).hostname.replace(/^\[|\]$/g, "") : "";
+              const local3 = isIP4(named) ? named : sock.localAddress ?? "127.0.0.1";
+              const tls = new TLSSocket2(sock, {
+                isServer: true,
+                secureContext: forward.contextFor(local3),
+                SNICallback: (name2, cb) => cb(null, forward.contextFor(name2)),
+                ALPNProtocols: ["http/1.1"]
+              });
+              tls.on("error", () => sock.destroy());
+              return void server2.emit("connection", tls);
+            }
+            server2.emit("connection", sock);
+          };
+          sock.on("readable", onReadable);
+        });
+        await new Promise((resolve4, reject) => {
+          front.once("error", reject);
+          front.listen(port2, host, () => resolve4());
         });
         this.server = server2;
-        const addr = server2.address();
-        const shown = addr.family === "IPv6" ? `[${addr.address}]` : addr.address;
-        this.url = (this.opts.publicUrl ?? `http://${shown === "0.0.0.0" ? "127.0.0.1" : shown}:${addr.port}`).replace(/\/+$/, "");
+        this.front = front;
+        const addr = front.address();
+        const shown2 = addr.family === "IPv6" ? `[${addr.address}]` : addr.address;
+        const local2 = shown2 === "0.0.0.0" ? "127.0.0.1" : shown2 === "[::]" ? "[::1]" : shown2;
+        this.url = (this.opts.publicUrl ?? `http://${local2}:${addr.port}`).replace(/\/+$/, "");
+        if (forward) this.proxyUrl = (this.opts.proxy?.url ?? `https://${local2}:${addr.port}`).replace(/\/+$/, "");
         this.sweepTimer = setInterval(() => this.sweep(), 6e4);
         this.sweepTimer.unref();
         return this.url;
       }
       async close() {
         if (this.sweepTimer) clearInterval(this.sweepTimer);
-        const s2 = this.server;
-        if (!s2) return;
-        s2.closeAllConnections?.();
-        await new Promise((resolve2) => s2.close(() => resolve2()));
+        const f = this.front;
+        if (!f) return;
+        this.server?.closeAllConnections?.();
+        this.forward?.close();
+        for (const s2 of this.sockets) s2.destroy();
+        await new Promise((resolve4) => f.close(() => resolve4()));
+      }
+      /** What this broker serves, as its admin API answers it. */
+      capabilities() {
+        return { gateway: true, ...this.ca && this.proxyUrl ? { proxy: { url: this.proxyUrl, socks5: true, ca: this.ca.cert } } : {} };
+      }
+      /** The live grant a proxy credential opens, when it may use the proxy. */
+      proxyGrant(token5) {
+        const id2 = this.byToken.get(hash(token5));
+        const g = id2 === void 0 ? void 0 : this.grants.get(id2);
+        if (!g || g.expiresAt <= this.now() || !g.network) return void 0;
+        return {
+          id: g.id,
+          // Live: a policy replaced later is what an open connection is checked against.
+          get network() {
+            return g.network ?? NO_NETWORK;
+          },
+          secrets: [...g.secrets.values()],
+          value: async (name2) => (await this.values([g.secrets.get(name2)])).get(name2)
+        };
       }
       /** Whether it can read references itself (it has a secret resolver). */
       get resolves() {
@@ -26891,13 +33936,51 @@ var init_server = __esm({
       async grant(req) {
         checkGrant(req);
         await this.values(req.secrets);
+        const network = grantNetwork(req);
+        if (network && !this.forward) throw new BrokerError(400, "this broker doesn't run the forward proxy (start it with a CA)");
         this.revoke(req.id, true);
-        const token5 = `sbr_gt_${randomBytes13(24).toString("base64url")}`;
-        const g = { id: req.id, tokenHash: hash(token5), expiresAt: req.expiresAt, secrets: new Map(req.secrets.map((s2) => [s2.name, s2])) };
+        const token5 = `sbr_gt_${randomBytes16(24).toString("base64url")}`;
+        const g = {
+          id: req.id,
+          tokenHash: hash(token5),
+          expiresAt: req.expiresAt,
+          secrets: new Map(req.secrets.map((s2) => [s2.name, s2])),
+          ...network ? { network } : {},
+          ...req.readable ? { token: token5 } : {}
+        };
         this.grants.set(g.id, g);
         this.byToken.set(g.tokenHash, g.id);
-        this.opts.audit?.({ type: "grant", id: g.id, names: [...g.secrets.keys()], expiresAt: g.expiresAt });
+        this.opts.audit?.({ type: "grant", id: g.id, names: [...g.secrets.keys()], expiresAt: g.expiresAt, ...network ? { network: network.mode, proxy: true } : {} });
         return { id: g.id, token: token5, expiresAt: g.expiresAt };
+      }
+      /** Replaces a grant's network policy: it applies to the next connection, and open ones it refuses are cut. */
+      setNetwork(id2, network) {
+        const problem = wireNetworkProblem(network);
+        if (problem) throw new BrokerError(400, problem);
+        const g = this.grants.get(id2);
+        if (!g) return false;
+        if (!g.network) throw new BrokerError(409, `grant ${id2} isn't for the forward proxy`);
+        g.network = fromWireNetwork(network);
+        this.opts.audit?.({ type: "network", id: id2, mode: g.network.mode });
+        this.forward?.recheck(id2);
+        return true;
+      }
+      /**
+       * A live grant's box-side credential, for a router that reconnects to a box whose variables go
+       * with every command. Only a grant made `readable`; refused once it is revoked or past its
+       * deadline. One audit line either way, never the token.
+       */
+      credential(id2) {
+        const g = this.grants.get(id2);
+        const refuse = (status2, reason) => {
+          this.opts.audit?.({ type: "refused", reason, path: `/v1/grants/${id2}/credential`, id: id2 });
+          throw new BrokerError(status2, reason);
+        };
+        if (!g) return refuse(404, `no grant ${id2}: revoked, or never made`);
+        if (g.expiresAt <= this.now()) return refuse(410, `grant ${id2} has expired`);
+        if (!g.token) return refuse(409, `grant ${id2} wasn't made readable`);
+        this.opts.audit?.({ type: "credential", id: id2 });
+        return { id: id2, token: g.token, expiresAt: g.expiresAt };
       }
       extend(id2, expiresAt) {
         const g = this.grants.get(id2);
@@ -26911,6 +33994,8 @@ var init_server = __esm({
         if (!g) return false;
         this.grants.delete(id2);
         this.byToken.delete(g.tokenHash);
+        g.network &&= NO_NETWORK;
+        this.forward?.recheck(id2, true);
         if (!quiet) this.opts.audit?.({ type: "revoke", id: id2 });
         return true;
       }
@@ -26923,9 +34008,9 @@ var init_server = __esm({
         for (const g of [...this.grants.values()]) if (g.expiresAt <= cutoff) this.revoke(g.id, true);
       }
       /** Values for a grant's secrets: given ones as they are, references through `secrets`. */
-      async values(list) {
+      async values(list2) {
         const out2 = /* @__PURE__ */ new Map();
-        const refs = list.filter((s2) => s2.value === void 0);
+        const refs = list2.filter((s2) => s2.value === void 0);
         if (refs.length) {
           if (!this.opts.secrets) throw new BrokerError(400, "this broker can't resolve references (no secret resolver); send values");
           for (const s2 of refs) {
@@ -26942,21 +34027,25 @@ var init_server = __esm({
             out2.set(s2.name, r.value);
           }
         }
-        for (const s2 of list) if (s2.value !== void 0) out2.set(s2.name, s2.value);
+        for (const s2 of list2) if (s2.value !== void 0) out2.set(s2.name, s2.value);
         return out2;
       }
       // ------------------------------------------------------------------ http
       async handle(req, res) {
         const path = req.url ?? "/";
+        if (this.forward && /^[a-z][a-z0-9+.-]*:\/\//i.test(path)) return this.forward.onRequest(req, res);
         if (path.startsWith("/g/")) return this.gateway(req, res, path);
         if (path === "/healthz") return send3(res, 200, { ok: true });
         if (!path.startsWith("/v1/")) return send3(res, 404, { error: "not found" });
         if (!this.admin(req)) return send3(res, 401, { error: "admin token required" });
         try {
+          if (req.method === "GET" && path === "/v1/capabilities") return send3(res, 200, this.capabilities());
           if (req.method === "POST" && path === "/v1/grants") {
             const body2 = await readJson(req);
             return send3(res, 201, await this.grant(body2));
           }
+          const c = /^\/v1\/grants\/([^/?]+)\/credential$/.exec(path);
+          if (c && req.method === "GET") return send3(res, 200, this.credential(decodeURIComponent(c[1])));
           const m4 = /^\/v1\/grants\/([^/?]+)$/.exec(path);
           if (m4) {
             const id2 = decodeURIComponent(m4[1]);
@@ -26967,9 +34056,11 @@ var init_server = __esm({
             }
             if (req.method === "PATCH") {
               const body2 = await readJson(req);
-              if (typeof body2.expiresAt !== "number" || !Number.isFinite(body2.expiresAt)) throw new BrokerError(400, "expiresAt must be a time in ms");
-              if (!this.extend(id2, body2.expiresAt)) throw new BrokerError(404, `no grant ${id2}`);
-              return send3(res, 200, { id: id2, expiresAt: body2.expiresAt });
+              if (body2.expiresAt === void 0 && body2.network === void 0) throw new BrokerError(400, "give expiresAt or network");
+              if (body2.expiresAt !== void 0 && (typeof body2.expiresAt !== "number" || !Number.isFinite(body2.expiresAt))) throw new BrokerError(400, "expiresAt must be a time in ms");
+              if (body2.network !== void 0 && !this.setNetwork(id2, body2.network)) throw new BrokerError(404, `no grant ${id2}`);
+              if (typeof body2.expiresAt === "number" && !this.extend(id2, body2.expiresAt)) throw new BrokerError(404, `no grant ${id2}`);
+              return send3(res, 200, { id: id2, ...typeof body2.expiresAt === "number" ? { expiresAt: body2.expiresAt } : {} });
             }
           }
           return send3(res, 404, { error: "not found" });
@@ -27028,6 +34119,25 @@ var init_server = __esm({
       async revoke(id2) {
         this.broker.revoke(id2);
       }
+      get proxy() {
+        return this.broker.proxyUrl ? { url: this.broker.proxyUrl } : void 0;
+      }
+      async proxyInfo() {
+        const c = this.broker.capabilities().proxy;
+        if (!c) throw new Error("this broker doesn't run the forward proxy");
+        return { url: c.url, ca: c.ca };
+      }
+      async setNetwork(id2, network) {
+        if (!this.broker.setNetwork(id2, network)) throw new BrokerError(404, `no grant ${id2}`);
+      }
+      async credential(id2) {
+        try {
+          return { token: this.broker.credential(id2).token };
+        } catch (err) {
+          if (err instanceof BrokerError) throw new SandboxRouterError("invalid", `broker: ${err.message}`);
+          throw err;
+        }
+      }
     };
   }
 });
@@ -27041,7 +34151,7 @@ var init_v3 = __esm({
 
 // ../node_modules/zod/v4/core/core.js
 // @__NO_SIDE_EFFECTS__
-function $constructor(name, initializer3, params) {
+function $constructor(name2, initializer3, params) {
   function init(inst2, def) {
     var _a;
     Object.defineProperty(inst2, "_zod", {
@@ -27049,7 +34159,7 @@ function $constructor(name, initializer3, params) {
       enumerable: false
     });
     (_a = inst2._zod).traits ?? (_a.traits = /* @__PURE__ */ new Set());
-    inst2._zod.traits.add(name);
+    inst2._zod.traits.add(name2);
     initializer3(inst2, def);
     for (const k in _.prototype) {
       if (!(k in inst2))
@@ -27061,7 +34171,7 @@ function $constructor(name, initializer3, params) {
   const Parent = params?.Parent ?? Object;
   class Definition extends Parent {
   }
-  Object.defineProperty(Definition, "name", { value: name });
+  Object.defineProperty(Definition, "name", { value: name2 });
   function _(def) {
     var _a;
     const inst2 = params?.Parent ? new Definition() : this;
@@ -27077,10 +34187,10 @@ function $constructor(name, initializer3, params) {
     value: (inst2) => {
       if (params?.Parent && inst2 instanceof params.Parent)
         return true;
-      return inst2?._zod?.traits?.has(name);
+      return inst2?._zod?.traits?.has(name2);
     }
   });
-  Object.defineProperty(_, "name", { value: name });
+  Object.defineProperty(_, "name", { value: name2 });
   return _;
 }
 function config(newConfig) {
@@ -27183,10 +34293,10 @@ function jsonStringifyReplacer(_, value) {
   return value;
 }
 function cached3(getter) {
-  const set = false;
+  const set2 = false;
   return {
     get value() {
-      if (!set) {
+      if (!set2) {
         const value = getter();
         Object.defineProperty(this, "value", { value });
         return value;
@@ -27212,10 +34322,10 @@ function floatSafeRemainder2(val, step3) {
   return valInt % stepInt / 10 ** decCount;
 }
 function defineLazy(object3, key4, getter) {
-  const set = false;
+  const set2 = false;
   Object.defineProperty(object3, key4, {
     get() {
-      if (!set) {
+      if (!set2) {
         const value = getter();
         object3[key4] = value;
         return value;
@@ -27239,10 +34349,10 @@ function assignProp(target2, prop, value) {
     configurable: true
   });
 }
-function getElementAtPath(obj, path) {
+function getElementAtPath(obj2, path) {
   if (!path)
-    return obj;
-  return path.reduce((acc, key4) => acc?.[key4], obj);
+    return obj2;
+  return path.reduce((acc, key4) => acc?.[key4], obj2);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -27257,14 +34367,14 @@ function promiseAllObject(promisesObj) {
 }
 function randomString(length = 10) {
   const chars = "abcdefghijklmnopqrstuvwxyz";
-  let str2 = "";
+  let str3 = "";
   for (let i = 0; i < length; i++) {
-    str2 += chars[Math.floor(Math.random() * chars.length)];
+    str3 += chars[Math.floor(Math.random() * chars.length)];
   }
-  return str2;
+  return str3;
 }
-function esc(str2) {
-  return JSON.stringify(str2);
+function esc(str3) {
+  return JSON.stringify(str3);
 }
 function isObject(data3) {
   return typeof data3 === "object" && data3 !== null && !Array.isArray(data3);
@@ -27292,8 +34402,8 @@ function numKeys(data3) {
   }
   return keyCount;
 }
-function escapeRegex(str2) {
-  return str2.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function escapeRegex(str3) {
+  return str3.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 function clone(inst2, def, params) {
   const cl = new inst2._zod.constr(def ?? inst2._zod.def);
@@ -27543,8 +34653,8 @@ function issue(...args) {
   }
   return { ...iss };
 }
-function cleanEnum(obj) {
-  return Object.entries(obj).filter(([k, _]) => {
+function cleanEnum(obj2) {
+  return Object.entries(obj2).filter(([k, _]) => {
     return Number.isNaN(Number.parseInt(k, 10));
   }).map((el) => el[1]);
 }
@@ -27780,20 +34890,20 @@ function timeSource(args) {
   const regex = typeof args.precision === "number" ? args.precision === -1 ? `${hhmm}` : args.precision === 0 ? `${hhmm}:[0-5]\\d` : `${hhmm}:[0-5]\\d\\.\\d{${args.precision}}` : `${hhmm}(?::[0-5]\\d(?:\\.\\d+)?)?`;
   return regex;
 }
-function time(args) {
+function time2(args) {
   return new RegExp(`^${timeSource(args)}$`);
 }
 function datetime(args) {
-  const time3 = timeSource({ precision: args.precision });
+  const time4 = timeSource({ precision: args.precision });
   const opts = ["Z"];
   if (args.local)
     opts.push("");
   if (args.offset)
     opts.push(`([+-]\\d{2}:\\d{2})`);
-  const timeRegex2 = `${time3}(?:${opts.join("|")})`;
+  const timeRegex2 = `${time4}(?:${opts.join("|")})`;
   return new RegExp(`^${dateSource}T(?:${timeRegex2})$`);
 }
-var cuid, cuid2, ulid, xid, ksuid, nanoid, duration2, guid, uuid, email, _emoji, ipv4, ipv6, cidrv4, cidrv6, base642, base64url, hostname2, e164, dateSource, date, string, integer, number, boolean, _null, lowercase, uppercase;
+var cuid, cuid2, ulid, xid, ksuid, nanoid, duration2, guid, uuid, email, _emoji, ipv4, ipv6, cidrv4, cidrv6, base642, base64url, hostname3, e164, dateSource, date, string, integer2, number, boolean, _null, lowercase, uppercase;
 var init_regexes = __esm({
   "../node_modules/zod/v4/core/regexes.js"() {
     cuid = /^[cC][^\s-]{8,}$/;
@@ -27817,7 +34927,7 @@ var init_regexes = __esm({
     cidrv6 = /^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|::|([0-9a-fA-F]{1,4})?::([0-9a-fA-F]{1,4}:?){0,6})\/(12[0-8]|1[01][0-9]|[1-9]?[0-9])$/;
     base642 = /^$|^(?:[0-9a-zA-Z+/]{4})*(?:(?:[0-9a-zA-Z+/]{2}==)|(?:[0-9a-zA-Z+/]{3}=))?$/;
     base64url = /^[A-Za-z0-9_-]*$/;
-    hostname2 = /^([a-zA-Z0-9-]+\.)*[a-zA-Z0-9-]+$/;
+    hostname3 = /^([a-zA-Z0-9-]+\.)*[a-zA-Z0-9-]+$/;
     e164 = /^\+(?:[0-9]){6,14}[0-9]$/;
     dateSource = `(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))`;
     date = /* @__PURE__ */ new RegExp(`^${dateSource}$`);
@@ -27825,7 +34935,7 @@ var init_regexes = __esm({
       const regex = params ? `[\\s\\S]{${params?.minimum ?? 0},${params?.maximum ?? ""}}` : `[\\s\\S]*`;
       return new RegExp(`^${regex}$`);
     };
-    integer = /^\d+$/;
+    integer2 = /^\d+$/;
     number = /^-?\d+(?:\.\d+)?/i;
     boolean = /true|false/i;
     _null = /null/i;
@@ -27836,7 +34946,7 @@ var init_regexes = __esm({
 
 // ../node_modules/zod/v4/core/checks.js
 var $ZodCheck, numericOriginMap, $ZodCheckLessThan, $ZodCheckGreaterThan, $ZodCheckMultipleOf, $ZodCheckNumberFormat, $ZodCheckMaxLength, $ZodCheckMinLength, $ZodCheckLengthEquals, $ZodCheckStringFormat, $ZodCheckRegex, $ZodCheckLowerCase, $ZodCheckUpperCase, $ZodCheckIncludes, $ZodCheckStartsWith, $ZodCheckEndsWith, $ZodCheckOverwrite;
-var init_checks = __esm({
+var init_checks2 = __esm({
   "../node_modules/zod/v4/core/checks.js"() {
     init_core();
     init_regexes();
@@ -27942,7 +35052,7 @@ var init_checks = __esm({
         bag.minimum = minimum;
         bag.maximum = maximum;
         if (isInt)
-          bag.pattern = integer;
+          bag.pattern = integer2;
       });
       inst2._zod.check = (payload) => {
         const input = payload.value;
@@ -28472,7 +35582,7 @@ function handleRefineResult(result, payload, input, inst2) {
 var $ZodType, $ZodString, $ZodStringFormat, $ZodGUID, $ZodUUID, $ZodEmail, $ZodURL, $ZodEmoji, $ZodNanoID, $ZodCUID, $ZodCUID2, $ZodULID, $ZodXID, $ZodKSUID, $ZodISODateTime, $ZodISODate, $ZodISOTime, $ZodISODuration, $ZodIPv4, $ZodIPv6, $ZodCIDRv4, $ZodCIDRv6, $ZodBase64, $ZodBase64URL, $ZodE164, $ZodJWT, $ZodNumber, $ZodNumberFormat, $ZodBoolean, $ZodNull, $ZodUnknown, $ZodNever, $ZodArray, $ZodObject, $ZodUnion, $ZodDiscriminatedUnion, $ZodIntersection, $ZodRecord, $ZodEnum, $ZodLiteral, $ZodTransform, $ZodOptional, $ZodNullable, $ZodDefault, $ZodPrefault, $ZodNonOptional, $ZodCatch, $ZodPipe, $ZodReadonly, $ZodCustom;
 var init_schemas = __esm({
   "../node_modules/zod/v4/core/schemas.js"() {
-    init_checks();
+    init_checks2();
     init_core();
     init_doc();
     init_parse();
@@ -28630,7 +35740,7 @@ var init_schemas = __esm({
                 code: "invalid_format",
                 format: "url",
                 note: "Invalid hostname",
-                pattern: hostname2.source,
+                pattern: hostname3.source,
                 input: payload.value,
                 inst: inst2,
                 continue: !def.abort
@@ -28705,7 +35815,7 @@ var init_schemas = __esm({
       $ZodStringFormat.init(inst2, def);
     });
     $ZodISOTime = /* @__PURE__ */ $constructor("$ZodISOTime", (inst2, def) => {
-      def.pattern ?? (def.pattern = time(def));
+      def.pattern ?? (def.pattern = time2(def));
       $ZodStringFormat.init(inst2, def);
     });
     $ZodISODuration = /* @__PURE__ */ $constructor("$ZodISODuration", (inst2, def) => {
@@ -30154,7 +37264,7 @@ function _refine(Class2, fn, _params) {
 }
 var init_api = __esm({
   "../node_modules/zod/v4/core/api.js"() {
-    init_checks();
+    init_checks2();
     init_util3();
   }
 });
@@ -30845,8 +37955,8 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
             continue;
           }
           if (params.external) {
-            const ext = params.external.registry.get(entry[0])?.id;
-            if (schema !== entry[0] && ext) {
+            const ext2 = params.external.registry.get(entry[0])?.id;
+            if (schema !== entry[0] && ext2) {
               extractToDef(entry);
               continue;
             }
@@ -30952,7 +38062,7 @@ var init_core2 = __esm({
     init_parse();
     init_errors3();
     init_schemas();
-    init_checks();
+    init_checks2();
     init_versions();
     init_util3();
     init_regexes();
@@ -31028,7 +38138,7 @@ var init_schemas2 = __esm({
 });
 
 // ../node_modules/zod/v4/mini/checks.js
-var init_checks2 = __esm({
+var init_checks3 = __esm({
   "../node_modules/zod/v4/mini/checks.js"() {
   }
 });
@@ -31051,7 +38161,7 @@ var init_external2 = __esm({
     init_core2();
     init_parse2();
     init_schemas2();
-    init_checks2();
+    init_checks3();
     init_core2();
     init_locales();
     init_iso();
@@ -31240,7 +38350,7 @@ var init_zod_compat = __esm({
 });
 
 // ../node_modules/zod/v4/classic/checks.js
-var init_checks3 = __esm({
+var init_checks4 = __esm({
   "../node_modules/zod/v4/classic/checks.js"() {
     init_core2();
   }
@@ -31256,7 +38366,7 @@ __export(iso_exports2, {
   date: () => date2,
   datetime: () => datetime2,
   duration: () => duration3,
-  time: () => time2
+  time: () => time3
 });
 function datetime2(params) {
   return _isoDateTime(ZodISODateTime, params);
@@ -31264,7 +38374,7 @@ function datetime2(params) {
 function date2(params) {
   return _isoDate(ZodISODate, params);
 }
-function time2(params) {
+function time3(params) {
   return _isoTime(ZodISOTime, params);
 }
 function duration3(params) {
@@ -31395,7 +38505,7 @@ function looseObject(shape, params) {
     ...util_exports.normalizeParams(params)
   });
 }
-function union(options, params) {
+function union2(options, params) {
   return new ZodUnion2({
     type: "union",
     options,
@@ -31546,7 +38656,7 @@ var init_schemas3 = __esm({
   "../node_modules/zod/v4/classic/schemas.js"() {
     init_core2();
     init_core2();
-    init_checks3();
+    init_checks4();
     init_iso2();
     init_parse3();
     ZodType2 = /* @__PURE__ */ $constructor("ZodType", (inst2, def) => {
@@ -31584,7 +38694,7 @@ var init_schemas3 = __esm({
       inst2.nullish = () => optional(nullable(inst2));
       inst2.nonoptional = (params) => nonoptional(inst2, params);
       inst2.array = () => array(inst2);
-      inst2.or = (arg) => union([inst2, arg]);
+      inst2.or = (arg) => union2([inst2, arg]);
       inst2.and = (arg) => intersection(inst2, arg);
       inst2.transform = (tx) => pipe(inst2, transform(tx));
       inst2.default = (def2) => _default(inst2, def2);
@@ -31665,7 +38775,7 @@ var init_schemas3 = __esm({
       inst2.e164 = (params) => inst2.check(_e164(ZodE164, params));
       inst2.datetime = (params) => inst2.check(datetime2(params));
       inst2.date = (params) => inst2.check(date2(params));
-      inst2.time = (params) => inst2.check(time2(params));
+      inst2.time = (params) => inst2.check(time3(params));
       inst2.duration = (params) => inst2.check(duration3(params));
     });
     ZodStringFormat = /* @__PURE__ */ $constructor("ZodStringFormat", (inst2, def) => {
@@ -31800,7 +38910,7 @@ var init_schemas3 = __esm({
       inst2.min = (minLength, params) => inst2.check(_minLength(minLength, params));
       inst2.nonempty = (params) => inst2.check(_minLength(1, params));
       inst2.max = (maxLength, params) => inst2.check(_maxLength(maxLength, params));
-      inst2.length = (len, params) => inst2.check(_length(len, params));
+      inst2.length = (len2, params) => inst2.check(_length(len2, params));
       inst2.unwrap = () => inst2.element;
     });
     ZodObject2 = /* @__PURE__ */ $constructor("ZodObject", (inst2, def) => {
@@ -31986,7 +39096,7 @@ var init_external3 = __esm({
   "../node_modules/zod/v4/classic/external.js"() {
     init_core2();
     init_schemas3();
-    init_checks3();
+    init_checks4();
     init_errors4();
     init_parse3();
     init_compat();
@@ -32027,7 +39137,7 @@ function assertCompleteRequestResourceTemplate(request) {
   void request;
 }
 var LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, RELATED_TASK_META_KEY, JSONRPC_VERSION, AssertObjectSchema, ProgressTokenSchema, CursorSchema, TaskCreationParamsSchema, TaskMetadataSchema, RelatedTaskMetadataSchema, RequestMetaSchema, BaseRequestParamsSchema, TaskAugmentedRequestParamsSchema, isTaskAugmentedRequestParams, RequestSchema, NotificationsParamsSchema, NotificationSchema, ResultSchema, RequestIdSchema, JSONRPCRequestSchema, isJSONRPCRequest, JSONRPCNotificationSchema, isJSONRPCNotification, JSONRPCResultResponseSchema, isJSONRPCResultResponse, ErrorCode, JSONRPCErrorResponseSchema, isJSONRPCErrorResponse, JSONRPCMessageSchema, JSONRPCResponseSchema, EmptyResultSchema, CancelledNotificationParamsSchema, CancelledNotificationSchema, IconSchema, IconsSchema, BaseMetadataSchema, ImplementationSchema, FormElicitationCapabilitySchema, ElicitationCapabilitySchema, ClientTasksCapabilitySchema, ServerTasksCapabilitySchema, ClientCapabilitiesSchema, InitializeRequestParamsSchema, InitializeRequestSchema, ServerCapabilitiesSchema, InitializeResultSchema, InitializedNotificationSchema, PingRequestSchema, ProgressSchema, ProgressNotificationParamsSchema, ProgressNotificationSchema, PaginatedRequestParamsSchema, PaginatedRequestSchema, PaginatedResultSchema, TaskStatusSchema, TaskSchema, CreateTaskResultSchema, TaskStatusNotificationParamsSchema, TaskStatusNotificationSchema, GetTaskRequestSchema, GetTaskResultSchema, GetTaskPayloadRequestSchema, GetTaskPayloadResultSchema, ListTasksRequestSchema, ListTasksResultSchema, CancelTaskRequestSchema, CancelTaskResultSchema, ResourceContentsSchema, TextResourceContentsSchema, Base64Schema, BlobResourceContentsSchema, RoleSchema, AnnotationsSchema, ResourceSchema, ResourceTemplateSchema, ListResourcesRequestSchema, ListResourcesResultSchema, ListResourceTemplatesRequestSchema, ListResourceTemplatesResultSchema, ResourceRequestParamsSchema, ReadResourceRequestParamsSchema, ReadResourceRequestSchema, ReadResourceResultSchema, ResourceListChangedNotificationSchema, SubscribeRequestParamsSchema, SubscribeRequestSchema, UnsubscribeRequestParamsSchema, UnsubscribeRequestSchema, ResourceUpdatedNotificationParamsSchema, ResourceUpdatedNotificationSchema, PromptArgumentSchema, PromptSchema, ListPromptsRequestSchema, ListPromptsResultSchema, GetPromptRequestParamsSchema, GetPromptRequestSchema, TextContentSchema, ImageContentSchema, AudioContentSchema, ToolUseContentSchema, EmbeddedResourceSchema, ResourceLinkSchema, ContentBlockSchema, PromptMessageSchema, GetPromptResultSchema, PromptListChangedNotificationSchema, ToolAnnotationsSchema, ToolExecutionSchema, ToolSchema, ListToolsRequestSchema, ListToolsResultSchema, CallToolResultSchema, CompatibilityCallToolResultSchema, CallToolRequestParamsSchema, CallToolRequestSchema, ToolListChangedNotificationSchema, ListChangedOptionsBaseSchema, LoggingLevelSchema, SetLevelRequestParamsSchema, SetLevelRequestSchema, LoggingMessageNotificationParamsSchema, LoggingMessageNotificationSchema, ModelHintSchema, ModelPreferencesSchema, ToolChoiceSchema, ToolResultContentSchema, SamplingContentSchema, SamplingMessageContentBlockSchema, SamplingMessageSchema, CreateMessageRequestParamsSchema, CreateMessageRequestSchema, CreateMessageResultSchema, CreateMessageResultWithToolsSchema, BooleanSchemaSchema, StringSchemaSchema, NumberSchemaSchema, UntitledSingleSelectEnumSchemaSchema, TitledSingleSelectEnumSchemaSchema, LegacyTitledEnumSchemaSchema, SingleSelectEnumSchemaSchema, UntitledMultiSelectEnumSchemaSchema, TitledMultiSelectEnumSchemaSchema, MultiSelectEnumSchemaSchema, EnumSchemaSchema, PrimitiveSchemaDefinitionSchema, ElicitRequestFormParamsSchema, ElicitRequestURLParamsSchema, ElicitRequestParamsSchema, ElicitRequestSchema, ElicitationCompleteNotificationParamsSchema, ElicitationCompleteNotificationSchema, ElicitResultSchema, ResourceTemplateReferenceSchema, PromptReferenceSchema, CompleteRequestParamsSchema, CompleteRequestSchema, CompleteResultSchema, RootSchema, ListRootsRequestSchema, ListRootsResultSchema, RootsListChangedNotificationSchema, ClientRequestSchema, ClientNotificationSchema, ClientResultSchema, ServerRequestSchema, ServerNotificationSchema, ServerResultSchema, McpError, UrlElicitationRequiredError;
-var init_types6 = __esm({
+var init_types7 = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/types.js"() {
     init_v4();
     LATEST_PROTOCOL_VERSION = "2025-11-25";
@@ -32035,7 +39145,7 @@ var init_types6 = __esm({
     RELATED_TASK_META_KEY = "io.modelcontextprotocol/related-task";
     JSONRPC_VERSION = "2.0";
     AssertObjectSchema = custom2((v) => v !== null && (typeof v === "object" || typeof v === "function"));
-    ProgressTokenSchema = union([string2(), number2().int()]);
+    ProgressTokenSchema = union2([string2(), number2().int()]);
     CursorSchema = string2();
     TaskCreationParamsSchema = looseObject({
       /**
@@ -32103,7 +39213,7 @@ var init_types6 = __esm({
        */
       _meta: RequestMetaSchema.optional()
     });
-    RequestIdSchema = union([string2(), number2().int()]);
+    RequestIdSchema = union2([string2(), number2().int()]);
     JSONRPCRequestSchema = object2({
       jsonrpc: literal(JSONRPC_VERSION),
       id: RequestIdSchema,
@@ -32150,13 +39260,13 @@ var init_types6 = __esm({
       })
     }).strict();
     isJSONRPCErrorResponse = (value) => JSONRPCErrorResponseSchema.safeParse(value).success;
-    JSONRPCMessageSchema = union([
+    JSONRPCMessageSchema = union2([
       JSONRPCRequestSchema,
       JSONRPCNotificationSchema,
       JSONRPCResultResponseSchema,
       JSONRPCErrorResponseSchema
     ]);
-    JSONRPCResponseSchema = union([JSONRPCResultResponseSchema, JSONRPCErrorResponseSchema]);
+    JSONRPCResponseSchema = union2([JSONRPCResultResponseSchema, JSONRPCErrorResponseSchema]);
     EmptyResultSchema = ResultSchema.strict();
     CancelledNotificationParamsSchema = NotificationsParamsSchema.extend({
       /**
@@ -32484,7 +39594,7 @@ var init_types6 = __esm({
        * Time in milliseconds to keep task results available after completion.
        * If null, the task has unlimited lifetime until manually cleaned up.
        */
-      ttl: union([number2(), _null3()]),
+      ttl: union2([number2(), _null3()]),
       /**
        * ISO 8601 timestamp when the task was created.
        */
@@ -32670,7 +39780,7 @@ var init_types6 = __esm({
       params: ReadResourceRequestParamsSchema
     });
     ReadResourceResultSchema = ResultSchema.extend({
-      contents: array(union([TextResourceContentsSchema, BlobResourceContentsSchema]))
+      contents: array(union2([TextResourceContentsSchema, BlobResourceContentsSchema]))
     });
     ResourceListChangedNotificationSchema = NotificationSchema.extend({
       method: literal("notifications/resources/list_changed"),
@@ -32828,7 +39938,7 @@ var init_types6 = __esm({
     });
     EmbeddedResourceSchema = object2({
       type: literal("resource"),
-      resource: union([TextResourceContentsSchema, BlobResourceContentsSchema]),
+      resource: union2([TextResourceContentsSchema, BlobResourceContentsSchema]),
       /**
        * Optional annotations for the client.
        */
@@ -32842,7 +39952,7 @@ var init_types6 = __esm({
     ResourceLinkSchema = ResourceSchema.extend({
       type: literal("resource_link")
     });
-    ContentBlockSchema = union([
+    ContentBlockSchema = union2([
       TextContentSchema,
       ImageContentSchema,
       AudioContentSchema,
@@ -33115,7 +40225,7 @@ var init_types6 = __esm({
     ]);
     SamplingMessageSchema = object2({
       role: RoleSchema,
-      content: union([SamplingMessageContentBlockSchema, array(SamplingMessageContentBlockSchema)]),
+      content: union2([SamplingMessageContentBlockSchema, array(SamplingMessageContentBlockSchema)]),
       /**
        * See [MCP specification](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/47339c03c143bb4ec01a26e721a1b8fe66634ebe/docs/specification/draft/basic/index.mdx#general-fields)
        * for notes on _meta usage.
@@ -33211,7 +40321,7 @@ var init_types6 = __esm({
       /**
        * Response content. May be a single block or array. May include ToolUseContent if stopReason is "toolUse".
        */
-      content: union([SamplingMessageContentBlockSchema, array(SamplingMessageContentBlockSchema)])
+      content: union2([SamplingMessageContentBlockSchema, array(SamplingMessageContentBlockSchema)])
     });
     BooleanSchemaSchema = object2({
       type: literal("boolean"),
@@ -33261,7 +40371,7 @@ var init_types6 = __esm({
       enumNames: array(string2()).optional(),
       default: string2().optional()
     });
-    SingleSelectEnumSchemaSchema = union([UntitledSingleSelectEnumSchemaSchema, TitledSingleSelectEnumSchemaSchema]);
+    SingleSelectEnumSchemaSchema = union2([UntitledSingleSelectEnumSchemaSchema, TitledSingleSelectEnumSchemaSchema]);
     UntitledMultiSelectEnumSchemaSchema = object2({
       type: literal("array"),
       title: string2().optional(),
@@ -33288,9 +40398,9 @@ var init_types6 = __esm({
       }),
       default: array(string2()).optional()
     });
-    MultiSelectEnumSchemaSchema = union([UntitledMultiSelectEnumSchemaSchema, TitledMultiSelectEnumSchemaSchema]);
-    EnumSchemaSchema = union([LegacyTitledEnumSchemaSchema, SingleSelectEnumSchemaSchema, MultiSelectEnumSchemaSchema]);
-    PrimitiveSchemaDefinitionSchema = union([EnumSchemaSchema, BooleanSchemaSchema, StringSchemaSchema, NumberSchemaSchema]);
+    MultiSelectEnumSchemaSchema = union2([UntitledMultiSelectEnumSchemaSchema, TitledMultiSelectEnumSchemaSchema]);
+    EnumSchemaSchema = union2([LegacyTitledEnumSchemaSchema, SingleSelectEnumSchemaSchema, MultiSelectEnumSchemaSchema]);
+    PrimitiveSchemaDefinitionSchema = union2([EnumSchemaSchema, BooleanSchemaSchema, StringSchemaSchema, NumberSchemaSchema]);
     ElicitRequestFormParamsSchema = TaskAugmentedRequestParamsSchema.extend({
       /**
        * The elicitation mode.
@@ -33331,7 +40441,7 @@ var init_types6 = __esm({
        */
       url: string2().url()
     });
-    ElicitRequestParamsSchema = union([ElicitRequestFormParamsSchema, ElicitRequestURLParamsSchema]);
+    ElicitRequestParamsSchema = union2([ElicitRequestFormParamsSchema, ElicitRequestURLParamsSchema]);
     ElicitRequestSchema = RequestSchema.extend({
       method: literal("elicitation/create"),
       params: ElicitRequestParamsSchema
@@ -33360,7 +40470,7 @@ var init_types6 = __esm({
        * Per MCP spec, content is "typically omitted" for decline/cancel actions.
        * We normalize null to undefined for leniency while maintaining type compatibility.
        */
-      content: preprocess((val) => val === null ? void 0 : val, record(string2(), union([string2(), number2(), boolean2(), array(string2())])).optional())
+      content: preprocess((val) => val === null ? void 0 : val, record(string2(), union2([string2(), number2(), boolean2(), array(string2())])).optional())
     });
     ResourceTemplateReferenceSchema = object2({
       type: literal("ref/resource"),
@@ -33377,7 +40487,7 @@ var init_types6 = __esm({
       name: string2()
     });
     CompleteRequestParamsSchema = BaseRequestParamsSchema.extend({
-      ref: union([PromptReferenceSchema, ResourceTemplateReferenceSchema]),
+      ref: union2([PromptReferenceSchema, ResourceTemplateReferenceSchema]),
       /**
        * The argument's information
        */
@@ -33444,7 +40554,7 @@ var init_types6 = __esm({
       method: literal("notifications/roots/list_changed"),
       params: NotificationsParamsSchema.optional()
     });
-    ClientRequestSchema = union([
+    ClientRequestSchema = union2([
       PingRequestSchema,
       InitializeRequestSchema,
       CompleteRequestSchema,
@@ -33463,14 +40573,14 @@ var init_types6 = __esm({
       ListTasksRequestSchema,
       CancelTaskRequestSchema
     ]);
-    ClientNotificationSchema = union([
+    ClientNotificationSchema = union2([
       CancelledNotificationSchema,
       ProgressNotificationSchema,
       InitializedNotificationSchema,
       RootsListChangedNotificationSchema,
       TaskStatusNotificationSchema
     ]);
-    ClientResultSchema = union([
+    ClientResultSchema = union2([
       EmptyResultSchema,
       CreateMessageResultSchema,
       CreateMessageResultWithToolsSchema,
@@ -33480,7 +40590,7 @@ var init_types6 = __esm({
       ListTasksResultSchema,
       CreateTaskResultSchema
     ]);
-    ServerRequestSchema = union([
+    ServerRequestSchema = union2([
       PingRequestSchema,
       CreateMessageRequestSchema,
       ElicitRequestSchema,
@@ -33490,7 +40600,7 @@ var init_types6 = __esm({
       ListTasksRequestSchema,
       CancelTaskRequestSchema
     ]);
-    ServerNotificationSchema = union([
+    ServerNotificationSchema = union2([
       CancelledNotificationSchema,
       ProgressNotificationSchema,
       LoggingMessageNotificationSchema,
@@ -33501,7 +40611,7 @@ var init_types6 = __esm({
       TaskStatusNotificationSchema,
       ElicitationCompleteNotificationSchema
     ]);
-    ServerResultSchema = union([
+    ServerResultSchema = union2([
       EmptyResultSchema,
       InitializeResultSchema,
       CompleteResultSchema,
@@ -33610,11 +40720,11 @@ var init_Refs = __esm({
         flags: { hasReferencedOpenAiAnyType: false },
         currentPath,
         propertyPath: void 0,
-        seen: new Map(Object.entries(_options.definitions).map(([name, def]) => [
+        seen: new Map(Object.entries(_options.definitions).map(([name2, def]) => [
           def._def,
           {
             def: def._def,
-            path: [..._options.basePath, _options.definitionPath, name],
+            path: [..._options.basePath, _options.definitionPath, name2],
             // Resolution of references will be forced even though seen, so it's ok that the schema is undefined here for now.
             jsonSchema: void 0
           }
@@ -35025,17 +42135,17 @@ var init_zodToJsonSchema = __esm({
     init_any();
     zodToJsonSchema = (schema, options) => {
       const refs = getRefs(options);
-      let definitions = typeof options === "object" && options.definitions ? Object.entries(options.definitions).reduce((acc, [name2, schema2]) => ({
+      let definitions = typeof options === "object" && options.definitions ? Object.entries(options.definitions).reduce((acc, [name3, schema2]) => ({
         ...acc,
-        [name2]: parseDef(schema2._def, {
+        [name3]: parseDef(schema2._def, {
           ...refs,
-          currentPath: [...refs.basePath, refs.definitionPath, name2]
+          currentPath: [...refs.basePath, refs.definitionPath, name3]
         }, true) ?? parseAnyDef(refs)
       }), {}) : void 0;
-      const name = typeof options === "string" ? options : options?.nameStrategy === "title" ? void 0 : options?.name;
-      const main2 = parseDef(schema._def, name === void 0 ? refs : {
+      const name2 = typeof options === "string" ? options : options?.nameStrategy === "title" ? void 0 : options?.name;
+      const main2 = parseDef(schema._def, name2 === void 0 ? refs : {
         ...refs,
-        currentPath: [...refs.basePath, refs.definitionPath, name]
+        currentPath: [...refs.basePath, refs.definitionPath, name2]
       }, false) ?? parseAnyDef(refs);
       const title = typeof options === "object" && options.name !== void 0 && options.nameStrategy === "title" ? options.name : void 0;
       if (title !== void 0) {
@@ -35059,29 +42169,29 @@ var init_zodToJsonSchema = __esm({
           };
         }
       }
-      const combined = name === void 0 ? definitions ? {
+      const combined2 = name2 === void 0 ? definitions ? {
         ...main2,
         [refs.definitionPath]: definitions
       } : main2 : {
         $ref: [
           ...refs.$refStrategy === "relative" ? [] : refs.basePath,
           refs.definitionPath,
-          name
+          name2
         ].join("/"),
         [refs.definitionPath]: {
           ...definitions,
-          [name]: main2
+          [name2]: main2
         }
       };
       if (refs.target === "jsonSchema7") {
-        combined.$schema = "http://json-schema.org/draft-07/schema#";
+        combined2.$schema = "http://json-schema.org/draft-07/schema#";
       } else if (refs.target === "jsonSchema2019-09" || refs.target === "openAi") {
-        combined.$schema = "https://json-schema.org/draft/2019-09/schema#";
+        combined2.$schema = "https://json-schema.org/draft/2019-09/schema#";
       }
-      if (refs.target === "openAi" && ("anyOf" in combined || "oneOf" in combined || "allOf" in combined || "type" in combined && Array.isArray(combined.type))) {
+      if (refs.target === "openAi" && ("anyOf" in combined2 || "oneOf" in combined2 || "allOf" in combined2 || "type" in combined2 && Array.isArray(combined2.type))) {
         console.warn("Warning: OpenAI may not support schemas with unions as roots! Try wrapping it in an object property.");
       }
-      return combined;
+      return combined2;
     };
   }
 });
@@ -35204,7 +42314,7 @@ var DEFAULT_REQUEST_TIMEOUT_MSEC, Protocol;
 var init_protocol = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/shared/protocol.js"() {
     init_zod_compat();
-    init_types6();
+    init_types7();
     init_interfaces();
     init_zod_json_schema_compat();
     DEFAULT_REQUEST_TIMEOUT_MSEC = 6e4;
@@ -35728,7 +42838,7 @@ var init_protocol = __esm({
               return;
             }
             const pollInterval = task2.pollInterval ?? this._options?.defaultTaskPollInterval ?? 1e3;
-            await new Promise((resolve2) => setTimeout(resolve2, pollInterval));
+            await new Promise((resolve4) => setTimeout(resolve4, pollInterval));
             options?.signal?.throwIfAborted();
           }
         } catch (error2) {
@@ -35745,7 +42855,7 @@ var init_protocol = __esm({
        */
       request(request, resultSchema, options) {
         const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options ?? {};
-        return new Promise((resolve2, reject) => {
+        return new Promise((resolve4, reject) => {
           const earlyReject = (error2) => {
             reject(error2);
           };
@@ -35823,7 +42933,7 @@ var init_protocol = __esm({
               if (!parseResult.success) {
                 reject(parseResult.error);
               } else {
-                resolve2(parseResult.data);
+                resolve4(parseResult.data);
               }
             } catch (error2) {
               reject(error2);
@@ -36085,12 +43195,12 @@ var init_protocol = __esm({
           }
         } catch {
         }
-        return new Promise((resolve2, reject) => {
+        return new Promise((resolve4, reject) => {
           if (signal.aborted) {
             reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
             return;
           }
-          const timeoutId = setTimeout(resolve2, interval);
+          const timeoutId = setTimeout(resolve4, interval);
           signal.addEventListener("abort", () => {
             clearTimeout(timeoutId);
             reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
@@ -36234,7 +43344,7 @@ var require_code = __commonJS({
     }
     exports._ = _;
     var plus = new _Code("+");
-    function str2(strs, ...args) {
+    function str3(strs, ...args) {
       const expr = [safeStringify(strs[0])];
       let i = 0;
       while (i < args.length) {
@@ -36245,7 +43355,7 @@ var require_code = __commonJS({
       optimize(expr);
       return new _Code(expr);
     }
-    exports.str = str2;
+    exports.str = str3;
     function addCodeArg(code, arg) {
       if (arg instanceof _Code)
         code.push(...arg._items);
@@ -36288,7 +43398,7 @@ var require_code = __commonJS({
       return;
     }
     function strConcat(c1, c2) {
-      return c2.emptyStr() ? c1 : c1.emptyStr() ? c2 : str2`${c1}${c2}`;
+      return c2.emptyStr() ? c1 : c1.emptyStr() ? c2 : str3`${c1}${c2}`;
     }
     exports.strConcat = strConcat;
     function interpolate(x) {
@@ -36328,9 +43438,9 @@ var require_scope = __commonJS({
     exports.ValueScope = exports.ValueScopeName = exports.Scope = exports.varKinds = exports.UsedValueState = void 0;
     var code_1 = require_code();
     var ValueError = class extends Error {
-      constructor(name) {
-        super(`CodeGen: "code" for ${name} not defined`);
-        this.value = name.value;
+      constructor(name2) {
+        super(`CodeGen: "code" for ${name2} not defined`);
+        this.value = name2.value;
       }
     };
     var UsedValueState;
@@ -36397,8 +43507,8 @@ var require_scope = __commonJS({
         var _a;
         if (value.ref === void 0)
           throw new Error("CodeGen: ref must be passed in value");
-        const name = this.toName(nameOrPrefix);
-        const { prefix } = name;
+        const name2 = this.toName(nameOrPrefix);
+        const { prefix } = name2;
         const valueKey = (_a = value.key) !== null && _a !== void 0 ? _a : value.ref;
         let vs = this._values[prefix];
         if (vs) {
@@ -36408,12 +43518,12 @@ var require_scope = __commonJS({
         } else {
           vs = this._values[prefix] = /* @__PURE__ */ new Map();
         }
-        vs.set(valueKey, name);
+        vs.set(valueKey, name2);
         const s2 = this._scope[prefix] || (this._scope[prefix] = []);
         const itemIndex = s2.length;
         s2[itemIndex] = value.ref;
-        name.setValue(value, { property: prefix, itemIndex });
-        return name;
+        name2.setValue(value, { property: prefix, itemIndex });
+        return name2;
       }
       getValue(prefix, keyOrRef) {
         const vs = this._values[prefix];
@@ -36422,17 +43532,17 @@ var require_scope = __commonJS({
         return vs.get(keyOrRef);
       }
       scopeRefs(scopeName, values2 = this._values) {
-        return this._reduceValues(values2, (name) => {
-          if (name.scopePath === void 0)
-            throw new Error(`CodeGen: name "${name}" has no value`);
-          return (0, code_1._)`${scopeName}${name.scopePath}`;
+        return this._reduceValues(values2, (name2) => {
+          if (name2.scopePath === void 0)
+            throw new Error(`CodeGen: name "${name2}" has no value`);
+          return (0, code_1._)`${scopeName}${name2.scopePath}`;
         });
       }
       scopeCode(values2 = this._values, usedValues, getCode) {
-        return this._reduceValues(values2, (name) => {
-          if (name.value === void 0)
-            throw new Error(`CodeGen: name "${name}" has no value`);
-          return name.value.code;
+        return this._reduceValues(values2, (name2) => {
+          if (name2.value === void 0)
+            throw new Error(`CodeGen: name "${name2}" has no value`);
+          return name2.value.code;
         }, usedValues, getCode);
       }
       _reduceValues(values2, valueCode, usedValues = {}, getCode) {
@@ -36442,20 +43552,20 @@ var require_scope = __commonJS({
           if (!vs)
             continue;
           const nameSet = usedValues[prefix] = usedValues[prefix] || /* @__PURE__ */ new Map();
-          vs.forEach((name) => {
-            if (nameSet.has(name))
+          vs.forEach((name2) => {
+            if (nameSet.has(name2))
               return;
-            nameSet.set(name, UsedValueState.Started);
-            let c = valueCode(name);
+            nameSet.set(name2, UsedValueState.Started);
+            let c = valueCode(name2);
             if (c) {
               const def = this.opts.es5 ? exports.varKinds.var : exports.varKinds.const;
-              code = (0, code_1._)`${code}${def} ${name} = ${c};${this.opts._n}`;
-            } else if (c = getCode === null || getCode === void 0 ? void 0 : getCode(name)) {
+              code = (0, code_1._)`${code}${def} ${name2} = ${c};${this.opts._n}`;
+            } else if (c = getCode === null || getCode === void 0 ? void 0 : getCode(name2)) {
               code = (0, code_1._)`${code}${c}${this.opts._n}`;
             } else {
-              throw new ValueError(name);
+              throw new ValueError(name2);
             }
-            nameSet.set(name, UsedValueState.Completed);
+            nameSet.set(name2, UsedValueState.Completed);
           });
         }
         return code;
@@ -36532,10 +43642,10 @@ var require_codegen = __commonJS({
       }
     };
     var Def = class extends Node {
-      constructor(varKind, name, rhs) {
+      constructor(varKind, name2, rhs) {
         super();
         this.varKind = varKind;
-        this.name = name;
+        this.name = name2;
         this.rhs = rhs;
       }
       render({ es5, _n }) {
@@ -36755,17 +43865,17 @@ var require_codegen = __commonJS({
       }
     };
     var ForRange = class extends For {
-      constructor(varKind, name, from, to) {
+      constructor(varKind, name2, from, to) {
         super();
         this.varKind = varKind;
-        this.name = name;
+        this.name = name2;
         this.from = from;
         this.to = to;
       }
       render(opts) {
         const varKind = opts.es5 ? scope_1.varKinds.var : this.varKind;
-        const { name, from, to } = this;
-        return `for(${varKind} ${name}=${from}; ${name}<${to}; ${name}++)` + super.render(opts);
+        const { name: name2, from, to } = this;
+        return `for(${varKind} ${name2}=${from}; ${name2}<${to}; ${name2}++)` + super.render(opts);
       }
       get names() {
         const names = addExprNames(super.names, this.from);
@@ -36773,11 +43883,11 @@ var require_codegen = __commonJS({
       }
     };
     var ForIter = class extends For {
-      constructor(loop, varKind, name, iterable) {
+      constructor(loop, varKind, name2, iterable) {
         super();
         this.loop = loop;
         this.varKind = varKind;
-        this.name = name;
+        this.name = name2;
         this.iterable = iterable;
       }
       render(opts) {
@@ -36794,9 +43904,9 @@ var require_codegen = __commonJS({
       }
     };
     var Func = class extends BlockNode {
-      constructor(name, args, async) {
+      constructor(name2, args, async) {
         super();
-        this.name = name;
+        this.name = name2;
         this.args = args;
         this.async = async;
       }
@@ -36883,10 +43993,10 @@ var require_codegen = __commonJS({
       }
       // reserves unique name in the external scope and assigns value to it
       scopeValue(prefixOrName, value) {
-        const name = this._extScope.value(prefixOrName, value);
-        const vs = this._values[name.prefix] || (this._values[name.prefix] = /* @__PURE__ */ new Set());
-        vs.add(name);
-        return name;
+        const name2 = this._extScope.value(prefixOrName, value);
+        const vs = this._values[name2.prefix] || (this._values[name2.prefix] = /* @__PURE__ */ new Set());
+        vs.add(name2);
+        return name2;
       }
       getScopeValue(prefix, keyOrRef) {
         return this._extScope.getValue(prefix, keyOrRef);
@@ -36900,11 +44010,11 @@ var require_codegen = __commonJS({
         return this._extScope.scopeCode(this._values);
       }
       _def(varKind, nameOrPrefix, rhs, constant) {
-        const name = this._scope.toName(nameOrPrefix);
+        const name2 = this._scope.toName(nameOrPrefix);
         if (rhs !== void 0 && constant)
-          this._constants[name.str] = rhs;
-        this._leafNode(new Def(varKind, name, rhs));
-        return name;
+          this._constants[name2.str] = rhs;
+        this._leafNode(new Def(varKind, name2, rhs));
+        return name2;
       }
       // `const` declaration (`var` in es5 mode)
       const(nameOrPrefix, rhs, _constant) {
@@ -36985,29 +44095,29 @@ var require_codegen = __commonJS({
       }
       // `for` statement for a range of values
       forRange(nameOrPrefix, from, to, forBody, varKind = this.opts.es5 ? scope_1.varKinds.var : scope_1.varKinds.let) {
-        const name = this._scope.toName(nameOrPrefix);
-        return this._for(new ForRange(varKind, name, from, to), () => forBody(name));
+        const name2 = this._scope.toName(nameOrPrefix);
+        return this._for(new ForRange(varKind, name2, from, to), () => forBody(name2));
       }
       // `for-of` statement (in es5 mode replace with a normal for loop)
       forOf(nameOrPrefix, iterable, forBody, varKind = scope_1.varKinds.const) {
-        const name = this._scope.toName(nameOrPrefix);
+        const name2 = this._scope.toName(nameOrPrefix);
         if (this.opts.es5) {
           const arr = iterable instanceof code_1.Name ? iterable : this.var("_arr", iterable);
           return this.forRange("_i", 0, (0, code_1._)`${arr}.length`, (i) => {
-            this.var(name, (0, code_1._)`${arr}[${i}]`);
-            forBody(name);
+            this.var(name2, (0, code_1._)`${arr}[${i}]`);
+            forBody(name2);
           });
         }
-        return this._for(new ForIter("of", varKind, name, iterable), () => forBody(name));
+        return this._for(new ForIter("of", varKind, name2, iterable), () => forBody(name2));
       }
       // `for-in` statement.
       // With option `ownProperties` replaced with a `for-of` loop for object keys
-      forIn(nameOrPrefix, obj, forBody, varKind = this.opts.es5 ? scope_1.varKinds.var : scope_1.varKinds.const) {
+      forIn(nameOrPrefix, obj2, forBody, varKind = this.opts.es5 ? scope_1.varKinds.var : scope_1.varKinds.const) {
         if (this.opts.ownProperties) {
-          return this.forOf(nameOrPrefix, (0, code_1._)`Object.keys(${obj})`, forBody);
+          return this.forOf(nameOrPrefix, (0, code_1._)`Object.keys(${obj2})`, forBody);
         }
-        const name = this._scope.toName(nameOrPrefix);
-        return this._for(new ForIter("in", varKind, name, obj), () => forBody(name));
+        const name2 = this._scope.toName(nameOrPrefix);
+        return this._for(new ForIter("in", varKind, name2, obj2), () => forBody(name2));
       }
       // end `for` loop
       endFor() {
@@ -37061,19 +44171,19 @@ var require_codegen = __commonJS({
       }
       // end the current self-balancing block
       endBlock(nodeCount) {
-        const len = this._blockStarts.pop();
-        if (len === void 0)
+        const len2 = this._blockStarts.pop();
+        if (len2 === void 0)
           throw new Error("CodeGen: not in self-balancing block");
-        const toClose = this._nodes.length - len;
+        const toClose = this._nodes.length - len2;
         if (toClose < 0 || nodeCount !== void 0 && toClose !== nodeCount) {
           throw new Error(`CodeGen: wrong number of nodes: ${toClose} vs ${nodeCount} expected`);
         }
-        this._nodes.length = len;
+        this._nodes.length = len2;
         return this;
       }
       // `function` heading (or definition if funcBody is passed)
-      func(name, args = code_1.nil, async, funcBody) {
-        this._blockNode(new Func(name, args, async));
+      func(name2, args = code_1.nil, async, funcBody) {
+        this._blockNode(new Func(name2, args, async));
         if (funcBody)
           this.code(funcBody).endFunc();
         return this;
@@ -37250,22 +44360,22 @@ var require_util = __commonJS({
       return (0, codegen_1._)`${topSchemaRef}${schemaPath}${(0, codegen_1.getProperty)(keyword)}`;
     }
     exports.schemaRefOrVal = schemaRefOrVal;
-    function unescapeFragment(str2) {
-      return unescapeJsonPointer(decodeURIComponent(str2));
+    function unescapeFragment(str3) {
+      return unescapeJsonPointer(decodeURIComponent(str3));
     }
     exports.unescapeFragment = unescapeFragment;
-    function escapeFragment(str2) {
-      return encodeURIComponent(escapeJsonPointer(str2));
+    function escapeFragment(str3) {
+      return encodeURIComponent(escapeJsonPointer(str3));
     }
     exports.escapeFragment = escapeFragment;
-    function escapeJsonPointer(str2) {
-      if (typeof str2 == "number")
-        return `${str2}`;
-      return str2.replace(/~/g, "~0").replace(/\//g, "~1");
+    function escapeJsonPointer(str3) {
+      if (typeof str3 == "number")
+        return `${str3}`;
+      return str3.replace(/~/g, "~0").replace(/\//g, "~1");
     }
     exports.escapeJsonPointer = escapeJsonPointer;
-    function unescapeJsonPointer(str2) {
-      return str2.replace(/~1/g, "/").replace(/~0/g, "~");
+    function unescapeJsonPointer(str3) {
+      return str3.replace(/~1/g, "/").replace(/~0/g, "~");
     }
     exports.unescapeJsonPointer = unescapeJsonPointer;
     function eachItem(xs, f) {
@@ -37340,11 +44450,11 @@ var require_util = __commonJS({
       return jsPropertySyntax ? (0, codegen_1.getProperty)(dataProp).toString() : "/" + escapeJsonPointer(dataProp);
     }
     exports.getErrorPath = getErrorPath;
-    function checkStrictMode(it, msg, mode = it.opts.strictSchema) {
-      if (!mode)
+    function checkStrictMode(it, msg, mode2 = it.opts.strictSchema) {
+      if (!mode2)
         return;
       msg = `strict mode: ${msg}`;
-      if (mode === true)
+      if (mode2 === true)
         throw new Error(msg);
       it.self.logger.warn(msg);
     }
@@ -37934,8 +45044,8 @@ var require_code2 = __commonJS({
       validateItems(() => gen.break());
       return valid;
       function validateItems(notValid) {
-        const len = gen.const("len", (0, codegen_1._)`${data3}.length`);
-        gen.forRange("i", 0, len, (i) => {
+        const len2 = gen.const("len", (0, codegen_1._)`${data3}.length`);
+        gen.forRange("i", 0, len2, (i) => {
           cxt.subschema({
             keyword,
             dataProp: i,
@@ -38290,8 +45400,8 @@ var require_json_schema_traverse = __commonJS({
         post(schema, jsonPtr, rootSchema, parentJsonPtr, parentKeyword, parentSchema, keyIndex);
       }
     }
-    function escapeJsonPtr(str2) {
-      return str2.replace(/~/g, "~0").replace(/\//g, "~1");
+    function escapeJsonPtr(str3) {
+      return str3.replace(/~/g, "~0").replace(/\//g, "~1");
     }
   }
 });
@@ -38368,8 +45478,8 @@ var require_resolve = __commonJS({
       }
       return count;
     }
-    function getFullPath(resolver, id2 = "", normalize) {
-      if (normalize !== false)
+    function getFullPath(resolver, id2 = "", normalize2) {
+      if (normalize2 !== false)
         id2 = normalizeId(id2);
       const p = resolver.parse(id2);
       return _getFullPath(resolver, p);
@@ -38827,11 +45937,11 @@ var require_validate = __commonJS({
         if (!this.allErrors)
           this.gen.if(cond);
       }
-      setParams(obj, assign) {
+      setParams(obj2, assign) {
         if (assign)
-          Object.assign(this.params, obj);
+          Object.assign(this.params, obj2);
         else
-          this.params = obj;
+          this.params = obj2;
       }
       block$data(valid, codeBlock, $dataValid = codegen_1.nil) {
         this.gen.block(() => {
@@ -39117,7 +46227,7 @@ var require_compile = __commonJS({
       const schOrFunc = root.refs[ref2];
       if (schOrFunc)
         return schOrFunc;
-      let _sch = resolve2.call(this, root, ref2);
+      let _sch = resolve4.call(this, root, ref2);
       if (_sch === void 0) {
         const schema = (_a = root.localRefs) === null || _a === void 0 ? void 0 : _a[ref2];
         const { schemaId } = this.opts;
@@ -39144,7 +46254,7 @@ var require_compile = __commonJS({
     function sameSchemaEnv(s1, s2) {
       return s1.schema === s2.schema && s1.root === s2.root && s1.baseId === s2.baseId;
     }
-    function resolve2(root, ref2) {
+    function resolve4(root, ref2) {
       let sch;
       while (typeof (sch = this.refs[ref2]) == "string")
         ref2 = sch;
@@ -39324,8 +46434,8 @@ var require_utils = __commonJS({
       }
       if (bestLength < 2) return hextets.join(":");
       const head = hextets.slice(0, bestStart).join(":");
-      const tail2 = hextets.slice(bestStart + bestLength).join(":");
-      return head + "::" + tail2;
+      const tail3 = hextets.slice(bestStart + bestLength).join(":");
+      return head + "::" + tail3;
     }
     function normalizeIPv6Address(input) {
       const compression = input.indexOf("::");
@@ -39388,10 +46498,10 @@ var require_utils = __commonJS({
         isIPV6: true
       };
     }
-    function findToken(str2, token5) {
+    function findToken(str3, token5) {
       let ind = 0;
-      for (let i = 0; i < str2.length; i++) {
-        if (str2[i] === token5) ind++;
+      for (let i = 0; i < str3.length; i++) {
+        if (str3[i] === token5) ind++;
       }
       return ind;
     }
@@ -39399,9 +46509,9 @@ var require_utils = __commonJS({
       let input = path;
       const output3 = [];
       let nextSlash = -1;
-      let len = 0;
-      while (len = input.length) {
-        if (len === 1) {
+      let len2 = 0;
+      while (len2 = input.length) {
+        if (len2 === 1) {
           if (input === ".") {
             break;
           } else if (input === "/") {
@@ -39411,7 +46521,7 @@ var require_utils = __commonJS({
             output3.push(input);
             break;
           }
-        } else if (len === 2) {
+        } else if (len2 === 2) {
           if (input[0] === ".") {
             if (input[1] === ".") {
               break;
@@ -39425,7 +46535,7 @@ var require_utils = __commonJS({
               break;
             }
           }
-        } else if (len === 3) {
+        } else if (len2 === 3) {
           if (input === "/..") {
             if (output3.length !== 0) {
               output3.pop();
@@ -39504,8 +46614,8 @@ var require_utils = __commonJS({
     var HOST_DELIMS = { "@": "%40", "/": "%2F", "?": "%3F", "#": "%23", ":": "%3A" };
     var HOST_DELIM_RE = /[@/?#:]/g;
     var HOST_DELIM_NO_COLON_RE = /[@/?#]/g;
-    function reescapeHostDelimiters(host, isIP) {
-      const re = isIP ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
+    function reescapeHostDelimiters(host, isIP5) {
+      const re = isIP5 ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
       re.lastIndex = 0;
       return host.replace(re, (ch) => HOST_DELIMS[ch]);
     }
@@ -39739,12 +46849,12 @@ var require_utils = __commonJS({
         uriTokens.push(host);
       }
       if (typeof component.port === "number" || typeof component.port === "string") {
-        const port = String(component.port);
-        if (!isPort(port)) {
+        const port2 = String(component.port);
+        if (!isPort(port2)) {
           throw new TypeError("URI port is malformed.");
         }
         uriTokens.push(":");
-        uriTokens.push(port);
+        uriTokens.push(port2);
       }
       return uriTokens.length ? uriTokens.join("") : void 0;
     }
@@ -39787,10 +46897,10 @@ var require_schemes = __commonJS({
         "urn:uuid"
       ]
     );
-    function isValidSchemeName(name) {
+    function isValidSchemeName(name2) {
       return supportedSchemeNames.indexOf(
         /** @type {*} */
-        name
+        name2
       ) !== -1;
     }
     function wsIsSecure(wsComponent) {
@@ -39998,7 +47108,7 @@ var require_fast_uri = __commonJS({
       }
       return stringScheme;
     }
-    function normalize(uri, options) {
+    function normalize2(uri, options) {
       if (typeof uri === "string") {
         uri = /** @type {T} */
         normalizeString(uri, options);
@@ -40008,7 +47118,7 @@ var require_fast_uri = __commonJS({
       }
       return uri;
     }
-    function resolve2(baseURI, relativeURI, options) {
+    function resolve4(baseURI, relativeURI, options) {
       const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
       const {
         parsed: baseParsed,
@@ -40202,12 +47312,12 @@ var require_fast_uri = __commonJS({
       const host = matches[4];
       return hasMalformedPercentEncoding(matches[3]) || host !== void 0 && !isIPLiteral(host) && hasMalformedPercentEncoding(host) || hasMalformedPercentEncoding(matches[6]) || hasMalformedPercentEncoding(matches[7]) || hasMalformedPercentEncoding(matches[8]);
     }
-    function canonicalizeHost(parsed, options, schemeHandler, isIP) {
-      if (hasForbiddenDomainHost(parsed, options, schemeHandler, isIP)) {
+    function canonicalizeHost(parsed, options, schemeHandler, isIP5) {
+      if (hasForbiddenDomainHost(parsed, options, schemeHandler, isIP5)) {
         parsed.error = parsed.error || MALFORMED_HOST_ERROR;
         return true;
       }
-      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && nonSimpleDomain(parsed.host)) {
+      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP5 === false && nonSimpleDomain(parsed.host)) {
         let url6;
         try {
           url6 = new URL("http://" + parsed.host);
@@ -40223,9 +47333,9 @@ var require_fast_uri = __commonJS({
       }
       return false;
     }
-    function hasForbiddenDomainHost(parsed, options, schemeHandler, isIP) {
+    function hasForbiddenDomainHost(parsed, options, schemeHandler, isIP5) {
       return Boolean(
-        parsed.host && isIP === false && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && FORBIDDEN_DOMAIN_HOST_CHARACTER.test(parsed.host)
+        parsed.host && isIP5 === false && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && FORBIDDEN_DOMAIN_HOST_CHARACTER.test(parsed.host)
       );
     }
     function isHostOnlyURL(url6) {
@@ -40248,7 +47358,7 @@ var require_fast_uri = __commonJS({
       let malformedHost = false;
       let malformedIPLiteral = false;
       let malformedScheme = false;
-      let isIP = false;
+      let isIP5 = false;
       if (options.reference === "suffix") {
         if (options.scheme) {
           uri = options.scheme + ":" + uri;
@@ -40310,15 +47420,15 @@ var require_fast_uri = __commonJS({
             const bracketedIPLiteral = isIPLiteral(parsed.host);
             const hasIPLiteralBracket = parsed.host.indexOf("[") !== -1 || parsed.host.indexOf("]") !== -1;
             const ipv6result = normalizeIPv6(parsed.host);
-            isIP = ipv6result.isIPV6 || ipv6result.isIPVFuture === true;
+            isIP5 = ipv6result.isIPV6 || ipv6result.isIPVFuture === true;
             malformedIPLiteral = hasIPLiteralBracket && (!bracketedIPLiteral || ipv6result.error === true);
-            parsed.host = isIP ? ipv6result.host : ipv6result.host.toLowerCase();
+            parsed.host = isIP5 ? ipv6result.host : ipv6result.host.toLowerCase();
             if (malformedIPLiteral) {
               parsed.error = parsed.error || MALFORMED_HOST_ERROR;
               malformedAuthorityOrPort = true;
             }
           } else {
-            isIP = true;
+            isIP5 = true;
           }
         }
         if (parsed.scheme === void 0 && parsed.userinfo === void 0 && parsed.host === void 0 && parsed.port === void 0 && parsed.query === void 0 && !parsed.path) {
@@ -40335,14 +47445,14 @@ var require_fast_uri = __commonJS({
         }
         const schemeHandler = getSchemeHandler(options.scheme || parsed.scheme);
         if (!malformedIPLiteral) {
-          malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP);
+          malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP5);
         }
         if (uri.indexOf("%") !== -1 && parsed.host !== void 0 && !malformedIPLiteral) {
-          let host = isIP ? parsed.host : normalizePercentEncoding(parsed.host, true);
-          if (!isIP) {
+          let host = isIP5 ? parsed.host : normalizePercentEncoding(parsed.host, true);
+          if (!isIP5) {
             host = normalizePercentEncoding(host.toLowerCase());
           }
-          parsed.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host, isIP) : host;
+          parsed.host = isIP5 || options.scheme !== "null" ? reescapeHostDelimiters(host, isIP5) : host;
         }
         if (!schemeHandler || schemeHandler && !schemeHandler.skipNormalize) {
           if (parsed.path) {
@@ -40398,8 +47508,8 @@ var require_fast_uri = __commonJS({
     }
     var fastUri = {
       SCHEMES,
-      normalize,
-      resolve: resolve2,
+      normalize: normalize2,
+      resolve: resolve4,
       resolveComponent,
       equal,
       serialize,
@@ -40461,7 +47571,7 @@ var require_core = __commonJS({
     var util_1 = require_util();
     var $dataRefSchema = require_data();
     var uri_1 = require_uri();
-    var defaultRegExp = (str2, flags) => new RegExp(str2, flags);
+    var defaultRegExp = (str3, flags) => new RegExp(str3, flags);
     defaultRegExp.code = "new RegExp";
     var META_IGNORE_OPTIONS = ["removeAdditional", "useDefaults", "coerceTypes"];
     var EXT_SCOPE_NAMES = /* @__PURE__ */ new Set([
@@ -40805,10 +47915,10 @@ var require_core = __commonJS({
         return this;
       }
       // Add format
-      addFormat(name, format) {
+      addFormat(name2, format) {
         if (typeof format == "string")
           format = new RegExp(format);
-        this.formats[name] = format;
+        this.formats[name2] = format;
         return this;
       }
       errorsText(errors = this.errors, { separator = ", ", dataVar = "data" } = {}) {
@@ -40925,10 +48035,10 @@ var require_core = __commonJS({
           this.addSchema(optsSchemas[key4], key4);
     }
     function addInitialFormats() {
-      for (const name in this.opts.formats) {
-        const format = this.opts.formats[name];
+      for (const name2 in this.opts.formats) {
+        const format = this.opts.formats[name2];
         if (format)
-          this.addFormat(name, format);
+          this.addFormat(name2, format);
       }
     }
     function addInitialKeywords(defs) {
@@ -41243,8 +48353,8 @@ var require_multipleOf = __commonJS({
         const { gen, data: data3, schemaCode, it } = cxt;
         const prec = it.opts.multipleOfPrecision;
         const res = gen.let("res");
-        const invalid2 = prec ? (0, codegen_1._)`Math.abs(Math.round(${res}) - ${res}) > 1e-${prec}` : (0, codegen_1._)`${res} !== parseInt(${res})`;
-        cxt.fail$data((0, codegen_1._)`(${schemaCode} === 0 || (${res} = ${data3}/${schemaCode}, ${invalid2}))`);
+        const invalid5 = prec ? (0, codegen_1._)`Math.abs(Math.round(${res}) - ${res}) > 1e-${prec}` : (0, codegen_1._)`${res} !== parseInt(${res})`;
+        cxt.fail$data((0, codegen_1._)`(${schemaCode} === 0 || (${res} = ${data3}/${schemaCode}, ${invalid5}))`);
       }
     };
     exports.default = def;
@@ -41256,16 +48366,16 @@ var require_ucs2length = __commonJS({
   "../node_modules/ajv/dist/runtime/ucs2length.js"(exports) {
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
-    function ucs2length(str2) {
-      const len = str2.length;
+    function ucs2length(str3) {
+      const len2 = str3.length;
       let length = 0;
       let pos = 0;
       let value;
-      while (pos < len) {
+      while (pos < len2) {
         length++;
-        value = str2.charCodeAt(pos++);
-        if (value >= 55296 && value <= 56319 && pos < len) {
-          value = str2.charCodeAt(pos);
+        value = str3.charCodeAt(pos++);
+        if (value >= 55296 && value <= 56319 && pos < len2) {
+          value = str3.charCodeAt(pos);
           if ((value & 64512) === 56320)
             pos++;
         }
@@ -41301,8 +48411,8 @@ var require_limitLength = __commonJS({
       code(cxt) {
         const { keyword, data: data3, schemaCode, it } = cxt;
         const op = keyword === "maxLength" ? codegen_1.operators.GT : codegen_1.operators.LT;
-        const len = it.opts.unicode === false ? (0, codegen_1._)`${data3}.length` : (0, codegen_1._)`${(0, util_1.useFunc)(cxt.gen, ucs2length_1.default)}(${data3})`;
-        cxt.fail$data((0, codegen_1._)`${len} ${op} ${schemaCode}`);
+        const len2 = it.opts.unicode === false ? (0, codegen_1._)`${data3}.length` : (0, codegen_1._)`${(0, util_1.useFunc)(cxt.gen, ucs2length_1.default)}(${data3})`;
+        cxt.fail$data((0, codegen_1._)`${len2} ${op} ${schemaCode}`);
       }
     };
     exports.default = def;
@@ -41689,8 +48799,8 @@ var require_additionalItems = __commonJS({
     var codegen_1 = require_codegen();
     var util_1 = require_util();
     var error2 = {
-      message: ({ params: { len } }) => (0, codegen_1.str)`must NOT have more than ${len} items`,
-      params: ({ params: { len } }) => (0, codegen_1._)`{limit: ${len}}`
+      message: ({ params: { len: len2 } }) => (0, codegen_1.str)`must NOT have more than ${len2} items`,
+      params: ({ params: { len: len2 } }) => (0, codegen_1._)`{limit: ${len2}}`
     };
     var def = {
       keyword: "additionalItems",
@@ -41711,17 +48821,17 @@ var require_additionalItems = __commonJS({
     function validateAdditionalItems(cxt, items) {
       const { gen, schema, data: data3, keyword, it } = cxt;
       it.items = true;
-      const len = gen.const("len", (0, codegen_1._)`${data3}.length`);
+      const len2 = gen.const("len", (0, codegen_1._)`${data3}.length`);
       if (schema === false) {
         cxt.setParams({ len: items.length });
-        cxt.pass((0, codegen_1._)`${len} <= ${items.length}`);
+        cxt.pass((0, codegen_1._)`${len2} <= ${items.length}`);
       } else if (typeof schema == "object" && !(0, util_1.alwaysValidSchema)(it, schema)) {
-        const valid = gen.var("valid", (0, codegen_1._)`${len} <= ${items.length}`);
+        const valid = gen.var("valid", (0, codegen_1._)`${len2} <= ${items.length}`);
         gen.if((0, codegen_1.not)(valid), () => validateItems(valid));
         cxt.ok(valid);
       }
       function validateItems(valid) {
-        gen.forRange("i", items.length, len, (i) => {
+        gen.forRange("i", items.length, len2, (i) => {
           cxt.subschema({ keyword, dataProp: i, dataPropType: util_1.Type.Num }, valid);
           if (!it.allErrors)
             gen.if((0, codegen_1.not)(valid), () => gen.break());
@@ -41764,11 +48874,11 @@ var require_items = __commonJS({
         it.items = util_1.mergeEvaluated.items(gen, schArr.length, it.items);
       }
       const valid = gen.name("valid");
-      const len = gen.const("len", (0, codegen_1._)`${data3}.length`);
+      const len2 = gen.const("len", (0, codegen_1._)`${data3}.length`);
       schArr.forEach((sch, i) => {
         if ((0, util_1.alwaysValidSchema)(it, sch))
           return;
-        gen.if((0, codegen_1._)`${len} > ${i}`, () => cxt.subschema({
+        gen.if((0, codegen_1._)`${len2} > ${i}`, () => cxt.subschema({
           keyword,
           schemaProp: i,
           dataProp: i
@@ -41817,8 +48927,8 @@ var require_items2020 = __commonJS({
     var code_1 = require_code2();
     var additionalItems_1 = require_additionalItems();
     var error2 = {
-      message: ({ params: { len } }) => (0, codegen_1.str)`must NOT have more than ${len} items`,
-      params: ({ params: { len } }) => (0, codegen_1._)`{limit: ${len}}`
+      message: ({ params: { len: len2 } }) => (0, codegen_1.str)`must NOT have more than ${len2} items`,
+      params: ({ params: { len: len2 } }) => (0, codegen_1._)`{limit: ${len2}}`
     };
     var def = {
       keyword: "items",
@@ -41871,7 +48981,7 @@ var require_contains = __commonJS({
         } else {
           min = 1;
         }
-        const len = gen.const("len", (0, codegen_1._)`${data3}.length`);
+        const len2 = gen.const("len", (0, codegen_1._)`${data3}.length`);
         cxt.setParams({ min, max });
         if (max === void 0 && min === 0) {
           (0, util_1.checkStrictMode)(it, `"minContains" == 0 without "maxContains": "contains" keyword ignored`);
@@ -41883,9 +48993,9 @@ var require_contains = __commonJS({
           return;
         }
         if ((0, util_1.alwaysValidSchema)(it, schema)) {
-          let cond = (0, codegen_1._)`${len} >= ${min}`;
+          let cond = (0, codegen_1._)`${len2} >= ${min}`;
           if (max !== void 0)
-            cond = (0, codegen_1._)`${cond} && ${len} <= ${max}`;
+            cond = (0, codegen_1._)`${cond} && ${len2} <= ${max}`;
           cxt.pass(cond);
           return;
         }
@@ -41908,7 +49018,7 @@ var require_contains = __commonJS({
           validateItems(schValid, () => gen.if(schValid, () => checkLimits(count)));
         }
         function validateItems(_valid, block) {
-          gen.forRange("i", 0, len, (i) => {
+          gen.forRange("i", 0, len2, (i) => {
             cxt.subschema({
               keyword: "contains",
               dataProp: i,
@@ -43148,8 +50258,8 @@ var require_formats = __commonJS({
     }
     var DATE = /^(\d\d\d\d)-(\d\d)-(\d\d)$/;
     var DAYS = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    function date3(str2) {
-      const matches = DATE.exec(str2);
+    function date3(str3) {
+      const matches = DATE.exec(str3);
       if (!matches)
         return false;
       const year = +matches[1];
@@ -43168,8 +50278,8 @@ var require_formats = __commonJS({
     }
     var TIME = /^(\d\d):(\d\d):(\d\d(?:\.\d+)?)(z|([+-])(\d\d)(?::?(\d\d))?)?$/i;
     function getTime(strictTimeZone) {
-      return function time3(str2) {
-        const matches = TIME.exec(str2);
+      return function time4(str3) {
+        const matches = TIME.exec(str3);
         if (!matches)
           return false;
         const hr = +matches[1];
@@ -43214,10 +50324,10 @@ var require_formats = __commonJS({
     }
     var DATE_TIME_SEPARATOR = /t|\s/i;
     function getDateTime(strictTimeZone) {
-      const time3 = getTime(strictTimeZone);
-      return function date_time(str2) {
-        const dateTime = str2.split(DATE_TIME_SEPARATOR);
-        return dateTime.length === 2 && date3(dateTime[0]) && time3(dateTime[1]);
+      const time4 = getTime(strictTimeZone);
+      return function date_time(str3) {
+        const dateTime = str3.split(DATE_TIME_SEPARATOR);
+        return dateTime.length === 2 && date3(dateTime[0]) && time4(dateTime[1]);
       };
     }
     function compareDateTime(dt1, dt2) {
@@ -43241,13 +50351,13 @@ var require_formats = __commonJS({
     }
     var NOT_URI_FRAGMENT = /\/|:/;
     var URI = /^(?:[a-z][a-z0-9+\-.]*:)(?:\/?\/(?:(?:[a-z0-9\-._~!$&'()*+,;=:]|%[0-9a-f]{2})*@)?(?:\[(?:(?:(?:(?:[0-9a-f]{1,4}:){6}|::(?:[0-9a-f]{1,4}:){5}|(?:[0-9a-f]{1,4})?::(?:[0-9a-f]{1,4}:){4}|(?:(?:[0-9a-f]{1,4}:){0,1}[0-9a-f]{1,4})?::(?:[0-9a-f]{1,4}:){3}|(?:(?:[0-9a-f]{1,4}:){0,2}[0-9a-f]{1,4})?::(?:[0-9a-f]{1,4}:){2}|(?:(?:[0-9a-f]{1,4}:){0,3}[0-9a-f]{1,4})?::[0-9a-f]{1,4}:|(?:(?:[0-9a-f]{1,4}:){0,4}[0-9a-f]{1,4})?::)(?:[0-9a-f]{1,4}:[0-9a-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?))|(?:(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4})?::[0-9a-f]{1,4}|(?:(?:[0-9a-f]{1,4}:){0,6}[0-9a-f]{1,4})?::)|[Vv][0-9a-f]+\.[a-z0-9\-._~!$&'()*+,;=:]+)\]|(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)|(?:[a-z0-9\-._~!$&'()*+,;=]|%[0-9a-f]{2})*)(?::\d*)?(?:\/(?:[a-z0-9\-._~!$&'()*+,;=:@]|%[0-9a-f]{2})*)*|\/(?:(?:[a-z0-9\-._~!$&'()*+,;=:@]|%[0-9a-f]{2})+(?:\/(?:[a-z0-9\-._~!$&'()*+,;=:@]|%[0-9a-f]{2})*)*)?|(?:[a-z0-9\-._~!$&'()*+,;=:@]|%[0-9a-f]{2})+(?:\/(?:[a-z0-9\-._~!$&'()*+,;=:@]|%[0-9a-f]{2})*)*)(?:\?(?:[a-z0-9\-._~!$&'()*+,;=:@/?]|%[0-9a-f]{2})*)?(?:#(?:[a-z0-9\-._~!$&'()*+,;=:@/?]|%[0-9a-f]{2})*)?$/i;
-    function uri(str2) {
-      return NOT_URI_FRAGMENT.test(str2) && URI.test(str2);
+    function uri(str3) {
+      return NOT_URI_FRAGMENT.test(str3) && URI.test(str3);
     }
     var BYTE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/gm;
-    function byte(str2) {
+    function byte(str3) {
       BYTE.lastIndex = 0;
-      return BYTE.test(str2);
+      return BYTE.test(str3);
     }
     var MIN_INT32 = -(2 ** 31);
     var MAX_INT32 = 2 ** 31 - 1;
@@ -43261,11 +50371,11 @@ var require_formats = __commonJS({
       return true;
     }
     var Z_ANCHOR = /[^\\]\\Z/;
-    function regex(str2) {
-      if (Z_ANCHOR.test(str2))
+    function regex(str3) {
+      if (Z_ANCHOR.test(str3))
         return false;
       try {
-        new RegExp(str2);
+        new RegExp(str3);
         return true;
       } catch (e) {
         return false;
@@ -43362,24 +50472,24 @@ var require_dist = __commonJS({
         return ajv;
       }
       const [formats, exportName] = opts.mode === "fast" ? [formats_1.fastFormats, fastName] : [formats_1.fullFormats, fullName];
-      const list = opts.formats || formats_1.formatNames;
-      addFormats(ajv, list, formats, exportName);
+      const list2 = opts.formats || formats_1.formatNames;
+      addFormats(ajv, list2, formats, exportName);
       if (opts.keywords)
         (0, limit_1.default)(ajv);
       return ajv;
     };
-    formatsPlugin.get = (name, mode = "full") => {
-      const formats = mode === "fast" ? formats_1.fastFormats : formats_1.fullFormats;
-      const f = formats[name];
+    formatsPlugin.get = (name2, mode2 = "full") => {
+      const formats = mode2 === "fast" ? formats_1.fastFormats : formats_1.fullFormats;
+      const f = formats[name2];
       if (!f)
-        throw new Error(`Unknown format "${name}"`);
+        throw new Error(`Unknown format "${name2}"`);
       return f;
     };
-    function addFormats(ajv, list, fs, exportName) {
+    function addFormats(ajv, list2, fs, exportName) {
       var _a;
       var _b;
       (_a = (_b = ajv.opts.code).formats) !== null && _a !== void 0 ? _a : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
-      for (const f of list)
+      for (const f of list2)
         ajv.addFormat(f, fs[f]);
     }
     module.exports = exports = formatsPlugin;
@@ -43465,7 +50575,7 @@ var init_ajv_provider = __esm({
 var ExperimentalServerTasks;
 var init_server2 = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/server.js"() {
-    init_types6();
+    init_types7();
     ExperimentalServerTasks = class {
       constructor(_server) {
         this._server = _server;
@@ -43607,8 +50717,8 @@ var init_server2 = __esm({
        */
       elicitInputStream(params, options) {
         const clientCapabilities = this._server.getClientCapabilities();
-        const mode = params.mode ?? "form";
-        switch (mode) {
+        const mode2 = params.mode ?? "form";
+        switch (mode2) {
           case "url": {
             if (!clientCapabilities?.elicitation?.url) {
               throw new Error("Client does not support url elicitation.");
@@ -43622,7 +50732,7 @@ var init_server2 = __esm({
             break;
           }
         }
-        const normalizedParams = mode === "form" && params.mode === void 0 ? { ...params, mode: "form" } : params;
+        const normalizedParams = mode2 === "form" && params.mode === void 0 ? { ...params, mode: "form" } : params;
         return this.requestStream({
           method: "elicitation/create",
           params: normalizedParams
@@ -43724,7 +50834,7 @@ var Server;
 var init_server3 = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/server/index.js"() {
     init_protocol();
-    init_types6();
+    init_types7();
     init_ajv_provider();
     init_zod_compat();
     init_server2();
@@ -44011,8 +51121,8 @@ var init_server3 = __esm({
        * @returns The result of the elicitation request.
        */
       async elicitInput(params, options) {
-        const mode = params.mode ?? "form";
-        switch (mode) {
+        const mode2 = params.mode ?? "form";
+        switch (mode2) {
           case "url": {
             if (!this._clientCapabilities?.elicitation?.url) {
               throw new Error("Client does not support url elicitation.");
@@ -44126,34 +51236,34 @@ var init_uriTemplate = __esm({
 });
 
 // ../node_modules/@modelcontextprotocol/sdk/dist/esm/shared/toolNameValidation.js
-function validateToolName(name) {
+function validateToolName(name2) {
   const warnings = [];
-  if (name.length === 0) {
+  if (name2.length === 0) {
     return {
       isValid: false,
       warnings: ["Tool name cannot be empty"]
     };
   }
-  if (name.length > 128) {
+  if (name2.length > 128) {
     return {
       isValid: false,
-      warnings: [`Tool name exceeds maximum length of 128 characters (current: ${name.length})`]
+      warnings: [`Tool name exceeds maximum length of 128 characters (current: ${name2.length})`]
     };
   }
-  if (name.includes(" ")) {
+  if (name2.includes(" ")) {
     warnings.push("Tool name contains spaces, which may cause parsing issues");
   }
-  if (name.includes(",")) {
+  if (name2.includes(",")) {
     warnings.push("Tool name contains commas, which may cause parsing issues");
   }
-  if (name.startsWith("-") || name.endsWith("-")) {
+  if (name2.startsWith("-") || name2.endsWith("-")) {
     warnings.push("Tool name starts or ends with a dash, which may cause parsing issues in some contexts");
   }
-  if (name.startsWith(".") || name.endsWith(".")) {
+  if (name2.startsWith(".") || name2.endsWith(".")) {
     warnings.push("Tool name starts or ends with a dot, which may cause parsing issues in some contexts");
   }
-  if (!TOOL_NAME_REGEX.test(name)) {
-    const invalidChars = name.split("").filter((char) => !/[A-Za-z0-9._-]/.test(char)).filter((char, index, arr) => arr.indexOf(char) === index);
+  if (!TOOL_NAME_REGEX.test(name2)) {
+    const invalidChars = name2.split("").filter((char) => !/[A-Za-z0-9._-]/.test(char)).filter((char, index, arr) => arr.indexOf(char) === index);
     warnings.push(`Tool name contains invalid characters: ${invalidChars.map((c) => `"${c}"`).join(", ")}`, "Allowed characters are: A-Z, a-z, 0-9, underscore (_), dash (-), and dot (.)");
     return {
       isValid: false,
@@ -44165,9 +51275,9 @@ function validateToolName(name) {
     warnings
   };
 }
-function issueToolNameWarning(name, warnings) {
+function issueToolNameWarning(name2, warnings) {
   if (warnings.length > 0) {
-    console.warn(`Tool name validation warning for "${name}":`);
+    console.warn(`Tool name validation warning for "${name2}":`);
     for (const warning of warnings) {
       console.warn(`  - ${warning}`);
     }
@@ -44176,9 +51286,9 @@ function issueToolNameWarning(name, warnings) {
     console.warn("See SEP: Specify Format for Tool Names (https://github.com/modelcontextprotocol/modelcontextprotocol/issues/986) for more details.");
   }
 }
-function validateAndWarnToolName(name) {
-  const result = validateToolName(name);
-  issueToolNameWarning(name, result.warnings);
+function validateAndWarnToolName(name2) {
+  const result = validateToolName(name2);
+  issueToolNameWarning(name2, result.warnings);
   return result.isValid;
 }
 var TOOL_NAME_REGEX;
@@ -44196,13 +51306,13 @@ var init_mcp_server = __esm({
       constructor(_mcpServer) {
         this._mcpServer = _mcpServer;
       }
-      registerToolTask(name, config2, handler) {
+      registerToolTask(name2, config2, handler) {
         const execution = { taskSupport: "required", ...config2.execution };
         if (execution.taskSupport === "forbidden") {
-          throw new Error(`Cannot register task-based tool '${name}' with taskSupport 'forbidden'. Use registerTool() instead.`);
+          throw new Error(`Cannot register task-based tool '${name2}' with taskSupport 'forbidden'. Use registerTool() instead.`);
         }
         const mcpServerInternal = this._mcpServer;
-        return mcpServerInternal._createRegisteredTool(name, config2.title, config2.description, config2.inputSchema, config2.outputSchema, config2.annotations, execution, config2._meta, handler);
+        return mcpServerInternal._createRegisteredTool(name2, config2.title, config2.description, config2.inputSchema, config2.outputSchema, config2.annotations, execution, config2._meta, handler);
       }
     };
   }
@@ -44248,20 +51358,20 @@ function resolveMaxToolInputElements(value) {
 function isZodTypeLike(value) {
   return value !== null && typeof value === "object" && "parse" in value && typeof value.parse === "function" && "safeParse" in value && typeof value.safeParse === "function";
 }
-function isZodSchemaInstance(obj) {
-  return "_def" in obj || "_zod" in obj || isZodTypeLike(obj);
+function isZodSchemaInstance(obj2) {
+  return "_def" in obj2 || "_zod" in obj2 || isZodTypeLike(obj2);
 }
-function isZodRawShapeCompat(obj) {
-  if (typeof obj !== "object" || obj === null) {
+function isZodRawShapeCompat(obj2) {
+  if (typeof obj2 !== "object" || obj2 === null) {
     return false;
   }
-  if (isZodSchemaInstance(obj)) {
+  if (isZodSchemaInstance(obj2)) {
     return false;
   }
-  if (Object.keys(obj).length === 0) {
+  if (Object.keys(obj2).length === 0) {
     return true;
   }
-  return Object.values(obj).some(isZodTypeLike);
+  return Object.values(obj2).some(isZodTypeLike);
 }
 function getZodSchemaObject(schema) {
   if (!schema) {
@@ -44279,11 +51389,11 @@ function promptArgumentsFromSchema(schema) {
   const shape = getObjectShape(schema);
   if (!shape)
     return [];
-  return Object.entries(shape).map(([name, field2]) => {
+  return Object.entries(shape).map(([name2, field2]) => {
     const description = getSchemaDescription(field2);
     const isOptional = isSchemaOptional(field2);
     return {
-      name,
+      name: name2,
       description,
       required: !isOptional
     };
@@ -44316,7 +51426,7 @@ var init_mcp = __esm({
     init_server3();
     init_zod_compat();
     init_zod_json_schema_compat();
-    init_types6();
+    init_types7();
     init_completable();
     init_uriTemplate();
     init_toolNameValidation();
@@ -44385,14 +51495,14 @@ var init_mcp = __esm({
           }
         });
         this.server.setRequestHandler(ListToolsRequestSchema, () => ({
-          tools: Object.entries(this._registeredTools).filter(([, tool2]) => tool2.enabled).map(([name, tool2]) => {
+          tools: Object.entries(this._registeredTools).filter(([, tool2]) => tool2.enabled).map(([name2, tool2]) => {
             const toolDefinition = {
-              name,
+              name: name2,
               title: tool2.title,
               description: tool2.description,
               inputSchema: (() => {
-                const obj = normalizeObjectSchema(tool2.inputSchema);
-                return obj ? toJsonSchemaCompat(obj, {
+                const obj2 = normalizeObjectSchema(tool2.inputSchema);
+                return obj2 ? toJsonSchemaCompat(obj2, {
                   strictUnions: true,
                   pipeStrategy: "input"
                 }) : EMPTY_OBJECT_JSON_SCHEMA;
@@ -44402,9 +51512,9 @@ var init_mcp = __esm({
               _meta: tool2._meta
             };
             if (tool2.outputSchema) {
-              const obj = normalizeObjectSchema(tool2.outputSchema);
-              if (obj) {
-                toolDefinition.outputSchema = toJsonSchemaCompat(obj, {
+              const obj2 = normalizeObjectSchema(tool2.outputSchema);
+              if (obj2) {
+                toolDefinition.outputSchema = toJsonSchemaCompat(obj2, {
                   strictUnions: true,
                   pipeStrategy: "output"
                 });
@@ -44558,7 +51668,7 @@ var init_mcp = __esm({
         let task = createTaskResult.task;
         const pollInterval = task.pollInterval ?? 5e3;
         while (task.status !== "completed" && task.status !== "failed" && task.status !== "cancelled") {
-          await new Promise((resolve2) => setTimeout(resolve2, pollInterval));
+          await new Promise((resolve4) => setTimeout(resolve4, pollInterval));
           const updatedTask = await extra.taskStore.getTask(taskId);
           if (!updatedTask) {
             throw new McpError(ErrorCode.InternalError, `Task ${taskId} not found during polling`);
@@ -44662,8 +51772,8 @@ var init_mcp = __esm({
           return { resources: [...resources, ...templateResources] };
         });
         this.server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => {
-          const resourceTemplates = Object.entries(this._registeredResourceTemplates).map(([name, template]) => ({
-            name,
+          const resourceTemplates = Object.entries(this._registeredResourceTemplates).map(([name2, template]) => ({
+            name: name2,
             uriTemplate: template.resourceTemplate.uriTemplate.toString(),
             ...template.metadata
           }));
@@ -44700,9 +51810,9 @@ var init_mcp = __esm({
           }
         });
         this.server.setRequestHandler(ListPromptsRequestSchema, () => ({
-          prompts: Object.entries(this._registeredPrompts).filter(([, prompt]) => prompt.enabled).map(([name, prompt]) => {
+          prompts: Object.entries(this._registeredPrompts).filter(([, prompt]) => prompt.enabled).map(([name2, prompt]) => {
             return {
-              name,
+              name: name2,
               title: prompt.title,
               description: prompt.description,
               arguments: prompt.argsSchema ? promptArgumentsFromSchema(prompt.argsSchema) : void 0
@@ -44735,7 +51845,7 @@ var init_mcp = __esm({
         });
         this._promptHandlersInitialized = true;
       }
-      resource(name, uriOrTemplate, ...rest) {
+      resource(name2, uriOrTemplate, ...rest) {
         let metadata3;
         if (typeof rest[0] === "object") {
           metadata3 = rest.shift();
@@ -44745,42 +51855,42 @@ var init_mcp = __esm({
           if (this._registeredResources[uriOrTemplate]) {
             throw new Error(`Resource ${uriOrTemplate} is already registered`);
           }
-          const registeredResource = this._createRegisteredResource(name, void 0, uriOrTemplate, metadata3, readCallback);
+          const registeredResource = this._createRegisteredResource(name2, void 0, uriOrTemplate, metadata3, readCallback);
           this.setResourceRequestHandlers();
           this.sendResourceListChanged();
           return registeredResource;
         } else {
-          if (this._registeredResourceTemplates[name]) {
-            throw new Error(`Resource template ${name} is already registered`);
+          if (this._registeredResourceTemplates[name2]) {
+            throw new Error(`Resource template ${name2} is already registered`);
           }
-          const registeredResourceTemplate = this._createRegisteredResourceTemplate(name, void 0, uriOrTemplate, metadata3, readCallback);
+          const registeredResourceTemplate = this._createRegisteredResourceTemplate(name2, void 0, uriOrTemplate, metadata3, readCallback);
           this.setResourceRequestHandlers();
           this.sendResourceListChanged();
           return registeredResourceTemplate;
         }
       }
-      registerResource(name, uriOrTemplate, config2, readCallback) {
+      registerResource(name2, uriOrTemplate, config2, readCallback) {
         if (typeof uriOrTemplate === "string") {
           if (this._registeredResources[uriOrTemplate]) {
             throw new Error(`Resource ${uriOrTemplate} is already registered`);
           }
-          const registeredResource = this._createRegisteredResource(name, config2.title, uriOrTemplate, config2, readCallback);
+          const registeredResource = this._createRegisteredResource(name2, config2.title, uriOrTemplate, config2, readCallback);
           this.setResourceRequestHandlers();
           this.sendResourceListChanged();
           return registeredResource;
         } else {
-          if (this._registeredResourceTemplates[name]) {
-            throw new Error(`Resource template ${name} is already registered`);
+          if (this._registeredResourceTemplates[name2]) {
+            throw new Error(`Resource template ${name2} is already registered`);
           }
-          const registeredResourceTemplate = this._createRegisteredResourceTemplate(name, config2.title, uriOrTemplate, config2, readCallback);
+          const registeredResourceTemplate = this._createRegisteredResourceTemplate(name2, config2.title, uriOrTemplate, config2, readCallback);
           this.setResourceRequestHandlers();
           this.sendResourceListChanged();
           return registeredResourceTemplate;
         }
       }
-      _createRegisteredResource(name, title, uri, metadata3, readCallback) {
+      _createRegisteredResource(name2, title, uri, metadata3, readCallback) {
         const registeredResource = {
-          name,
+          name: name2,
           title,
           metadata: metadata3,
           readCallback,
@@ -44810,7 +51920,7 @@ var init_mcp = __esm({
         this._registeredResources[uri] = registeredResource;
         return registeredResource;
       }
-      _createRegisteredResourceTemplate(name, title, template, metadata3, readCallback) {
+      _createRegisteredResourceTemplate(name2, title, template, metadata3, readCallback) {
         const registeredResourceTemplate = {
           resourceTemplate: template,
           title,
@@ -44821,8 +51931,8 @@ var init_mcp = __esm({
           enable: () => registeredResourceTemplate.update({ enabled: true }),
           remove: () => registeredResourceTemplate.update({ name: null }),
           update: (updates) => {
-            if (typeof updates.name !== "undefined" && updates.name !== name) {
-              delete this._registeredResourceTemplates[name];
+            if (typeof updates.name !== "undefined" && updates.name !== name2) {
+              delete this._registeredResourceTemplates[name2];
               if (updates.name)
                 this._registeredResourceTemplates[updates.name] = registeredResourceTemplate;
             }
@@ -44839,7 +51949,7 @@ var init_mcp = __esm({
             this.sendResourceListChanged();
           }
         };
-        this._registeredResourceTemplates[name] = registeredResourceTemplate;
+        this._registeredResourceTemplates[name2] = registeredResourceTemplate;
         const variableNames = template.uriTemplate.variableNames;
         const hasCompleter = Array.isArray(variableNames) && variableNames.some((v) => !!template.completeCallback(v));
         if (hasCompleter) {
@@ -44847,7 +51957,7 @@ var init_mcp = __esm({
         }
         return registeredResourceTemplate;
       }
-      _createRegisteredPrompt(name, title, description, argsSchema, callback) {
+      _createRegisteredPrompt(name2, title, description, argsSchema, callback) {
         const registeredPrompt = {
           title,
           description,
@@ -44858,8 +51968,8 @@ var init_mcp = __esm({
           enable: () => registeredPrompt.update({ enabled: true }),
           remove: () => registeredPrompt.update({ name: null }),
           update: (updates) => {
-            if (typeof updates.name !== "undefined" && updates.name !== name) {
-              delete this._registeredPrompts[name];
+            if (typeof updates.name !== "undefined" && updates.name !== name2) {
+              delete this._registeredPrompts[name2];
               if (updates.name)
                 this._registeredPrompts[updates.name] = registeredPrompt;
             }
@@ -44876,7 +51986,7 @@ var init_mcp = __esm({
             this.sendPromptListChanged();
           }
         };
-        this._registeredPrompts[name] = registeredPrompt;
+        this._registeredPrompts[name2] = registeredPrompt;
         if (argsSchema) {
           const hasCompletable = Object.values(argsSchema).some((field2) => {
             const inner = field2 instanceof ZodOptional ? field2._def?.innerType : field2;
@@ -44888,8 +51998,8 @@ var init_mcp = __esm({
         }
         return registeredPrompt;
       }
-      _createRegisteredTool(name, title, description, inputSchema, outputSchema, annotations, execution, _meta, handler) {
-        validateAndWarnToolName(name);
+      _createRegisteredTool(name2, title, description, inputSchema, outputSchema, annotations, execution, _meta, handler) {
+        validateAndWarnToolName(name2);
         const registeredTool = {
           title,
           description,
@@ -44904,11 +52014,11 @@ var init_mcp = __esm({
           enable: () => registeredTool.update({ enabled: true }),
           remove: () => registeredTool.update({ name: null }),
           update: (updates) => {
-            if (typeof updates.name !== "undefined" && updates.name !== name) {
+            if (typeof updates.name !== "undefined" && updates.name !== name2) {
               if (typeof updates.name === "string") {
                 validateAndWarnToolName(updates.name);
               }
-              delete this._registeredTools[name];
+              delete this._registeredTools[name2];
               if (updates.name)
                 this._registeredTools[updates.name] = registeredTool;
             }
@@ -44931,7 +52041,7 @@ var init_mcp = __esm({
             this.sendToolListChanged();
           }
         };
-        this._registeredTools[name] = registeredTool;
+        this._registeredTools[name2] = registeredTool;
         this.setToolRequestHandlers();
         this.sendToolListChanged();
         return registeredTool;
@@ -44939,9 +52049,9 @@ var init_mcp = __esm({
       /**
        * tool() implementation. Parses arguments passed to overrides defined above.
        */
-      tool(name, ...rest) {
-        if (this._registeredTools[name]) {
-          throw new Error(`Tool ${name} is already registered`);
+      tool(name2, ...rest) {
+        if (this._registeredTools[name2]) {
+          throw new Error(`Tool ${name2} is already registered`);
         }
         let description;
         let inputSchema;
@@ -44959,27 +52069,27 @@ var init_mcp = __esm({
             }
           } else if (typeof firstArg === "object" && firstArg !== null) {
             if (Object.values(firstArg).some((v) => typeof v === "object" && v !== null)) {
-              throw new Error(`Tool ${name} expected a Zod schema or ToolAnnotations, but received an unrecognized object`);
+              throw new Error(`Tool ${name2} expected a Zod schema or ToolAnnotations, but received an unrecognized object`);
             }
             annotations = rest.shift();
           }
         }
         const callback = rest[0];
-        return this._createRegisteredTool(name, void 0, description, inputSchema, outputSchema, annotations, { taskSupport: "forbidden" }, void 0, callback);
+        return this._createRegisteredTool(name2, void 0, description, inputSchema, outputSchema, annotations, { taskSupport: "forbidden" }, void 0, callback);
       }
       /**
        * Registers a tool with a config object and callback.
        */
-      registerTool(name, config2, cb) {
-        if (this._registeredTools[name]) {
-          throw new Error(`Tool ${name} is already registered`);
+      registerTool(name2, config2, cb) {
+        if (this._registeredTools[name2]) {
+          throw new Error(`Tool ${name2} is already registered`);
         }
         const { title, description, inputSchema, outputSchema, annotations, _meta } = config2;
-        return this._createRegisteredTool(name, title, description, inputSchema, outputSchema, annotations, { taskSupport: "forbidden" }, _meta, cb);
+        return this._createRegisteredTool(name2, title, description, inputSchema, outputSchema, annotations, { taskSupport: "forbidden" }, _meta, cb);
       }
-      prompt(name, ...rest) {
-        if (this._registeredPrompts[name]) {
-          throw new Error(`Prompt ${name} is already registered`);
+      prompt(name2, ...rest) {
+        if (this._registeredPrompts[name2]) {
+          throw new Error(`Prompt ${name2} is already registered`);
         }
         let description;
         if (typeof rest[0] === "string") {
@@ -44990,7 +52100,7 @@ var init_mcp = __esm({
           argsSchema = rest.shift();
         }
         const cb = rest[0];
-        const registeredPrompt = this._createRegisteredPrompt(name, void 0, description, argsSchema, cb);
+        const registeredPrompt = this._createRegisteredPrompt(name2, void 0, description, argsSchema, cb);
         this.setPromptRequestHandlers();
         this.sendPromptListChanged();
         return registeredPrompt;
@@ -44998,12 +52108,12 @@ var init_mcp = __esm({
       /**
        * Registers a prompt with a config object and callback.
        */
-      registerPrompt(name, config2, cb) {
-        if (this._registeredPrompts[name]) {
-          throw new Error(`Prompt ${name} is already registered`);
+      registerPrompt(name2, config2, cb) {
+        if (this._registeredPrompts[name2]) {
+          throw new Error(`Prompt ${name2} is already registered`);
         }
         const { title, description, argsSchema } = config2;
-        const registeredPrompt = this._createRegisteredPrompt(name, title, description, argsSchema, cb);
+        const registeredPrompt = this._createRegisteredPrompt(name2, title, description, argsSchema, cb);
         this.setPromptRequestHandlers();
         this.sendPromptListChanged();
         return registeredPrompt;
@@ -45073,7 +52183,7 @@ function serializeMessage(message) {
 var STDIO_DEFAULT_MAX_BUFFER_SIZE, ReadBuffer;
 var init_stdio = __esm({
   "../node_modules/@modelcontextprotocol/sdk/dist/esm/shared/stdio.js"() {
-    init_types6();
+    init_types7();
     STDIO_DEFAULT_MAX_BUFFER_SIZE = 10 * 1024 * 1024;
     ReadBuffer = class {
       constructor(options) {
@@ -45171,12 +52281,12 @@ var init_stdio2 = __esm({
         this.onclose?.();
       }
       send(message) {
-        return new Promise((resolve2) => {
+        return new Promise((resolve4) => {
           const json3 = serializeMessage(message);
           if (this._stdout.write(json3)) {
-            resolve2();
+            resolve4();
           } else {
-            this._stdout.once("drain", resolve2);
+            this._stdout.once("drain", resolve4);
           }
         });
       }
@@ -45188,6 +52298,7 @@ var init_stdio2 = __esm({
 var server_exports2 = {};
 __export(server_exports2, {
   createMcpServer: () => createMcpServer,
+  globMatch: () => globMatch,
   serveMcpStdio: () => serveMcpStdio
 });
 async function guarded2(fn) {
@@ -45224,9 +52335,9 @@ async function conflictOrFailure(jobs, id2, raw) {
 }
 async function follow(jobs, go, wait, known) {
   let done;
-  const first = new Promise((resolve2, reject) => {
-    done = go({ onClaimed: (job2) => resolve2({ claimed: job2 }) });
-    done.then((job2) => resolve2({ ended: job2 }), reject);
+  const first = new Promise((resolve4, reject) => {
+    done = go({ onClaimed: (job2) => resolve4({ claimed: job2 }) });
+    done.then((job2) => resolve4({ ended: job2 }), reject);
   });
   let started;
   try {
@@ -45250,6 +52361,46 @@ async function follow(jobs, go, wait, known) {
   done.catch((raw) => console.error(`[sbr] job ${id2}: ${classify(raw).message}`));
   const now = await jobs.get(id2) ?? started.claimed;
   return text4({ ...jobSummary(now), note: `Still running after ${wait} s; it goes on in the background. Poll job_status with id ${id2}.` });
+}
+function globMatch(glob, name2) {
+  const re = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${re}$`).test(name2);
+}
+function checkMayUse(router2, ref2) {
+  if (ref2 === void 0) return;
+  const cfg = router2.config.environments;
+  if (ref2 === "") {
+    if (cfg.default) throw new SandboxRouterError("invalid", `this router makes every box from environment ${cfg.default}; an MCP client can't opt out of it (only a person can, in the router's config)`);
+    return;
+  }
+  const name2 = ref2.split("@", 1)[0];
+  if (!cfg.mcp.mayUse.some((g) => globMatch(g, name2))) {
+    throw new SandboxRouterError("invalid", `environment ${name2} isn't one an MCP client may use here (environments.mcp.mayUse: ${cfg.mcp.mayUse.join(", ") || "none"}); a person can allow it in the router's config`);
+  }
+}
+async function checkMayMake(router2, ref2) {
+  checkMayUse(router2, ref2);
+  await checkCallerVersion(router2, ref2);
+}
+function wideningHint(router2, name2) {
+  return router2.config.environments.mcp.mayPropose ? `only a person can widen environment ${name2}: propose the change with propose_environment_change, and a person promotes it` : `only a person can widen environment ${name2} (they edit its definition); ask them`;
+}
+function environmentBrief(v) {
+  const e = v.spec;
+  return {
+    name: v.name,
+    version: v.version,
+    ...e.description ? { description: e.description } : {},
+    network: e.network ?? { mode: "open" },
+    setUp: {
+      repos: (e.repos ?? []).map((r) => ({ url: r.url, path: r.path, ref: r.ref })),
+      files: Object.keys(e.files ?? {}),
+      setupScript: e.setup?.script !== void 0,
+      ready: e.setup?.ready?.command
+    },
+    variables: Object.keys(e.env ?? {}),
+    secrets: Object.keys(e.secrets ?? {})
+  };
 }
 function createMcpServer(router2, opts = {}) {
   const o = typeof opts === "string" ? { version: opts } : opts;
@@ -45282,10 +52433,183 @@ function createMcpServer(router2, opts = {}) {
       inputSchema: sandboxSpec
     },
     (spec2) => guarded2(async () => {
-      const sbx2 = await router2.create(spec2);
-      return { id: sbx2.id, provider: sbx2.provider, route: sbx2.route, sandbox: await sbx2.info() };
+      await checkMayMake(router2, spec2.environment);
+      let sbx2;
+      try {
+        sbx2 = await router2.create(spec2);
+      } catch (raw) {
+        const err = classify(raw);
+        const named = (spec2.environment || router2.config.environments.default)?.split("@", 1)[0];
+        if (err.kind === "invalid" && named && err.message.startsWith(`environment ${named}: `)) throw new SandboxRouterError("invalid", `${err.message} (${wideningHint(router2, named)})`, err.provider, { cause: raw });
+        throw raw;
+      }
+      const made = sbx2.environment && await router2.environments.get(`${sbx2.environment.name}@${sbx2.environment.version}`);
+      return {
+        id: sbx2.id,
+        provider: sbx2.provider,
+        route: sbx2.route,
+        sandbox: await sbx2.info(),
+        ...made ? { environment: { ...environmentBrief(made), start: sbx2.environment.start, enforcement: sbx2.environment.network.enforcement, bringUp: sbx2.environment.bringUp } } : {}
+      };
     })
   );
+  server2.registerTool(
+    "list_environments",
+    {
+      description: "List the named environments you may use: for each, what is set up in a box made from it (repositories, files, a setup script) and what its network allows. Pass a name as `environment` to create_sandbox or run_job's sandbox.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true }
+    },
+    () => guarded2(async () => {
+      const globs = router2.config.environments.mcp.mayUse;
+      const out2 = [];
+      for (const s2 of await router2.environments.list()) {
+        if (!globs.some((g) => globMatch(g, s2.name))) continue;
+        const v = await router2.environments.get(s2.name);
+        if (v) out2.push(environmentBrief(v));
+      }
+      return out2;
+    })
+  );
+  server2.registerTool(
+    "get_environment",
+    {
+      description: "One environment's whole definition (name, or name@version): start image or templates, variables (plain values; secrets as op:// references, never values), brokered secrets, network policy, repositories, files and setup.",
+      inputSchema: { name: external_exports.string().describe("name or name@version") },
+      annotations: { readOnlyHint: true }
+    },
+    ({ name: name2 }) => guarded2(async () => {
+      checkMayUse(router2, name2);
+      const v = await router2.environments.get(name2);
+      if (!v) throw new SandboxRouterError("not_found", `environment ${JSON.stringify(name2)} not found`);
+      return v;
+    })
+  );
+  server2.registerTool(
+    "plan_environment",
+    {
+      description: "Which providers can make a box from an environment, and how (start, network enforcement, setup, repositories, variables), or why each can't; plus the order the router would try them in. Nothing is created.",
+      inputSchema: {
+        name: external_exports.string().describe("name or name@version"),
+        spec: external_exports.object(sandboxSpec).omit({ environment: true }).optional().describe("Request fields to merge over the environment, as create_sandbox would")
+      },
+      annotations: { readOnlyHint: true }
+    },
+    ({ name: name2, spec: spec2 }) => guarded2(async () => {
+      checkMayUse(router2, name2);
+      const r = await router2.environments.plan(name2, spec2 ?? {});
+      return {
+        name: r.name,
+        version: r.version,
+        order: r.route.ordered.map((e) => ({ provider: e.provider, lane: e.lane })),
+        providers: r.providers.map((p) => p.skipped !== void 0 ? { provider: p.provider, skipped: p.skipped } : { provider: p.provider, plan: p.plan })
+      };
+    })
+  );
+  const buildBrief = (b) => ({
+    provider: b.provider,
+    status: b.status,
+    usable: b.usable,
+    ...b.current !== void 0 ? { current: b.current } : {},
+    ...b.why ? { why: b.why } : {},
+    attempts: b.attempts,
+    ...b.ref ? { ref: b.ref } : {},
+    ...b.bytes !== void 0 ? { bytes: b.bytes } : {},
+    ...b.buildMs !== void 0 ? { buildMs: b.buildMs } : {},
+    ...b.lastError ? { lastError: b.lastError } : {},
+    createdAt: b.createdAt,
+    ...b.readyAt ? { readyAt: b.readyAt } : {}
+  });
+  server2.registerTool(
+    "prepare_environment",
+    {
+      description: "Set an environment up once per provider and keep the result (a prepared artifact), so later boxes from it start with setup already done. Queues a build on each provider (default: every provider routing would use that can prepare); builds run in the background, so poll environment_builds. Spends the provider's free tier or credit and its storage like a box would.",
+      inputSchema: {
+        name: external_exports.string().describe("name or name@version"),
+        providers: external_exports.array(external_exports.string()).optional().describe("Only these provider ids"),
+        wait: external_exports.boolean().optional().describe(o.jobs === false ? "Ignored here: builds run in the background" : "Run the builds here and answer once each is ready or failed (can take minutes)")
+      }
+    },
+    ({ name: name2, providers, wait }) => guarded2(async () => {
+      checkMayUse(router2, name2);
+      const r = await router2.environments.prepare(name2, { ...providers ? { providers } : {}, wait: wait === true && o.jobs !== false });
+      return { name: r.name, version: r.version, builds: r.builds.map(buildBrief), skipped: r.skipped };
+    })
+  );
+  server2.registerTool(
+    "environment_builds",
+    {
+      description: "An environment's prepared builds per provider: queued, building, ready (a create there starts from it, setup done), stale, retrying, failed (with why) or retired.",
+      inputSchema: { name: external_exports.string().describe("name or name@version") },
+      annotations: { readOnlyHint: true }
+    },
+    ({ name: name2 }) => guarded2(async () => {
+      checkMayUse(router2, name2);
+      return (await router2.environments.builds(name2)).map(buildBrief);
+    })
+  );
+  server2.registerTool(
+    "switch_sandbox_network",
+    {
+      description: "Narrow a running sandbox's network: switch it to another environment's network (from list_environments) or to a policy you give, live, on providers that can change a running box's policy. You can only narrow: a switch that would let the box reach anything it can't reach now is refused (only a person can widen it).",
+      inputSchema: {
+        id: external_exports.string().describe("Sandbox id from create_sandbox"),
+        environment: external_exports.string().optional().describe("Take this environment's network (name or name@version)"),
+        network: external_exports.object({
+          mode: external_exports.enum(["none", "limited", "open"]),
+          allow: external_exports.array(external_exports.string()).optional(),
+          presets: external_exports.array(external_exports.string()).optional(),
+          deny: external_exports.array(external_exports.string()).optional(),
+          minEnforcement: external_exports.enum(["provider", "router", "advisory"]).optional(),
+          dns: external_exports.boolean().optional()
+        }).optional().describe("Or this policy: none (no egress), limited (only allow and presets), open")
+      }
+    },
+    ({ id: id2, environment, network }) => guarded2(async () => {
+      if (environment === void 0 === (network === void 0)) throw new SandboxRouterError("invalid", "give environment or network, not both");
+      if (environment !== void 0) await checkMayMake(router2, environment);
+      return router2.switchNetwork(id2, environment !== void 0 ? { environment } : { network }, { mayWiden: false });
+    })
+  );
+  if (router2.config.environments.mcp.mayCheck) {
+    server2.registerTool(
+      "check_environment",
+      {
+        description: "Verify an environment on live boxes: makes a box from it on each provider (default: every provider it routes to), probes from inside that its network allows what it should and blocks the rest (also after root flushes the firewall), and that its variables are there, then kills the boxes. Each row passes, fails or is skipped with why. Creates real boxes.",
+        inputSchema: {
+          name: external_exports.string().describe("name or name@version"),
+          providers: external_exports.array(external_exports.string()).optional().describe("Only these provider ids")
+        }
+      },
+      ({ name: name2, providers }) => guarded2(async () => {
+        checkMayUse(router2, name2);
+        const chosen = o.checkProviders ? await o.checkProviders(name2, providers) : providers;
+        return router2.environments.check(name2, chosen?.length ? { providers: chosen } : {});
+      })
+    );
+  }
+  if (router2.config.environments.mcp.mayPropose && o.proposeTool !== false) {
+    server2.registerTool(
+      "propose_environment_change",
+      {
+        description: "Propose a new definition for an environment (or a new environment): it is saved as a draft that no box can use until a person reviews and promotes it. Give the whole definition (get_environment's spec, changed). Returns what the draft would allow that the current version doesn't. Use it when the work needs a host, secret or tool the environment doesn't give; never retry a blocked request around it.",
+        inputSchema: {
+          name: external_exports.string().describe("The environment's name"),
+          spec: external_exports.record(external_exports.unknown()).describe("The whole definition: scripts and file contents inline, secrets as op:// references only")
+        }
+      },
+      ({ name: name2, spec: spec2 }) => guarded2(async () => {
+        checkMayUse(router2, name2);
+        const current = await router2.environments.get(name2);
+        const draft = await router2.environments.propose(name2, spec2);
+        return {
+          draft: { name: draft.name, hash: draft.hash },
+          widens: widenings(current?.spec, draft.spec),
+          next: `Saved as a draft; no box uses it. A person reviews it and runs: sbr environment promote ${name2}`
+        };
+      })
+    );
+  }
   server2.registerTool(
     "run_command",
     {
@@ -45322,7 +52646,7 @@ function createMcpServer(router2, opts = {}) {
   server2.registerTool(
     "get_url",
     { description: "Public URL for a port inside a sandbox.", inputSchema: { id: external_exports.string(), port: external_exports.number().int().positive() } },
-    ({ id: id2, port }) => guarded2(async () => (await router2.connect(id2)).getUrl(port))
+    ({ id: id2, port: port2 }) => guarded2(async () => (await router2.connect(id2)).getUrl(port2))
   );
   server2.registerTool(
     "set_timeout",
@@ -45379,10 +52703,10 @@ function createMcpServer(router2, opts = {}) {
       })
     );
   }
-  if (o.jobs !== false) registerJobTools(server2, router2.jobs);
+  if (o.jobs !== false) registerJobTools(server2, router2.jobs, (ref2) => checkMayMake(router2, ref2));
   return server2;
 }
-function registerJobTools(server2, jobs) {
+function registerJobTools(server2, jobs, check2) {
   server2.registerTool(
     "run_job",
     {
@@ -45398,7 +52722,14 @@ function registerJobTools(server2, jobs) {
         waitSec
       }
     },
-    ({ waitSec: wait, ...spec2 }) => asAgentCall(() => follow(jobs, (opts) => jobs.run(spec2, opts), wait ?? DEFAULT_WAIT_SEC))
+    ({ waitSec: wait, ...spec2 }) => asAgentCall(async () => {
+      try {
+        await check2?.(spec2.sandbox?.environment);
+      } catch (raw) {
+        return failure(raw);
+      }
+      return follow(jobs, (opts) => jobs.run(spec2, opts), wait ?? DEFAULT_WAIT_SEC);
+    })
   );
   server2.registerTool(
     "list_jobs",
@@ -45463,9 +52794,11 @@ var init_server4 = __esm({
     init_version();
     init_mcp();
     init_zod();
+    init_router();
     init_secrets();
     init_config();
     init_errors2();
+    init_diff();
     text4 = (value) => ({
       content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }]
     });
@@ -45477,6 +52810,9 @@ var init_server4 = __esm({
       "Environment variables. For a secret, pass a 1Password reference (op://vault/item/field, see list_secret_refs) instead of its value: the router resolves it just before the sandbox gets it, and masks it in output"
     );
     sandboxSpec = {
+      environment: external_exports.string().optional().describe(
+        "A named environment from list_environments (name, or name@version). The box comes set up already: its repositories, files and setup script are in place before it is returned, so don't redo them. Its network allows only what the environment says (get_environment shows it): don't try to install from or reach other hosts. Your other fields merge over its defaults and may only narrow its security fields; widening an environment needs a person"
+      ),
       image: external_exports.string().optional().describe("OCI image, e.g. python:3.12-slim (only providers that run custom images)"),
       timeoutSec: external_exports.number().int().positive().optional().describe("Lifetime in seconds (default 300)"),
       cpu: external_exports.number().positive().optional(),
@@ -45522,399 +52858,389 @@ var init_server4 = __esm({
 // ../src/cli.ts
 init_version();
 init_router();
+init_remote();
+init_transfer();
+init_github();
 import { parseArgs } from "node:util";
-import { readFile as readFile9, rename as rename4, rm as rm5, writeFile as writeFile5 } from "node:fs/promises";
+import { readFile as readFile14, rename as rename5, rm as rm9, writeFile as writeFile9 } from "node:fs/promises";
 
-// ../src/client/remote.ts
+// ../src/cli-environment.ts
+init_router();
 init_errors2();
-init_version();
-import { randomUUID as randomUUID39 } from "node:crypto";
+init_diff();
+init_store();
+import { spawnSync } from "node:child_process";
+import { mkdtemp as mkdtemp5, readFile as readFile12, rm as rm8, writeFile as writeFile7 } from "node:fs/promises";
+import { tmpdir as tmpdir5 } from "node:os";
+import { dirname as dirname7, join as join13 } from "node:path";
 
-// ../src/client/auth.ts
-var staticToken = (token5) => ({ token: async () => token5 });
-function authFromEnv(env, opts = {}) {
-  return staticToken(opts.token ?? (env["SBR_TOKEN"] || void 0));
-}
-
-// ../src/client/github.ts
-var FROM_ENV = {
-  "github.repository": "GITHUB_REPOSITORY",
-  "github.workflow_ref": "GITHUB_WORKFLOW_REF",
-  "github.run_id": "GITHUB_RUN_ID",
-  "github.run_attempt": "GITHUB_RUN_ATTEMPT",
-  "github.job": "GITHUB_JOB",
-  "github.ref": "GITHUB_REF",
-  "github.sha": "GITHUB_SHA",
-  // Set by sandboxrouting/action/setup: one job's sandboxes, apart from its matrix siblings,
-  // which share the run, attempt and job name.
-  "github.job_instance": "SBR_JOB_INSTANCE"
-};
-function githubRunMetadata(env = process.env) {
-  if (env["GITHUB_ACTIONS"] !== "true") return {};
-  const out2 = {};
-  for (const [key4, name] of Object.entries(FROM_ENV)) {
-    const v = env[name];
-    if (v) out2[key4] = v.slice(0, 512);
-  }
-  return out2;
-}
-function withRunMetadata(metadata3, env = process.env) {
-  const run8 = githubRunMetadata(env);
-  if (!Object.keys(run8).length) return metadata3;
-  return { ...run8, ...metadata3 };
-}
-
-// ../src/client/remote.ts
-var ERROR_KINDS2 = ["quota", "rate_limit", "auth", "not_found", "unsupported", "invalid", "conflict", "transient"];
-var KIND_BY_STATUS = { 400: "invalid", 401: "auth", 402: "quota", 403: "auth", 404: "not_found", 409: "conflict", 413: "invalid", 429: "rate_limit", 501: "unsupported" };
-var RETRY_STATUS = /* @__PURE__ */ new Set([502, 503, 504]);
-var MAX_BODY_BYTES = 24 * 1024 * 1024;
-async function errorFrom(res) {
-  const text5 = await res.text().catch(() => "");
-  let body2 = {};
-  try {
-    body2 = text5 ? JSON.parse(text5) : {};
-  } catch {
-  }
-  if (Array.isArray(body2.attempts)) return new NoProviderAvailableError(body2.attempts);
-  const nested = body2.error && typeof body2.error === "object" ? body2.error : void 0;
-  const message = typeof body2.error === "string" ? body2.error : typeof nested?.message === "string" ? nested.message : text5.slice(0, 300) || `HTTP ${res.status}`;
-  const kind = typeof body2.kind === "string" && ERROR_KINDS2.includes(body2.kind) ? body2.kind : KIND_BY_STATUS[res.status] ?? "transient";
-  return new SandboxRouterError(kind, message, typeof body2.provider === "string" ? body2.provider : void 0);
-}
-var RemoteRouter = class {
-  url;
-  auth;
-  fetch;
-  attempts;
-  retryDelayMs;
-  env;
-  constructor(opts = {}) {
-    const env = opts.env ?? process.env;
-    const url6 = opts.url ?? env["SBR_ROUTER_URL"];
-    if (!url6) throw new SandboxRouterError("invalid", "no router URL: pass { url } or set SBR_ROUTER_URL (the hosted router is https://mcp.sandboxrouting.com)");
-    this.url = url6.replace(/\/+$/, "").replace(/\/v1$/, "");
-    this.auth = opts.auth ?? authFromEnv(env, { token: opts.token, url: this.url, fetch: opts.fetch });
-    this.fetch = opts.fetch ?? fetch;
-    this.attempts = opts.attempts ?? 4;
-    this.retryDelayMs = opts.retryDelayMs ?? 500;
-    this.env = env;
-  }
-  // ------------------------------------------------------------------ transport
-  /** One request, with auth (refreshed once on an expired token) and the retries its kind allows. */
-  async request(call8) {
-    let refreshed = false;
-    for (let attempt = 1; ; attempt++) {
-      let res;
-      try {
-        const token5 = await this.auth.token();
-        res = await this.fetch(`${this.url}/v1${call8.path}`, {
-          method: call8.method,
-          headers: {
-            "user-agent": `sandboxrouting/${packageVersion()}`,
-            ...token5 ? { authorization: `Bearer ${token5}` } : {},
-            ...call8.body !== void 0 ? { "content-type": "application/json" } : {},
-            ...call8.raw !== void 0 ? { "content-type": "application/octet-stream" } : {},
-            ...call8.headers
-          },
-          ...call8.body !== void 0 ? { body: JSON.stringify(call8.body) } : {},
-          ...call8.raw !== void 0 ? { body: call8.raw } : {}
-        });
-      } catch (err) {
-        if (call8.retry !== "never" && attempt < this.attempts) {
-          await this.pause(attempt);
-          continue;
-        }
-        throw new SandboxRouterError("transient", `couldn't reach the router at ${this.url}: ${err.message}`, void 0, { cause: err });
-      }
-      if (res.status === 401 && !refreshed && this.auth.refresh) {
-        await res.body?.cancel();
-        refreshed = true;
-        await this.auth.refresh();
-        attempt--;
-        continue;
-      }
-      const answered = res.status === 503 && Array.isArray((await res.clone().json().catch(() => ({}))).attempts);
-      const again = attempt < this.attempts && (call8.retry !== "never" && RETRY_STATUS.has(res.status) && !answered || // The first try of this create is still choosing a provider: its answer is coming.
-      call8.retry === "create" && res.status === 409);
-      if (again) {
-        await res.body?.cancel();
-        await this.pause(attempt, res.headers.get("retry-after"));
-        continue;
-      }
-      if (!res.ok) throw await errorFrom(res);
-      return res;
-    }
-  }
-  pause(attempt, retryAfter2) {
-    const header = Number(retryAfter2);
-    const ms4 = Number.isFinite(header) && header > 0 ? Math.min(header, 30) * 1e3 : this.retryDelayMs * 2 ** (attempt - 1);
-    return new Promise((r) => setTimeout(r, ms4));
-  }
-  async json(call8) {
-    return await (await this.request(call8)).json();
-  }
-  // ------------------------------------------------------------------ RouterApi
-  status(opts = {}) {
-    return this.json({ method: "GET", path: `/providers${opts.refreshUsage ? "?refresh=1" : ""}`, retry: "safe" });
-  }
-  listStrategies() {
-    return this.json({ method: "GET", path: "/strategies", retry: "safe" });
-  }
-  plan(spec2 = {}) {
-    return this.json({ method: "POST", path: "/route", body: spec2, retry: "safe" });
-  }
-  planAll(spec2 = {}) {
-    return this.json({ method: "POST", path: "/route?compare=1", body: spec2, retry: "safe" });
-  }
-  async create(spec2 = {}, opts = {}) {
-    const key4 = opts.idempotencyKey ?? randomUUID39();
-    const body2 = { ...spec2, metadata: withRunMetadata(spec2.metadata, this.env) };
-    const res = await this.request({ method: "POST", path: "/sandboxes", body: body2, headers: { "idempotency-key": key4 }, retry: "create" });
-    const view = await res.json();
-    return this.handle(view, view.route ?? [], res.status === 200);
-  }
-  async connect(id2) {
-    const view = await this.get(id2);
-    if (!view) throw new SandboxRouterError("not_found", `no sandbox ${id2}`);
-    if (!view.providerSandboxId) throw new SandboxRouterError(view.state === "creating" ? "invalid" : "not_found", `${id2} ${view.state === "creating" ? "is still being created" : `never started (${view.state})`}`);
-    return this.handle(view, [], false);
-  }
-  async get(id2) {
-    try {
-      return await this.json({ method: "GET", path: `/sandboxes/${encodeURIComponent(id2)}`, retry: "safe" });
-    } catch (err) {
-      if (err instanceof SandboxRouterError && err.kind === "not_found") return void 0;
-      throw err;
-    }
-  }
-  list(opts = {}) {
-    const q = new URLSearchParams();
-    if (opts.all) q.set("all", "1");
-    for (const [k, v] of Object.entries(opts.metadata ?? {})) q.append(`metadata.${k}`, v);
-    const query = q.toString();
-    return this.json({ method: "GET", path: `/sandboxes${query ? `?${query}` : ""}`, retry: "safe" });
-  }
-  async kill(id2) {
-    await this.request({ method: "DELETE", path: `/sandboxes/${encodeURIComponent(id2)}`, retry: "safe" });
-  }
-  async move(id2, opts = {}) {
-    const view = await this.json({ method: "POST", path: `/sandboxes/${encodeURIComponent(id2)}/move`, body: opts, retry: "never" });
-    return this.handle(view, view.route ?? [], false);
-  }
-  /** Reconciles the server's ledger with its providers. */
-  sweep() {
-    return this.json({ method: "POST", path: "/sweep", retry: "safe" });
-  }
-  handle(view, route, reused) {
-    if (!view.providerSandboxId) throw new SandboxRouterError("transient", `the router answered without a provider id for ${view.id}`);
-    return new RemoteSandbox(this, view.id, view.provider, view.providerSandboxId, route, reused);
-  }
-};
-var RemoteSandbox = class {
-  constructor(router2, id2, provider, providerSandboxId, route, reused = false) {
-    this.router = router2;
-    this.id = id2;
-    this.provider = provider;
-    this.providerSandboxId = providerSandboxId;
-    this.route = route;
-    this.reused = reused;
-    this.commands = { run: (c, o) => this.run(c, o) };
-    this.files = {
-      read: async (p) => new TextDecoder().decode(await this.readBytes(p)),
-      readBytes: (p) => this.readBytes(p),
-      write: (p, c) => this.write(p, typeof c === "string" ? new TextEncoder().encode(c) : c),
-      list: (p = ".") => this.router.json({ method: "GET", path: `${this.base}/files/list?path=${encodeURIComponent(p)}`, retry: "safe" })
-    };
-  }
-  router;
-  id;
-  provider;
-  providerSandboxId;
-  route;
-  reused;
-  commands;
-  files;
-  get base() {
-    return `/sandboxes/${encodeURIComponent(this.id)}`;
-  }
-  info() {
-    return this.router.get(this.id);
-  }
-  /**
-   * Runs a command, with its output streamed to `onStdout`/`onStderr` as it comes. Resolves only on
-   * the server's exit line: a stream cut off before it is an error, since the outcome is unknown.
-   */
-  async run(command, opts = {}) {
-    const res = await this.router.request({
-      method: "POST",
-      path: `${this.base}/exec`,
-      body: { command, cwd: opts.cwd, env: opts.env, timeoutSec: opts.timeoutSec },
-      headers: { accept: "application/x-ndjson" },
-      retry: "never"
-    });
-    if (!(res.headers.get("content-type") ?? "").includes("application/x-ndjson")) {
-      const r = await res.json();
-      if (r.stdout) opts.onStdout?.(r.stdout);
-      if (r.stderr) opts.onStderr?.(r.stderr);
-      return r;
-    }
-    let stdout = "";
-    let stderr = "";
-    let end;
-    const take = (line) => {
-      if (!line.trim()) return;
-      const l = JSON.parse(line);
-      if (l.t === "out") {
-        stdout += l.d;
-        opts.onStdout?.(l.d);
-      } else if (l.t === "err") {
-        stderr += l.d;
-        opts.onStderr?.(l.d);
-      } else if (l.t === "exit") {
-        end = { stdout, stderr, exitCode: l.code };
-      } else if (l.t === "error") {
-        const kind = ERROR_KINDS2.includes(l.kind) ? l.kind : "transient";
-        end = new SandboxRouterError(kind, l.message, l.provider);
-      }
-    };
-    const decoder = new TextDecoder();
-    let buffered = "";
-    try {
-      for await (const chunk of res.body) {
-        buffered += decoder.decode(chunk, { stream: true });
-        let nl;
-        while ((nl = buffered.indexOf("\n")) >= 0) {
-          take(buffered.slice(0, nl));
-          buffered = buffered.slice(nl + 1);
-        }
-      }
-      take(buffered + decoder.decode());
-    } catch (err) {
-      if (end === void 0) throw new SandboxRouterError("transient", `the connection to the router dropped while ${this.id} ran the command; whether it finished is unknown (${err.message})`, this.provider, { cause: err });
-    }
-    if (end === void 0) throw new SandboxRouterError("transient", `the router's answer ended before the command did; whether it finished on ${this.id} is unknown`, this.provider);
-    if (end instanceof SandboxRouterError) throw end;
-    return end;
-  }
-  async readBytes(path) {
-    const res = await this.router.request({ method: "GET", path: `${this.base}/files?path=${encodeURIComponent(path)}`, retry: "safe" });
-    return new Uint8Array(await res.arrayBuffer());
-  }
-  async write(path, data3) {
-    if (data3.byteLength > MAX_BODY_BYTES) {
-      throw new SandboxRouterError("invalid", `${path} is ${data3.byteLength} bytes; one write takes at most ${MAX_BODY_BYTES} (use pushFiles for more)`);
-    }
-    await this.router.request({ method: "PUT", path: `${this.base}/files?path=${encodeURIComponent(path)}`, raw: data3, retry: "safe" });
-  }
-  async getUrl(port) {
-    return (await this.router.json({ method: "GET", path: `${this.base}/url?port=${port}`, retry: "safe" })).url;
-  }
-  async setTimeout(timeoutSec) {
-    await this.router.request({ method: "POST", path: `${this.base}/timeout`, body: { timeoutSec }, retry: "safe" });
-  }
-  async pause() {
-    await this.router.request({ method: "POST", path: `${this.base}/pause`, retry: "never" });
-  }
-  async resume() {
-    await this.router.request({ method: "POST", path: `${this.base}/resume`, retry: "never" });
-  }
-  kill() {
-    return this.router.kill(this.id);
-  }
-};
-async function connectRouter(opts = {}) {
-  return new RemoteRouter(opts);
-}
-
-// ../src/client/transfer.ts
+// ../src/core/environments/import.ts
 init_errors2();
-init_sandbox();
-import { spawn as spawn4 } from "node:child_process";
-import { createHash as createHash17, randomBytes as randomBytes12 } from "node:crypto";
-import { mkdir as mkdir4 } from "node:fs/promises";
-var sha2563 = (b) => createHash17("sha256").update(b).digest("hex");
-function local(cmd, args, opts = {}) {
-  return new Promise((resolve2, reject) => {
-    const child = spawn4(cmd, args, { cwd: opts.cwd, stdio: ["pipe", "pipe", "pipe"] });
-    const out2 = [];
+init_bringup();
+init_plan();
+init_store();
+import { spawn as spawn6 } from "node:child_process";
+import { mkdtemp as mkdtemp4, readdir as readdir3, readFile as readFile11, rm as rm7 } from "node:fs/promises";
+import { tmpdir as tmpdir4 } from "node:os";
+import { join as join12 } from "node:path";
+var REPO_DEFINITION = ".sandboxrouting/environment.json";
+var invalid4 = (msg) => new SandboxRouterError("invalid", msg);
+function untar(archive, into) {
+  return new Promise((ok, fail) => {
+    const p = spawn6("tar", ["-xzf", "-", "-C", into, "--no-same-owner", "--no-same-permissions", "--wildcards", "*/.sandboxrouting/*"], { stdio: ["pipe", "ignore", "pipe"] });
     let err = "";
-    child.stdout.on("data", (b) => out2.push(b));
-    child.stderr.on("data", (b) => err += b.toString());
-    child.on("error", reject);
-    child.on("close", (code) => code === 0 ? resolve2(Buffer.concat(out2)) : reject(new Error(`${cmd} ${args[0] ?? ""} exited ${code}: ${err.trim()}`)));
-    child.stdin.end(opts.input);
+    p.stderr.on("data", (d) => err += d.toString());
+    p.on("error", fail);
+    p.on("close", (code) => code === 0 ? ok() : fail(invalid4(`unpacking the repository's archive failed: ${err.trim().slice(0, 300) || `tar exited ${code}`}`)));
+    p.stdin.end(Buffer.from(archive));
   });
 }
-async function filesOf(dir) {
+async function importFromRepo(source, o) {
+  if (!source) throw invalid4("repo: needs a checkout's path or a GitHub URL, e.g. repo:. or repo:https://github.com/acme/app#main");
+  let root;
+  let temp;
+  let where;
   try {
-    return await local("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: dir });
-  } catch {
-    return void 0;
-  }
-}
-var boxPath = (p) => p.startsWith("/") ? shellQuote(p) : `"$HOME"/${shellQuote(p)}`;
-async function must3(sbx2, command, what) {
-  const r = await sbx2.commands.run(command);
-  if (r.exitCode !== 0) throw new SandboxRouterError("transient", `${what} failed in ${sbx2.id} (exit ${r.exitCode}): ${(r.stderr || r.stdout).trim().slice(-500)}`, sbx2.provider);
-  return r.stdout;
-}
-var SHA_CMD = `if command -v sha256sum >/dev/null 2>&1; then sha256sum; elif command -v shasum >/dev/null 2>&1; then shasum -a 256; else echo unchecked; fi`;
-async function pushDir(sbx2, dir, opts = {}) {
-  const list = await filesOf(dir);
-  const archive = list ? await local("tar", ["-czf", "-", "--null", "-T", "-"], { cwd: dir, input: list }) : await local("tar", ["-czf", "-", "."], { cwd: dir });
-  const max = opts.maxBytes ?? 512 * 1024 * 1024;
-  if (archive.byteLength > max) throw new SandboxRouterError("invalid", `${dir} packs to ${archive.byteLength} bytes, over the ${max}-byte limit`);
-  const size = opts.partBytes ?? MAX_BODY_BYTES;
-  const scratch = `/tmp/sbr-xfer/${randomBytes12(6).toString("hex")}`;
-  const parts = Math.max(1, Math.ceil(archive.byteLength / size));
-  try {
-    for (let i = 0; i < parts; i++) {
-      await sbx2.files.write(`${scratch}/part-${String(i).padStart(4, "0")}`, archive.subarray(i * size, (i + 1) * size));
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(source)) {
+      const [url6, ref2] = source.split("#", 2);
+      if (!isGitHub(url6)) throw invalid4(`repo:${source}: only GitHub repositories can be imported by URL (https://github.com/<owner>/<repo>); for another host, import from a checkout`);
+      temp = await mkdtemp4(join12(tmpdir4(), "sbr-env-import-"));
+      const archive = await fetchRepoArchive({ url: url6, ...ref2 ? { ref: ref2 } : {} }, void 0, o.fetch ?? fetch).catch((err) => {
+        throw invalid4(err.message);
+      });
+      await untar(archive, temp).catch((err) => {
+        throw invalid4(/Not found in archive/i.test(err.message) ? `${url6}${ref2 ? `#${ref2}` : ""} has no ${REPO_DEFINITION}` : err.message);
+      });
+      const tops = await readdir3(temp);
+      if (tops.length !== 1) throw invalid4(`${url6}: unexpected archive layout`);
+      root = join12(temp, tops[0]);
+      where = `${url6}${ref2 ? `#${ref2}` : ""}:${REPO_DEFINITION}`;
+    } else {
+      root = source;
+      where = join12(source, REPO_DEFINITION);
     }
-    const dest = boxPath(opts.to ?? "work");
-    const sum = sha2563(archive);
-    await must3(
-      sbx2,
-      `set -e; cd ${shellQuote(scratch)}; cat part-* > all.tgz; got=$(${SHA_CMD} < all.tgz | cut -d' ' -f1); if [ "$got" != unchecked ] && [ "$got" != ${sum} ]; then echo "archive arrived corrupt (sha256 $got)" >&2; exit 1; fi; mkdir -p ${dest}; tar -xzf all.tgz -C ${dest}`,
-      "unpacking the upload"
-    );
+    let raw;
+    try {
+      raw = JSON.parse(await readFile11(join12(root, REPO_DEFINITION), "utf8"));
+    } catch (err) {
+      const e = err;
+      throw invalid4(e.code === "ENOENT" ? `${where}: not found (a repository commits its definition there)` : `${where}: ${e.message}`);
+    }
+    if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.name === void 0) raw = { ...raw, name: o.name };
+    const spec2 = await loadEnvironment(raw, { name: o.name, baseDir: join12(root, ".sandboxrouting"), where, root });
+    return { spec: spec2, where };
   } finally {
-    await sbx2.commands.run(`rm -rf ${shellQuote(scratch)}`).catch(() => void 0);
+    if (temp) await rm7(temp, { recursive: true, force: true });
   }
-  return { bytes: archive.byteLength, parts };
 }
-async function pullPaths(sbx2, paths, outDir, opts = {}) {
-  if (!paths.length) throw new SandboxRouterError("invalid", "name at least one path to pull");
-  const size = opts.partBytes ?? MAX_BODY_BYTES;
-  const max = opts.maxBytes ?? 512 * 1024 * 1024;
-  const scratch = `/tmp/sbr-xfer/${randomBytes12(6).toString("hex")}`;
-  const patterns = paths.map((p) => p.replace(/[^A-Za-z0-9_.\-/*?[\]]/g, (c) => `\\${c}`)).join(" ");
-  try {
-    const listing = await must3(
-      sbx2,
-      `set -e; mkdir -p ${shellQuote(scratch)}; cd ${boxPath(opts.from ?? "work")} 2>/dev/null || { echo none; exit 0; }; set -- ; for p in ${patterns}; do [ -e "$p" ] && set -- "$@" "$p"; done; if [ $# -eq 0 ]; then echo none; exit 0; fi; tar -czf ${shellQuote(`${scratch}/all.tgz`)} -- "$@"; cd ${shellQuote(scratch)}; wc -c < all.tgz; ${SHA_CMD} < all.tgz | cut -d' ' -f1; split -b ${size} -a 4 all.tgz part-; ls part-*`,
-      "packing the files to pull"
-    );
-    const lines = listing.split("\n").map((l) => l.trim()).filter(Boolean);
-    if (lines[0] === "none") return { bytes: 0, parts: 0 };
-    const [bytesLine, sum, ...names] = lines;
-    const bytes = Number(bytesLine);
-    if (!(bytes <= max)) throw new SandboxRouterError("invalid", `the files to pull pack to ${bytesLine} bytes, over the ${max}-byte limit`);
-    const chunks = [];
-    for (const name of names) chunks.push(await sbx2.files.readBytes(`${scratch}/${name}`));
-    const archive = Buffer.concat(chunks);
-    if (sum !== "unchecked" && sha2563(archive) !== sum) throw new SandboxRouterError("transient", `the files pulled from ${sbx2.id} arrived corrupt`, sbx2.provider);
-    await mkdir4(outDir, { recursive: true });
-    await local("tar", ["-xzf", "-", "-C", outDir], { input: archive });
-    return { bytes: archive.byteLength, parts: names.length };
-  } finally {
-    await sbx2.commands.run(`rm -rf ${shellQuote(scratch)}`).catch(() => void 0);
+
+// ../src/cli-environment.ts
+var ENVIRONMENT_HELP = `Environments (docs/environments.md), alias sbr environments:
+  sbr environment list               every environment and its current version
+  sbr environment show <name>[@version] [--json]
+                                     its definition (secrets as references, never values)
+  sbr environment create <name> [--from <file>] [--image <ref>] [--allow <host>]... [--preset <name>]...
+                             [--setup-file <f.sh>]
+                                     write environments/<name>.json (next to the config file);
+                                     --allow/--preset make its network "limited" to those
+  sbr environment create <name> --from repo:<path-or-github-url>[#ref]
+                                     import a repository's .sandboxrouting/environment.json as a
+                                     draft only (shows what it would allow; promote to use it)
+  sbr environment edit <name>        open it in $EDITOR; saved only if it is valid and nobody
+                                     changed it meanwhile; prints what it now allows that it didn't
+  sbr environment diff <name>@<a> <name>@<b>
+                                     what changed between two versions (or two environments)
+  sbr environment plan <name> [--explain] [spec flags]
+                                     which providers can make it, and how; --explain: every facet
+                                     of every provider and its last check (same as
+                                     sbr route --environment <name> --explain)
+  sbr environment delete <name>      remove its definition (boxes made from it keep their version)
+  sbr environment promote <name>     make a proposed draft (<name>.draft.json, from an MCP client's
+                                     propose_environment_change) its definition; shows what it widens
+                                     (over SBR_ROUTER_URL: the server's draft, if it takes writes)
+  sbr environment switch-network <sandbox> <name>
+                                     give a running box (made from an environment) another
+                                     environment's network, live, where its provider can
+  --environment, -E <name>           on create, run, route and job: make the box from it`;
+var need = (v, what) => {
+  if (!v) throw new SandboxRouterError("invalid", `missing ${what}; see sbr environment --help`);
+  return v;
+};
+function fileStore(router2) {
+  if (!(router2 instanceof SandboxRouter)) return void 0;
+  const store = router2.environmentStore;
+  return store instanceof FileEnvironmentStore && store.dir ? store : void 0;
+}
+function defaultEditor(path) {
+  const editor = process.env["VISUAL"] || process.env["EDITOR"] || "vi";
+  const r = spawnSync(`${editor} '${path.replace(/'/g, `'\\''`)}'`, { shell: true, stdio: "inherit" });
+  return r.status ?? 1;
+}
+function checkedText(c) {
+  if (!c) return "never";
+  return `${c.checkedAt.slice(0, 10)}${c.network ? ` network ${c.network}` : ""}${c.downgraded ? " (downgraded)" : ""}`;
+}
+function table(rows) {
+  const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => (r[i] ?? "").length)));
+  return rows.map((r) => r.map((c, i) => c.padEnd(widths[i])).join("  ").trimEnd()).join("\n");
+}
+async function environmentCommand(router2, args, flags, io, spec2 = () => ({})) {
+  const [sub, a1, a2] = args;
+  const api13 = router2.environments;
+  switch (sub) {
+    case "list":
+    case "ls": {
+      const list2 = await api13.list();
+      if (flags.json) return io.out(list2), 0;
+      if (!list2.length) return io.out("no environments (create one with sbr environment create <name>)"), 0;
+      io.out(table([["NAME", "VERSION", "DESCRIPTION"], ...list2.map((e) => [e.name, e.version, e.description ?? ""])]));
+      return 0;
+    }
+    case "show": {
+      const ref2 = need(a1, "environment name");
+      const v = await api13.get(ref2);
+      if (!v) throw new SandboxRouterError("not_found", `environment ${JSON.stringify(ref2)} not found`);
+      if (flags.json) return io.out(v), 0;
+      io.out(`${v.name}@${v.version}${v.spec.description ? `  ${v.spec.description}` : ""}`);
+      const rest = { ...v.spec };
+      delete rest["name"];
+      delete rest["description"];
+      io.out(JSON.stringify(rest, null, 2));
+      const local2 = fileStore(router2);
+      if (local2 && await local2.where(v.name) !== "config" && await local2.getDraft(v.name)) io.err(`a draft of ${v.name} waits for review: sbr environment promote ${v.name}`);
+      return 0;
+    }
+    case "create": {
+      const name2 = need(a1, "environment name");
+      if (flags.from?.startsWith("repo:")) return importDraft(router2, name2, flags, io);
+      const def = await definitionFromFlags(name2, flags);
+      const saved = await api13.save(name2, def, { baseVersion: null });
+      const where = fileStore(router2)?.dir;
+      io.out(`${saved.name}@${saved.version}`);
+      io.err(`created environment ${name2}${where ? ` in ${join13(where, `${name2}.json`)}` : ""}`);
+      for (const w of widenings(void 0, saved.spec)) io.err(`  allows: ${w}`);
+      return 0;
+    }
+    case "edit":
+      return edit(router2, need(a1, "environment name"), io);
+    case "diff": {
+      const [a, b] = [need(a1, "two versions (name@a name@b)"), need(a2, "two versions (name@a name@b)")];
+      const [va, vb] = await Promise.all([api13.get(a), api13.get(b)]);
+      if (!va) throw new SandboxRouterError("not_found", `environment ${JSON.stringify(a)} not found`);
+      if (!vb) throw new SandboxRouterError("not_found", `environment ${JSON.stringify(b)} not found`);
+      const changes = diffEnvironments(va.spec, vb.spec);
+      const wider = widenings(va.spec, vb.spec);
+      if (flags.json) return io.out({ from: `${va.name}@${va.version}`, to: `${vb.name}@${vb.version}`, changes, widens: wider }), 0;
+      io.out(`${va.name}@${va.version} \u2192 ${vb.name}@${vb.version}`);
+      if (!changes.length) io.out("no differences");
+      for (const c of changes) io.out(changeLine(c));
+      if (wider.length) {
+        io.out(`
+${vb.name}@${vb.version} allows what ${va.name}@${va.version} didn't:`);
+        for (const w of wider) io.out(`  ${w}`);
+      }
+      return 0;
+    }
+    case "plan": {
+      const ref2 = need(a1, "environment name");
+      const r = await api13.plan(ref2, spec2());
+      if (flags.json) return io.out(r), 0;
+      io.out(`environment ${r.name}@${r.version} \xB7 strategy ${r.route.strategy}`);
+      if (flags.explain) {
+        const rows = [["PROVIDER", "START", "NETWORK", "SETUP", "REPOS", "ENV", "CHECKED", "VERDICT"]];
+        const order = new Map(r.route.ordered.map((e, i) => [e.provider, i + 1]));
+        const sorted = [...r.providers].sort((x, y) => (order.get(x.provider) ?? 1e9) - (order.get(y.provider) ?? 1e9) || x.provider.localeCompare(y.provider));
+        for (const p of sorted) {
+          const n = order.get(p.provider);
+          rows.push([p.provider, ...facets(p.plan), checkedText(p.lastCheck), n !== void 0 ? `#${n}` : `skip: ${p.skipped ?? p.plan.problem ?? "?"}`]);
+        }
+        io.out(table(rows));
+      } else {
+        const byId = new Map(r.providers.map((p) => [p.provider, p]));
+        r.route.ordered.forEach((e, i) => {
+          const p = byId.get(e.provider);
+          io.out(`${i + 1}. ${e.provider}  [${e.lane}]  ${summary2(p.plan)}`);
+        });
+        if (!r.route.ordered.length) io.out("no provider can make this environment");
+        for (const sk of r.route.skipped) io.out(`   - ${sk.provider}: ${sk.reason}`);
+      }
+      return r.route.ordered.length ? 0 : 1;
+    }
+    case "delete":
+    case "rm": {
+      const name2 = need(a1, "environment name");
+      if (!await api13.delete(name2)) throw new SandboxRouterError("not_found", `environment ${JSON.stringify(name2)} not found`);
+      io.err(`deleted environment ${name2} (boxes and jobs made from it keep their version)`);
+      return 0;
+    }
+    case "promote": {
+      const name2 = need(a1, "environment name");
+      const draft = await api13.draft(name2);
+      if (!draft) throw new SandboxRouterError("not_found", `environment ${name2} has no draft to promote`);
+      const current = await api13.get(name2);
+      const wider = widenings(current?.spec, draft.spec);
+      const saved = await api13.promote(name2, { draft: draft.version });
+      io.out(`${saved.name}@${saved.version}`);
+      io.err(`promoted the draft of ${name2}${current ? ` (was ${current.version})` : " (a new environment)"}`);
+      for (const w of wider) io.err(`  now allows: ${w}`);
+      return 0;
+    }
+    case "switch-network": {
+      const id2 = need(a1, "sandbox id (sbr environment switch-network <sandbox> <environment>)");
+      const ref2 = need(a2, "environment (sbr environment switch-network <sandbox> <environment>)");
+      const r = await router2.switchNetwork(id2, { environment: ref2 });
+      if (flags.json) return io.out(r), 0;
+      const n = r.network;
+      const allows = n.policy?.mode === "limited" ? `: ${(n.policy.allow ?? []).join(", ")}` : "";
+      io.out(`${r.id} (${r.provider}): network ${n.mode}${allows}${n.enforcement === "none" ? "" : `, enforced by ${n.enforcement}`}`);
+      io.err(`switched ${r.id} to the network of ${n.from ?? ref2}${n.widened ? " (it now reaches more than before)" : ""}`);
+      return 0;
+    }
+    // `check` (docs/environments-plan.md section 12) and `prepare`/`builds` (section 7) are their
+    // own commands; they are dispatched here, beside these.
+    default:
+      io.out(ENVIRONMENT_HELP);
+      return sub && sub !== "help" ? 2 : 0;
   }
+}
+async function importDraft(router2, name2, flags, io) {
+  if (flags.image || flags.allow?.length || flags.preset?.length || flags.setupFile) {
+    throw new SandboxRouterError("invalid", "a repository's definition is imported as it is, for review: drop --image, --allow, --preset and --setup-file (edit it after promoting)");
+  }
+  if (!(router2 instanceof SandboxRouter)) throw new SandboxRouterError("invalid", "importing from a repository saves a local draft; unset SBR_ROUTER_URL (on the hosted router, use the dashboard's Import)");
+  const { spec: spec2, where } = await importFromRepo(flags.from.slice("repo:".length), { name: name2, ...io.fetch ? { fetch: io.fetch } : {} });
+  const current = await router2.environments.get(name2);
+  const draft = await router2.environments.propose(name2, spec2);
+  const local2 = fileStore(router2);
+  io.out(`${draft.name} draft ${draft.version}`);
+  io.err(`imported ${where} as a draft of ${name2}${local2 ? ` (${join13(local2.dir, `${name2}.draft.json`)})` : ""}: no box uses it until you promote it`);
+  const wider = widenings(current?.spec, draft.spec);
+  if (wider.length) io.err(current ? `it would allow what ${name2}@${current.version} doesn't:` : "it would allow:");
+  for (const w of wider) io.err(`  ${w}`);
+  if (draft.spec.setup?.script !== void 0) io.err(`its setup script runs as root in every box made from it:
+${draft.spec.setup.script.replace(/^/gm, "  | ")}`);
+  io.err(`review it (cat the draft file), then: sbr environment promote ${name2}`);
+  return 0;
+}
+async function definitionFromFlags(name2, flags) {
+  let def = { name: name2 };
+  if (flags.from) {
+    let raw;
+    try {
+      raw = JSON.parse(await readFile12(flags.from, "utf8"));
+    } catch (err) {
+      throw new SandboxRouterError("invalid", `${flags.from}: ${err.message}`);
+    }
+    if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.name === void 0) raw = { ...raw, name: name2 };
+    def = await loadEnvironment(raw, { name: name2, baseDir: dirname7(flags.from), where: flags.from });
+  }
+  if (flags.image) def.image = flags.image;
+  if (flags.allow?.length || flags.preset?.length) {
+    const net2 = def.network?.mode === "limited" ? def.network : { mode: "limited" };
+    def.network = {
+      ...net2,
+      ...flags.allow?.length ? { allow: [.../* @__PURE__ */ new Set([...net2.allow ?? [], ...flags.allow])] } : {},
+      ...flags.preset?.length ? { presets: [.../* @__PURE__ */ new Set([...net2.presets ?? [], ...flags.preset])] } : {}
+    };
+  }
+  if (flags.setupFile) {
+    let script;
+    try {
+      script = await readFile12(flags.setupFile, "utf8");
+    } catch (err) {
+      throw new SandboxRouterError("invalid", `--setup-file ${flags.setupFile}: ${err.message}`);
+    }
+    def.setup = { ...def.setup, script };
+  }
+  return def;
+}
+async function edit(router2, name2, io) {
+  const editor = io.edit ?? defaultEditor;
+  const local2 = fileStore(router2);
+  const tmpDir = await mkdtemp5(join13(tmpdir5(), "sbr-env-edit-"));
+  const tmp = join13(tmpDir, `${name2}.json`);
+  let keep = false;
+  try {
+    let before2;
+    let base74;
+    let text5;
+    if (local2) {
+      const src = await local2.readSource(name2);
+      if (!src) throw new SandboxRouterError("not_found", `environment ${name2} has no file in ${local2.dir} (create it with sbr environment create ${name2})`);
+      const cur = await router2.environments.get(`${name2}@${src.version}`);
+      before2 = cur.spec;
+      base74 = src.version;
+      text5 = src.text;
+    } else {
+      const cur = await router2.environments.get(name2);
+      if (!cur) throw new SandboxRouterError("not_found", `environment ${JSON.stringify(name2)} not found`);
+      before2 = cur.spec;
+      base74 = cur.version;
+      const rest = { ...cur.spec };
+      delete rest["name"];
+      text5 = `${JSON.stringify(rest, null, 2)}
+`;
+    }
+    await writeFile7(tmp, text5);
+    const status2 = editor(tmp);
+    if (status2 !== 0) throw new SandboxRouterError("invalid", `the editor exited ${status2}; nothing saved`);
+    const edited = await readFile12(tmp, "utf8");
+    if (edited === text5) return io.err(`no changes to ${name2}`), 0;
+    keep = true;
+    let after2;
+    let raw;
+    try {
+      raw = JSON.parse(edited);
+    } catch (err) {
+      throw new SandboxRouterError("invalid", `${name2}: ${err.message}; your edit is in ${tmp}`);
+    }
+    try {
+      after2 = local2 ? await loadEnvironment(raw, { name: name2, baseDir: local2.dir, where: `${name2}.json` }) : await loadEnvironment(raw, { name: name2, baseDir: tmpDir, where: name2 });
+    } catch (err) {
+      throw new SandboxRouterError("invalid", `${err.message}; your edit is in ${tmp}`);
+    }
+    let saved;
+    try {
+      saved = local2 ? await local2.writeSource(name2, edited, { baseVersion: base74 }) : await router2.environments.save(name2, after2, { baseVersion: base74 });
+    } catch (err) {
+      if (err instanceof SandboxRouterError) throw new SandboxRouterError(err.kind, `${err.message}; your edit is in ${tmp}`);
+      throw err;
+    }
+    keep = false;
+    io.out(`${saved.name}@${saved.version}`);
+    io.err(`saved ${name2} (was ${base74})`);
+    for (const w of widenings(before2, after2)) io.err(`  now allows: ${w}`);
+    return 0;
+  } finally {
+    if (!keep) await rm8(tmpDir, { recursive: true, force: true });
+  }
+}
+var show = (v) => typeof v === "string" ? JSON.stringify(v) : JSON.stringify(v);
+function changeLine(c) {
+  if (c.before === void 0) return `+ ${c.path}: ${show(c.after)}`;
+  if (c.after === void 0) return `- ${c.path}: ${show(c.before)}`;
+  return `~ ${c.path}: ${show(c.before)} \u2192 ${show(c.after)}`;
+}
+function facets(p) {
+  return [
+    `${p.start.via}${p.start.ref ? ` ${p.start.ref}` : ""}`,
+    `${p.network.mode}/${p.network.enforcement}`,
+    p.setup.via === "none" ? "-" : `${p.setup.via}${p.setup.detached ? " (detached)" : ""}`,
+    p.repos.via === "none" ? "-" : p.repos.via,
+    p.env.via
+  ];
+}
+function summary2(p) {
+  const parts = [`start ${p.start.via}${p.start.ref ? ` ${p.start.ref}` : ""}`, `network ${p.network.mode}${p.network.enforcement === "none" ? "" : ` by ${p.network.enforcement}`}`];
+  if (p.setup.via !== "none") parts.push(`setup ${p.setup.via}${p.setup.detached ? "" : " (foreground)"}`);
+  if (p.repos.via !== "none") parts.push(`repos by ${p.repos.via}`);
+  if (p.env.via === "per-exec") parts.push("variables per command");
+  return parts.join(", ");
 }
 
 // ../src/cli.ts
 init_config();
+init_checks();
 init_errors2();
 init_state2();
 var HELP = `sbr: one router for every sandbox provider, free tiers first
@@ -45924,6 +53250,8 @@ Usage:
   sbr strategies                     routing strategies; * marks the configured one
   sbr route [spec flags]             which provider a new sandbox would go to, and why
   sbr route --compare [spec flags]   the plan under every strategy
+  sbr route -E <name> --explain      every facet of every provider for an environment, and each
+                                     provider's last recorded check
   sbr create [spec flags]            create a sandbox; prints its id
   sbr run [spec flags] -- <command>  create, run one command, kill (exit code passes through)
   sbr exec <id> [--env K=V] -- <cmd> run a command in a sandbox
@@ -45960,22 +53288,40 @@ Usage:
                                      detached process that lives --hold s (default 90), outbound
                                      HTTPS (default https://example.com), files, a 6 h 15 min life.
                                      docs/runner-hosts.md
+  sbr environment check <ref> [--provider <id>]... [--json] [--no-record]
+                                     make a box from the environment on each provider and probe it:
+                                     allowed destinations reachable, others blocked (also after root
+                                     flushes the firewall), variables present. docs/environments.md.
+                                     Recorded: a failed network check downgrades the provider in
+                                     routing until a check passes (--no-record: don't record).
+                                     With SBR_ROUTER_URL, run on that router, where it allows it
+  sbr environment checks [--provider <id>] [--json]
+                                     the latest recorded check per provider and facet
   sbr sweep                          reconcile with providers (close what's gone) and reap boxes
                                      left behind by jobs
   sbr reset <provider>               clear quota/rate-limit/auth marks on a provider
   sbr secrets [vault] [item]         1Password vaults, a vault's items, or an item's fields, with
                                      their op:// references (never values); needs
                                      secrets.onepassword.allow in config
+  sbr environment prepare <ref> [--provider <id>]... [--wait]
+                                     set an environment up once per provider and keep the result;
+                                     later boxes start from it (docs/environments.md, Preparation)
+  sbr environment builds <ref>       an environment's prepared builds and their state
   sbr serve [--port 8787]            REST API; every 5 minutes it also resumes orphaned jobs
-  sbr broker [--port 7788] [--host 127.0.0.1] [--public-url <url>]
+  sbr broker [--port 7788] [--host 127.0.0.1] [--public-url <url>] [--proxy-url <url>]
+             [--ca-dir <dir>] [--no-forward-proxy]
                                      the brokered-secrets broker (docs/brokered-secrets.md); its
-                                     admin token is SBR_BROKER_TOKEN
+                                     admin token is SBR_BROKER_TOKEN. Also a forward proxy (TLS,
+                                     plain HTTP and SOCKS5 on the same port) with a CA kept in
+                                     --ca-dir (default $SBR_HOME/broker-ca)
   sbr mcp                            MCP server over stdio
   sbr --version                      the installed version
 
+${ENVIRONMENT_HELP}
+
 Remote router: with SBR_ROUTER_URL set (e.g. https://mcp.sandboxrouting.com), every command but
-job, check, reset, serve and mcp goes to that router, authenticated with SBR_TOKEN. Its keys,
-config and ledger are on the server.
+job, check, reset, serve and mcp goes to that router, authenticated with
+SBR_TOKEN. Its keys, config, environments and ledger are on the server.
 
 Spec flags:
   --provider <id>   (repeatable) only these    --exclude <id>  (repeatable)
@@ -45995,6 +53341,8 @@ Spec flags:
   --min-isolation <level>  container|gvisor|microvm|vm; weaker or unknown is skipped
   --exec-timeout <sec>     longest single command; providers that cut off sooner are skipped
   --os <os>                linux (default) or macos; providers running another OS are skipped
+  --environment, -E <name> a named environment (name or name@version): its fields are the
+                           defaults, these flags merge over them (docs/environments.md)
   --json            machine-readable output (job run: the final job, with step output on stderr)
 
 Job flags (spec flags choose the job's boxes):
@@ -46037,6 +53385,10 @@ var { values, positionals } = parseOrExit(() => parseArgs({
     "min-protection": { type: "string" },
     host: { type: "string" },
     "public-url": { type: "string" },
+    "proxy-url": { type: "string" },
+    "ca-dir": { type: "string" },
+    "no-forward-proxy": { type: "boolean" },
+    "no-record": { type: "boolean" },
     needs: { type: "string", multiple: true },
     strategy: { type: "string" },
     "min-isolation": { type: "string" },
@@ -46053,6 +53405,7 @@ var { values, positionals } = parseOrExit(() => parseArgs({
     reach: { type: "string", multiple: true },
     hold: { type: "string" },
     all: { type: "boolean" },
+    wait: { type: "boolean" },
     refresh: { type: "boolean" },
     out: { type: "string" },
     in: { type: "string" },
@@ -46061,26 +53414,31 @@ var { values, positionals } = parseOrExit(() => parseArgs({
     from: { type: "string" },
     run: { type: "string" },
     attempt: { type: "string" },
+    environment: { type: "string", short: "E" },
+    allow: { type: "string", multiple: true },
+    preset: { type: "string", multiple: true },
+    "setup-file": { type: "string" },
+    explain: { type: "boolean" },
     help: { type: "boolean", short: "h" },
     version: { type: "boolean", short: "v" }
   }
 }));
 var out = (v) => console.log(typeof v === "string" ? v : JSON.stringify(v, null, 2));
-var kv = (list) => Object.fromEntries(
-  (list ?? []).map((s2) => {
+var kv = (list2) => Object.fromEntries(
+  (list2 ?? []).map((s2) => {
     const i = s2.indexOf("=");
     if (i < 1) throw new Error(`expected KEY=VALUE, got "${s2}"`);
     return [s2.slice(0, i), s2.slice(i + 1)];
   })
 );
-function secretFlags(list) {
-  if (!list?.length) return void 0;
+function secretFlags(list2) {
+  if (!list2?.length) return void 0;
   const out2 = {};
-  for (const s2 of list) {
+  for (const s2 of list2) {
     const i = s2.indexOf("=");
     if (i < 1) throw new Error(`expected --secret NAME[:preset]=op://\u2026, got "${s2}"`);
-    const [name, preset] = s2.slice(0, i).split(":", 2);
-    out2[name] = { ref: s2.slice(i + 1), ...preset ? { preset } : {} };
+    const [name2, preset] = s2.slice(0, i).split(":", 2);
+    out2[name2] = { ref: s2.slice(i + 1), ...preset ? { preset } : {} };
   }
   return out2;
 }
@@ -46107,6 +53465,7 @@ function spec() {
     execTimeoutSec: values["exec-timeout"] ? Number(values["exec-timeout"]) : void 0,
     // The router refuses an OS it doesn't know.
     os: values.os,
+    environment: values.environment,
     // Inside GitHub Actions, the run it belongs to (for the dashboard and `sbr cleanup`).
     metadata: withRunMetadata(void 0)
   };
@@ -46131,11 +53490,11 @@ function healthText(h) {
   if (h.circuit !== "closed") return h.circuit;
   return h.samples ? `${Math.round(h.successRate * 100)}%` : "-";
 }
-function table(rows) {
+function table2(rows) {
   const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => (r[i] ?? "").length)));
   return rows.map((r) => r.map((c, i) => c.padEnd(widths[i])).join("  ").trimEnd()).join("\n");
 }
-var need = (v, what) => {
+var need2 = (v, what) => {
   if (!v) throw new Error(`missing ${what}; see sbr --help`);
   return v;
 };
@@ -46143,8 +53502,25 @@ function localOnly(router2, cmd) {
   if (router2 instanceof SandboxRouter) return router2;
   throw new SandboxRouterError("invalid", `sbr ${cmd} works only with a local router; unset SBR_ROUTER_URL to use it`);
 }
+async function environmentBuilds(router2, sub, ref2) {
+  const report = sub === "prepare" ? await router2.environments.prepare(ref2, { ...values.provider?.length ? { providers: values.provider } : {}, wait: values.wait === true }) : void 0;
+  const builds = report?.builds ?? await router2.environments.builds(ref2);
+  if (values.json) return out(report ?? builds), 0;
+  const rows = [["PROVIDER", "STATUS", "VERSION", "ATTEMPTS", "BUILT IN", "NOTE"]];
+  for (const b of builds) {
+    const note = b.why ?? b.lastError ?? (b.current === false ? "superseded" : "");
+    rows.push([b.provider, b.status, b.hash, String(b.attempts), b.buildMs === void 0 ? "" : `${Math.round(b.buildMs / 1e3)} s`, note]);
+  }
+  for (const s2 of report?.skipped ?? []) rows.push([s2.provider, "skipped", "", "", "", s2.reason]);
+  out(rows.length > 1 ? table2(rows) : `no prepared builds of ${ref2}`);
+  if (sub === "prepare" && !values.wait && builds.some((b) => b.status === "queued")) console.error("[sbr] queued; `sbr serve` builds them, or run this again with --wait");
+  return builds.some((b) => b.status === "failed") ? 1 : 0;
+}
 async function main(router2) {
   const [cmd, a1, a2] = positionals;
+  if (cmd === "environment" && (a1 === "prepare" || a1 === "builds")) return environmentBuilds(localOnly(router2, `environment ${a1}`), a1, need2(a2, "environment"));
+  if (cmd === "environment" && a1 === "check") return environmentCheck(router2, need2(a2, "environment"));
+  if (cmd === "environment" && a1 === "checks") return environmentChecks(router2);
   switch (cmd) {
     case "providers": {
       const status2 = await router2.status({ refreshUsage: values.refresh });
@@ -46155,7 +53531,7 @@ async function main(router2) {
         const note = !s2.configured ? `set ${s2.missingEnv.join(", ")}` : s2.freeTierNotes ?? "";
         rows.push([s2.id, ready2, freeText(s2.free), healthText(s2.health), `${s2.live}${s2.concurrency ? `/${s2.concurrency}` : ""}`, note]);
       }
-      out(table(rows));
+      out(table2(rows));
       if (router2 instanceof SandboxRouter) out(`
 paid usage: ${router2.config.allowPaid ? "allowed" : "off (free tiers only)"} \xB7 strategy: ${strategyNameFor(router2.config)}`);
       else out(`
@@ -46163,24 +53539,28 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
       return 0;
     }
     case "strategies": {
-      const list = await router2.listStrategies();
-      if (values.json) return out(list), 0;
-      const width = Math.max(...list.map((s2) => s2.name.length));
-      for (const s2 of list) out(`${s2.active ? "*" : " "} ${s2.name.padEnd(width)}  ${s2.description}`);
-      if (!list.some((s2) => s2.active)) console.error("sbr: the config names a strategy that isn't registered");
+      const list2 = await router2.listStrategies();
+      if (values.json) return out(list2), 0;
+      const width = Math.max(...list2.map((s2) => s2.name.length));
+      for (const s2 of list2) out(`${s2.active ? "*" : " "} ${s2.name.padEnd(width)}  ${s2.description}`);
+      if (!list2.some((s2) => s2.active)) console.error("sbr: the config names a strategy that isn't registered");
       return 0;
     }
     case "route": {
       const s2 = spec();
+      if (values.explain && typeof s2.environment === "string" && s2.environment) {
+        const rest = Object.fromEntries(Object.entries(s2).filter(([k, v]) => v !== void 0 && k !== "environment" && k !== "metadata"));
+        return environmentCommand(router2, ["plan", s2.environment], { json: values.json, explain: true }, { out, err: (line) => console.error(line) }, () => rest);
+      }
       if (values.compare) {
         const mine = (await router2.plan(s2)).strategy;
         const plans = await router2.planAll(s2);
         if (values.json) return out(plans), 0;
         const width = Math.max(...Object.keys(plans).map((n) => n.length));
-        for (const [name, p2] of Object.entries(plans)) {
+        for (const [name2, p2] of Object.entries(plans)) {
           const first = p2.ordered.slice(0, 4).map((e) => `${e.provider} [${e.lane}]`);
           const more = p2.ordered.length > 4 ? `, +${p2.ordered.length - 4} more` : "";
-          out(`${name === mine ? "*" : " "} ${name.padEnd(width)}  ${first.length ? first.join(", ") + more : "no provider can take this request"}`);
+          out(`${name2 === mine ? "*" : " "} ${name2.padEnd(width)}  ${first.length ? first.join(", ") + more : "no provider can take this request"}`);
         }
         return plans[mine].ordered.length ? 0 : 1;
       }
@@ -46205,7 +53585,7 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
       return 0;
     }
     case "move": {
-      const sbx2 = await router2.move(need(a1, "sandbox id"), { workdir: values.workdir, spec: spec() });
+      const sbx2 = await router2.move(need2(a1, "sandbox id"), { workdir: values.workdir, spec: spec() });
       if (values.json) return out({ ...await sbx2.info(), route: sbx2.route }), 0;
       out(sbx2.id);
       console.error(`moved to ${sbx2.provider} (${sbx2.providerSandboxId})`);
@@ -46213,12 +53593,13 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
     }
     case "run": {
       if (!after.length) throw new Error("usage: sbr run [spec flags] -- <command>");
-      const sbx2 = await router2.create(spec());
-      console.error(`[sbr] ${sbx2.provider} ${sbx2.id}`);
+      const s2 = spec();
+      const sbx2 = await router2.create(s2);
+      console.error(`[sbr] ${sbx2.provider} ${sbx2.id}${s2.environment ? ` (environment ${s2.environment})` : ""}`);
       try {
         const r = await sbx2.commands.run(after.join(" "), {
-          onStdout: (s2) => process.stdout.write(s2),
-          onStderr: (s2) => process.stderr.write(s2)
+          onStdout: (s3) => process.stdout.write(s3),
+          onStderr: (s3) => process.stderr.write(s3)
         });
         return r.exitCode;
       } finally {
@@ -46227,7 +53608,7 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
     }
     case "exec": {
       if (!after.length) throw new Error("usage: sbr exec <id> -- <command>");
-      const sbx2 = await router2.connect(need(a1, "sandbox id"));
+      const sbx2 = await router2.connect(need2(a1, "sandbox id"));
       const r = await sbx2.commands.run(after.join(" "), {
         env: values.env ? kv(values.env) : void 0,
         onStdout: (s2) => process.stdout.write(s2),
@@ -46236,53 +53617,53 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
       return r.exitCode;
     }
     case "ls": {
-      const list = await router2.list({ all: values.all });
-      if (values.json) return out(list), 0;
+      const list2 = await router2.list({ all: values.all });
+      if (values.json) return out(list2), 0;
       const rows = [["ID", "PROVIDER", "STATE", "CREATED", "COST"]];
-      for (const s2 of list) rows.push([s2.id, s2.provider, s2.state, s2.createdAt.slice(0, 19), `$${s2.costUsd.toFixed(4)}`]);
-      out(list.length ? table(rows) : "no sandboxes");
+      for (const s2 of list2) rows.push([s2.id, s2.provider, s2.state, s2.createdAt.slice(0, 19), `$${s2.costUsd.toFixed(4)}`]);
+      out(list2.length ? table2(rows) : "no sandboxes");
       return 0;
     }
     case "read": {
-      const data3 = await (await router2.connect(need(a1, "sandbox id"))).files.readBytes(need(a2, "path"));
-      if (values.out) await writeFile5(values.out, data3);
+      const data3 = await (await router2.connect(need2(a1, "sandbox id"))).files.readBytes(need2(a2, "path"));
+      if (values.out) await writeFile9(values.out, data3);
       else process.stdout.write(data3);
       return 0;
     }
     case "write": {
-      const data3 = values.in ? await readFile9(values.in) : await readStdin();
-      await (await router2.connect(need(a1, "sandbox id"))).files.write(need(a2, "path"), new Uint8Array(data3));
+      const data3 = values.in ? await readFile14(values.in) : await readStdin();
+      await (await router2.connect(need2(a1, "sandbox id"))).files.write(need2(a2, "path"), new Uint8Array(data3));
       return 0;
     }
     case "files": {
-      const items = await (await router2.connect(need(a1, "sandbox id"))).files.list(a2 ?? ".");
+      const items = await (await router2.connect(need2(a1, "sandbox id"))).files.list(a2 ?? ".");
       if (values.json) return out(items), 0;
       for (const f of items) out(`${f.isDir ? "d" : "-"} ${f.name}${f.isDir ? "/" : ""}`);
       return 0;
     }
     case "url":
-      out(await (await router2.connect(need(a1, "sandbox id"))).getUrl(Number(need(a2, "port"))));
+      out(await (await router2.connect(need2(a1, "sandbox id"))).getUrl(Number(need2(a2, "port"))));
       return 0;
     case "extend":
-      await (await router2.connect(need(a1, "sandbox id"))).setTimeout(Number(need(a2, "seconds")));
+      await (await router2.connect(need2(a1, "sandbox id"))).setTimeout(Number(need2(a2, "seconds")));
       return 0;
     case "pause":
-      await (await router2.connect(need(a1, "sandbox id"))).pause();
+      await (await router2.connect(need2(a1, "sandbox id"))).pause();
       return 0;
     case "resume":
-      await (await router2.connect(need(a1, "sandbox id"))).resume();
+      await (await router2.connect(need2(a1, "sandbox id"))).resume();
       return 0;
     case "kill":
-      await router2.kill(need(a1, "sandbox id"));
+      await router2.kill(need2(a1, "sandbox id"));
       return 0;
     case "push": {
-      const sbx2 = await router2.connect(need(a1, "sandbox id"));
-      const sent = await pushDir(sbx2, need(a2, "directory"), { to: values.to });
+      const sbx2 = await router2.connect(need2(a1, "sandbox id"));
+      const sent = await pushDir(sbx2, need2(a2, "directory"), { to: values.to });
       console.error(`sent ${a2} to ${values.to ?? "work"} (${sent.bytes} bytes in ${sent.parts} part${sent.parts === 1 ? "" : "s"})`);
       return 0;
     }
     case "pull": {
-      const sbx2 = await router2.connect(need(a1, "sandbox id"));
+      const sbx2 = await router2.connect(need2(a1, "sandbox id"));
       const globs = positionals.slice(2);
       const got = await pullPaths(sbx2, globs, values.out ?? ".", { from: values.from });
       console.error(got.bytes ? `pulled ${got.bytes} bytes into ${values.out ?? "."}` : `nothing matched ${globs.join(" ")}`);
@@ -46308,6 +53689,23 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
       }
       if (!mine.length) out(`no live sandboxes for run ${run8}${attempt ? ` attempt ${attempt}` : ""}`);
       return failed3 ? 1 : 0;
+    }
+    case "environment":
+    case "environments": {
+      const defined = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== void 0));
+      const planSpec = () => {
+        const s2 = defined(spec());
+        delete s2["environment"];
+        delete s2["metadata"];
+        return s2;
+      };
+      return environmentCommand(
+        router2,
+        positionals.slice(1),
+        { json: values.json, from: values.from, image: values.image, allow: values.allow, preset: values.preset, setupFile: values["setup-file"], explain: values.explain },
+        { out, err: (line) => console.error(line) },
+        planSpec
+      );
     }
     case "job":
       return job(localOnly(router2, "job"), a1, a2);
@@ -46376,24 +53774,43 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
       if (listing.vaults) rows.push(["VAULT", "ID"], ...listing.vaults.map((v) => [v.title, v.id]));
       if (listing.items) rows.push(["ITEM", "CATEGORY", "REFERENCE"], ...listing.items.map((i) => [i.title, i.category ?? "", i.ref]));
       if (listing.fields) rows.push(["FIELD", "TYPE", "REFERENCE"], ...listing.fields.map((f) => [f.section ? `${f.section}/${f.title}` : f.title, f.type ?? "", f.ref]));
-      out(rows.length > 1 ? table(rows) : "nothing you may use here");
+      out(rows.length > 1 ? table2(rows) : "nothing you may use here");
       return 0;
     }
     case "reset":
-      await localOnly(router2, "reset").clearMarks(need(a1, "provider id"));
+      await localOnly(router2, "reset").clearMarks(need2(a1, "provider id"));
       return 0;
     case "serve": {
       const local2 = localOnly(router2, "serve");
       const { createServer: createServer3 } = await Promise.resolve().then(() => (init_http(), http_exports));
-      const port = Number(values.port ?? process.env["PORT"] ?? 8787);
+      const port2 = Number(values.port ?? process.env["PORT"] ?? 8787);
       const server2 = createServer3(local2);
-      server2.listen(port, "127.0.0.1", () => console.error(`sbr REST API on http://127.0.0.1:${port}/v1`));
+      server2.listen(port2, "127.0.0.1", () => console.error(`sbr REST API on http://127.0.0.1:${port2}/v1`));
       const sweep = async () => {
         await local2.sweep({ remote: true }).catch((e) => console.error(`[sbr] sweep: ${e.message}`));
         await local2.jobs.sweep({ resumeOrphans: true }).catch((e) => console.error(`[sbr] job sweep: ${e.message}`));
       };
       const timer = setInterval(() => void sweep(), 5 * 6e4);
       timer.unref();
+      local2.setPrepareDefault("lazy");
+      let building = false;
+      const builds = setInterval(() => {
+        if (building) return;
+        building = true;
+        void local2.environments.runBuilds().catch((e) => console.error(`[sbr] builds: ${e.message}`)).finally(() => building = false);
+      }, 3e4);
+      builds.unref();
+      if (local2.config.environments.checks.schedule.length) {
+        let checking = false;
+        const checks = setInterval(() => {
+          if (checking) return;
+          checking = true;
+          void local2.environments.runScheduledChecks({ budgetMs: 10 * 6e4 }).then((r) => {
+            if (r.ran.length || r.errors.length) console.error(`[sbr] scheduled checks: ${r.passed} passed, ${r.failed} failed, ${r.deferred} deferred${r.errors.length ? `; ${r.errors.map((e) => `${e.environment}: ${e.error}`).join("; ")}` : ""}`);
+          }).catch((e) => console.error(`[sbr] scheduled checks: ${e.message}`)).finally(() => checking = false);
+        }, 10 * 6e4);
+        checks.unref();
+      }
       await new Promise(() => void 0);
       return 0;
     }
@@ -46402,15 +53819,20 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
       const token5 = process.env["SBR_BROKER_TOKEN"];
       if (!token5) throw new SandboxRouterError("invalid", "set SBR_BROKER_TOKEN (at least 16 characters): the router sends it to ask for grants");
       const { Broker: Broker2 } = await Promise.resolve().then(() => (init_server(), server_exports));
+      const { loadOrCreateCa: loadOrCreateCa2 } = await Promise.resolve().then(() => (init_ca(), ca_exports));
+      const { defaultHome: defaultHome2 } = await Promise.resolve().then(() => (init_ledger(), ledger_exports));
+      const { join: join15 } = await import("node:path");
+      const ca = values["no-forward-proxy"] ? void 0 : await loadOrCreateCa2(values["ca-dir"] ?? join15(defaultHome2(), "broker-ca"));
       const broker = new Broker2({
         adminToken: token5,
         // References are read here, with this machine's 1Password sign-in and allow list.
         secrets: local2.secrets,
         ...values["public-url"] ? { publicUrl: values["public-url"] } : {},
+        ...ca ? { proxy: { ca, ...values["proxy-url"] ? { url: values["proxy-url"] } : {} } } : {},
         audit: (e) => console.error(JSON.stringify({ at: (/* @__PURE__ */ new Date()).toISOString(), ...e }))
       });
       const url6 = await broker.listen(Number(values.port ?? process.env["PORT"] ?? 7788), values.host ?? "127.0.0.1");
-      console.error(`sbr broker on ${url6} (gateway /g/\u2026, admin /v1/grants)`);
+      console.error(`sbr broker on ${url6} (gateway /g/\u2026, admin /v1/grants${broker.proxyUrl ? `, forward proxy ${broker.proxyUrl}` : ""})`);
       await new Promise(() => void 0);
       return 0;
     }
@@ -46426,6 +53848,32 @@ router: ${router2.url} \xB7 strategy: ${(await router2.listStrategies()).find((s
       return cmd && cmd !== "help" ? 2 : 0;
   }
 }
+async function environmentCheck(router2, ref2) {
+  const report = await router2.environments.check(ref2, { providers: values.provider, record: !values["no-record"] });
+  if (values.json) return out(report), report.failed ? 1 : 0;
+  out(`environment ${report.name}@${report.version}: ${report.passed} passed, ${report.failed} failed`);
+  for (const p of report.providers) {
+    const net2 = p.network ? ` \xB7 network ${p.network.mode} (${p.network.enforcement})` : "";
+    out(`
+${p.provider}: ${p.status}${p.reason ? ` (${p.reason})` : ""}${net2}`);
+    if (p.rows.length) out(table2([["CHECK", "TARGET", "EXPECT", "RESULT", "DETAIL"], ...p.rows.map((r) => [r.check, r.target ?? "", r.expect, r.result, r.detail ?? ""])]));
+  }
+  return report.failed || report.providers.some((p) => p.status === "failed") ? 1 : 0;
+}
+async function environmentChecks(router2) {
+  const provider = values.provider?.[0];
+  const list2 = await router2.environments.checks(provider ? { provider } : {});
+  if (values.json) return out(list2), 0;
+  if (!list2.length) return out(`no recorded checks${provider ? ` on ${provider}` : ""} (run sbr environment check <name>)`), 0;
+  const rows = [["PROVIDER", "FACET", "RESULT", "CHECKED", "ENVIRONMENT", "NOTE"]];
+  for (const r of list2) {
+    const what = r.facet === "network" && r.enforcement ? `${r.mode ?? ""} (${r.enforcement})` : "";
+    const note = [what, r.reason ?? "", r.failed?.[0] ? rowText(r.failed[0]) : "", r.ignored ?? ""].filter(Boolean).join(" \xB7 ");
+    rows.push([r.provider, r.facet, r.result, at2(r.checkedAt), `${r.environment}@${r.version}`, note]);
+  }
+  out(table2(rows));
+  return 0;
+}
 async function job(router2, sub, id2) {
   const jobs = router2.jobs;
   switch (sub) {
@@ -46439,32 +53887,32 @@ async function job(router2, sub, id2) {
       return out(values.json ? submitted : submitted.id), 0;
     }
     case "resume": {
-      const jobId = need(id2, "job id");
+      const jobId = need2(id2, "job id");
       return drive(jobs, (opts) => jobs.resume(jobId, opts), jobId);
     }
     case "ls": {
-      const list = await jobs.list({ all: values.all });
-      if (values.json) return out(list), 0;
+      const list2 = await jobs.list({ all: values.all });
+      if (values.json) return out(list2), 0;
       const rows = [["ID", "STATE", "STEPS", "PROVIDER", "MOVES", "UPDATED", "NAME"]];
-      for (const j of list) rows.push([j.id, j.state, `${j.cursor}/${j.steps}`, j.provider ?? "", String(j.migrations), at2(j.updatedAt), j.name ?? ""]);
-      out(list.length ? table(rows) : "no jobs");
+      for (const j of list2) rows.push([j.id, j.state, `${j.cursor}/${j.steps}`, j.provider ?? "", String(j.migrations), at2(j.updatedAt), j.name ?? ""]);
+      out(list2.length ? table2(rows) : "no jobs");
       return 0;
     }
     case "status": {
-      const jobId = need(id2, "job id");
+      const jobId = need2(id2, "job id");
       const view = await jobs.get(jobId);
       if (!view) throw new SandboxRouterError("not_found", `no job ${jobId}`);
       out(values.json ? view : jobText(view));
       return 0;
     }
     case "cancel": {
-      const view = await jobs.cancel(need(id2, "job id"));
+      const view = await jobs.cancel(need2(id2, "job id"));
       if (values.json) out(view);
       else out(view.state === "cancelled" ? `job ${view.id} cancelled` : `job ${view.id} already ${view.state}; nothing to cancel`);
       return view.state === "cancelled" ? 0 : 1;
     }
     case "download": {
-      const jobId = need(id2, "job id");
+      const jobId = need2(id2, "job id");
       const data3 = await jobs.workspace(jobId);
       if (!data3) {
         console.error(`sbr: job ${jobId} has no workspace archive yet (none is kept until a step finishes)`);
@@ -46473,10 +53921,10 @@ async function job(router2, sub, id2) {
       const path = values.out ?? `${jobId}.tgz`;
       const tmp = `${path}.${process.pid}.tmp`;
       try {
-        await writeFile5(tmp, data3);
-        await rename4(tmp, path);
+        await writeFile9(tmp, data3);
+        await rename5(tmp, path);
       } catch (err) {
-        await rm5(tmp, { force: true });
+        await rm9(tmp, { force: true });
         throw err;
       }
       console.error(`wrote ${path} (${data3.byteLength} bytes)`);
@@ -46490,7 +53938,7 @@ async function job(router2, sub, id2) {
 async function jobSpec() {
   let base74 = {};
   if (values.file) {
-    const raw = await readFile9(values.file, "utf8");
+    const raw = await readFile14(values.file, "utf8");
     try {
       base74 = JSON.parse(raw);
     } catch (err) {
@@ -46502,7 +53950,7 @@ async function jobSpec() {
   const flags = defined(spec());
   const box47 = base74["sandbox"];
   const sandbox = Object.keys(flags).length && (box47 === void 0 || typeof box47 === "object" && box47 && !Array.isArray(box47)) ? { ...box47, ...flags } : box47;
-  const add = (list, cmds) => cmds && (list === void 0 || Array.isArray(list)) ? [...list ?? [], ...cmds.map((run8) => ({ run: run8 }))] : list;
+  const add = (list2, cmds) => cmds && (list2 === void 0 || Array.isArray(list2)) ? [...list2 ?? [], ...cmds.map((run8) => ({ run: run8 }))] : list2;
   return defined({
     ...base74,
     name: values.name ?? base74["name"],
@@ -46571,7 +54019,7 @@ function eventText(e) {
       return void 0;
   }
 }
-var at2 = (iso6) => iso6 ? iso6.slice(0, 19).replace("T", " ") : "";
+var at2 = (iso7) => iso7 ? iso7.slice(0, 19).replace("T", " ") : "";
 function jobText(v) {
   const lines = [`${v.id}${v.name ? `  ${v.name}` : ""}`, `state     ${v.state}`, `steps     ${v.cursor}/${v.steps} done`];
   if (v.provider) lines.push(`box       ${v.provider} ${v.sandboxId}`);
@@ -46579,15 +54027,15 @@ function jobText(v) {
   if (v.result) {
     const r = v.result;
     lines.push(`output    of step ${r.step} on ${r.provider}, exit ${r.exitCode} (last lines)`);
-    for (const [name, tail2] of [["stdout", r.stdoutTail], ["stderr", r.stderrTail]]) {
-      if (!tail2.trim()) continue;
-      tail2.trimEnd().split("\n").slice(-10).forEach((l, i) => lines.push(`${i ? " ".repeat(10) : `  ${name}  `}${l}`));
+    for (const [name2, tail3] of [["stdout", r.stdoutTail], ["stderr", r.stderrTail]]) {
+      if (!tail3.trim()) continue;
+      tail3.trimEnd().split("\n").slice(-10).forEach((l, i) => lines.push(`${i ? " ".repeat(10) : `  ${name2}  `}${l}`));
     }
   }
   if (v.placements.length) {
     lines.push(`boxes     ${v.placements.length} (${v.migrations} move${v.migrations === 1 ? "" : "s"})`);
     const rows = v.placements.map((p) => ["", p.provider, p.sandboxId, p.lane ?? "", at2(p.placedAt), p.endedAt ? `\u2192 ${at2(p.endedAt)}` : "", p.endReason ?? "current"]);
-    lines.push(table(rows));
+    lines.push(table2(rows));
   }
   const recent = v.history.slice(-10);
   lines.push(`history   last ${recent.length} of ${v.history.length}`);

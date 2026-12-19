@@ -4,6 +4,7 @@
 // credit spent outside the router. The latencies are plausible guesses, not measurements.
 
 import type { ProviderInfo } from "../src/core/types.js";
+import type { EnvironmentSpec } from "../src/core/environments/types.js";
 import { daytonaProvider } from "../src/providers/daytona.js";
 import { dockerProvider } from "../src/providers/docker.js";
 import { e2bProvider } from "../src/providers/e2b.js";
@@ -32,6 +33,19 @@ export interface ProviderModel {
    * part of it. The router doesn't know; once the provider's own meter passes this, creates get a 402.
    */
   trueCreditUsd?: number;
+  /** How long an environment's setup takes here relative to the scenario's base time (CPU and disk speed). Default 1. */
+  setupFactor?: number;
+  /** How long making a prepared artifact takes, for providers whose adapter can (info.prepareVersion). Default 30 s. */
+  snapshotMs?: number;
+}
+
+/** Traffic that names environments, whose setup runs on create unless a prepared build is there. */
+export interface EnvironmentLoad {
+  /** Share of requests that name one of `definitions`, picked evenly. */
+  share: number;
+  definitions: EnvironmentSpec[];
+  /** Each one's setup time at a `setupFactor` of 1, in ms. */
+  setupMs: Record<string, number>;
 }
 
 export interface Scenario {
@@ -45,6 +59,8 @@ export interface Scenario {
    * `fromMs` (offset from the start), so every strategy loses its own favourite.
    */
   outageOfTop?: { fromMs: number; durationMs: number };
+  /** Requests that name environments (the simulator runs queued builds every few minutes, as `sbr serve` does). */
+  environments?: EnvironmentLoad;
 }
 
 export interface ScenarioOptions {
@@ -74,6 +90,35 @@ export function baseProviders(o: Pick<ScenarioOptions, "docker">): ProviderModel
     ...(o.docker ? [model(dockerProvider.info, 1000, 0.3, 0.002)] : []),
   ];
 }
+
+/** Setup speed relative to the base time, and how long a snapshot takes, per provider (guesses). */
+const SETUP: Record<string, { setupFactor: number; snapshotMs: number }> = {
+  modal: { setupFactor: 0.8, snapshotMs: 25_000 },
+  northflank: { setupFactor: 0.8, snapshotMs: 60_000 },
+  freestyle: { setupFactor: 1, snapshotMs: 8_000 }, // memory snapshot
+  vercel: { setupFactor: 1.2, snapshotMs: 20_000 },
+  upstash: { setupFactor: 1.5, snapshotMs: 30_000 },
+  daytona: { setupFactor: 0.9, snapshotMs: 40_000 },
+  e2b: { setupFactor: 1, snapshotMs: 10_000 }, // memory snapshot
+  runloop: { setupFactor: 0.7, snapshotMs: 30_000 },
+  koyeb: { setupFactor: 1.1, snapshotMs: 45_000 },
+  fly: { setupFactor: 1, snapshotMs: 30_000 },
+  docker: { setupFactor: 0.6, snapshotMs: 5_000 },
+};
+
+/** Four environments with 1 to 5 minute setups (dependency installs, a build, a model download). */
+const ENVIRONMENTS: EnvironmentLoad = {
+  share: 0.5,
+  definitions: [
+    { name: "node-web", setup: { script: "npm ci" } },
+    { name: "python-ci", setup: { script: "pip install -r requirements.txt" } },
+    { name: "rust-build", setup: { script: "cargo build --release" } },
+    { name: "ml-eval", setup: { script: "pip install torch && python download_model.py" } },
+  ],
+  setupMs: { "node-web": 60_000, "python-ci": 120_000, "rust-build": 200_000, "ml-eval": 300_000 },
+};
+
+const withSetup = (providers: ProviderModel[]) => providers.map((p) => ({ ...p, ...SETUP[p.info.id] }));
 
 const withModel = (providers: ProviderModel[], id: string, change: Partial<ProviderModel>) =>
   providers.map((p) => (p.info.id === id ? { ...p, ...change } : p));
@@ -125,6 +170,23 @@ export const scenarios: Record<string, (o: ScenarioOptions) => Scenario> = {
         runloop: { freeTier: { kind: "one-time-credit", usd: 2 } },
       },
     },
+  }),
+
+  environments: (o) => ({
+    name: "environments",
+    description:
+      "Half the requests name one of four environments whose setup takes 1 to 5 minutes; preparation is lazy (a create without a build queues one, run every 2 minutes as sbr serve does), so later boxes on a provider with a build skip setup.",
+    providers: withSetup(baseProviders(o)),
+    config: { environments: { prepare: "lazy" } },
+    environments: ENVIRONMENTS,
+  }),
+
+  "environments-cold": (o) => ({
+    name: "environments-cold",
+    description: "The environments traffic with preparation off (environments.prepare: explicit): every box runs its setup on create, as before preparation existed.",
+    providers: withSetup(baseProviders(o)),
+    config: { environments: { prepare: "explicit" } },
+    environments: ENVIRONMENTS,
   }),
 
   "external-usage": (o) => ({

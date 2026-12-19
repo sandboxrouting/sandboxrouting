@@ -20,6 +20,17 @@
 //                                                connection the hosted router reads op:// references with, or 409
 //   DELETE /v1/onepassword?expectedVersion=n     admin   forgets the token, or 409
 //   GET  /v1/config, PUT /v1/config {config, expectedVersion}   admin   routing config for the hosted router
+//   (environments: admin keys and sign-ins read and change them; router keys read the ones their
+//   key's `environments` globs allow, and never change any. Member-scoped ones: their owner only)
+//   GET  /v1/environments                         admin, router   [{name, scope, version, hash, …}], mayEdit
+//   GET  /v1/environments/:name[?version=n|hash]  admin, router   one version's definition (references only)
+//   PUT  /v1/environments/:name    admin  {spec, baseVersion, scope?, note?, draft?} → 201 the new version
+//                                         (200 when nothing changed); 409 with how it stands if baseVersion is stale
+//   DELETE /v1/environments/:name?baseVersion=n   admin   marks it deleted (versions stay), or 409
+//   POST /v1/environments/:name/promote  admin  {version, baseVersion} → the draft published and current, or 409
+//   GET  /v1/environments/:name/versions, /events  admin, router   history, newest first
+//   POST /v1/environments/:name/plan     admin, router  {version?, spec?, request?} → per provider, how it would
+//                                         be honoured or why not (the caller's account router; 404 when not set up)
 //   POST /v1/sweep                  sweep token (all accounts) or admin key (its own account)
 //   GET  /v1/operator/stats?days=30 operator token: every account's people, usage and reliability (404 without SBR_OPERATOR_TOKEN)
 //   GET  /health, /healthz          checks the database (Cloud Run's front end swallows paths ending in z, so it gets /health)
@@ -38,12 +49,45 @@ import type { SecretBox } from "./secrets.js";
 import { getConfig, listCredentials, removeCredentials, removeSource, saveConfig, saveCredentials, saveSource } from "./vault.js";
 import { ONEPASSWORD_ID, ONEPASSWORD_TOKEN, catalogEntry, checkCredentials, checkHostedConfig, checkOnePasswordToken } from "./hosted.js";
 import { resolvePlugins, type Action, type BackPlugins, type Principal, type Scope } from "./plugins.js";
+import {
+  ENVIRONMENT_GLOB,
+  checkSpec,
+  configEnvironmentsProblem,
+  deleteEnvironment,
+  getEnvironment,
+  listEnvironments,
+  listEvents,
+  listVersions,
+  promoteDraft,
+  saveEnvironment,
+  viewerFor,
+  type WriteOutcome,
+} from "./environments.js";
+import { COUNTER, ENVIRONMENT_NAME, HASH, type EnvironmentSpec } from "./router.js";
 import * as reads from "./reads.js";
 import { sweep } from "./sweep.js";
 import { deliverUsage } from "./usage.js";
 import { operatorStats } from "./operator.js";
 import { dbNow } from "./derive.js";
-import type { ApiError, AuthConfig, ConnectionResult, CreatedKey, CredentialsView, KeysView, RouterConfigView, SignedIn } from "./api.js";
+import type {
+  ApiError,
+  AuthConfig,
+  ConnectionResult,
+  CreatedKey,
+  CredentialsView,
+  EnvironmentBuildView,
+  EnvironmentBuildsView,
+  EnvironmentDeleted,
+  EnvironmentPrepareView,
+  EnvironmentEventsView,
+  EnvironmentSaved,
+  EnvironmentVersionsView,
+  EnvironmentView,
+  EnvironmentsView,
+  KeysView,
+  RouterConfigView,
+  SignedIn,
+} from "./api.js";
 
 export interface AppOptions {
   db: Db;
@@ -56,13 +100,70 @@ export interface AppOptions {
   secrets?: SecretBox;
   /** Lets whoever runs this back read stats across every account (SBR_OPERATOR_TOKEN). Without it, /v1/operator answers 404. */
   operatorToken?: string;
+  /**
+   * Plans an environment on the caller's own account router (hosted-router/server.ts
+   * environmentPlanner), for POST /v1/environments/:name/plan. Without it, that route answers 404.
+   * `request`: the rest of a create request, merged over the environment as a create would.
+   */
+  planEnvironment?: (p: Principal, environment: string | EnvironmentSpec, request: Record<string, unknown>) => Promise<unknown>;
+  /**
+   * An environment's prepared builds on the caller's account router, and queuing new ones
+   * (hosted-router/server.ts environmentBuilder), for GET /v1/environments/:name/builds and
+   * POST /v1/environments/:name/prepare. Without it, those routes answer 404.
+   */
+  environmentBuilds?: {
+    builds: (p: Principal, environment: string) => Promise<BuildViewLike[]>;
+    prepare: (p: Principal, environment: string, providers?: string[]) => Promise<{ name: string; version: string; builds: BuildViewLike[]; skipped: { provider: string; reason: string }[] }>;
+  };
   /** Logs errors the client can't see; default console.error. */
   log?: (msg: string, err?: unknown) => void;
 }
 
 type Env = { Variables: { principal: Principal } };
 
-const fail = (c: Context, status: 400 | 401 | 402 | 403 | 404 | 409 | 413 | 429 | 500 | 502, code: string, message: string, extra: Partial<ApiError["error"]> = {}) =>
+/** What the router's `environments.builds` answers per build (src/core/environments/builds.ts BuildView), as far as the API shows it. */
+export interface BuildViewLike {
+  provider: string;
+  hash: string;
+  version: string;
+  state: EnvironmentBuildView["state"];
+  status: EnvironmentBuildView["status"];
+  usable: boolean;
+  current?: boolean;
+  why?: string;
+  bytes?: number;
+  attempts: number;
+  lastError?: string;
+  buildMs?: number;
+  createdAt: string;
+  updatedAt: string;
+  readyAt?: string;
+  usedAt?: string;
+  expiresAt?: string;
+}
+
+/** A build as the API shows it: references and timings, nothing about who holds its lease. */
+const buildView = (b: BuildViewLike, current?: boolean): EnvironmentBuildView => ({
+  provider: b.provider,
+  hash: b.hash,
+  version: b.version,
+  state: b.state,
+  status: b.status,
+  usable: b.usable,
+  current: current ?? b.current ?? false,
+  why: b.why ?? null,
+  bytes: b.bytes ?? null,
+  attempts: b.attempts,
+  lastError: b.lastError ?? null,
+  buildMs: b.buildMs ?? null,
+  createdAt: b.createdAt,
+  updatedAt: b.updatedAt,
+  readyAt: b.readyAt ?? null,
+  usedAt: b.usedAt ?? null,
+  expiresAt: b.expiresAt ?? null,
+});
+
+const fail = (c: Context, status: 400 | 401 | 402 | 403 | 404 | 409 | 413 | 422 | 429 | 500 | 502, code: string, message: string, extra: Partial<ApiError["error"]> = {}) =>
   c.json({ error: { code, message, ...extra } } satisfies ApiError, status);
 
 const intParam = (v: string | undefined, def: number, min: number, max: number) => {
@@ -178,11 +279,24 @@ export function createApp(opts: AppOptions): Hono<Env> {
   });
   app.get("/v1/usage", guard(["admin"], "read"), async (c) => c.json(await reads.usage(db, c.get("principal").accountId, intParam(c.req.query("days"), 30, 1, 366))));
   app.get("/v1/providers", guard(["admin"], "read"), async (c) => c.json(await reads.providers(db, c.get("principal").accountId)));
+  /** `?environment=name` (every version) or `name@7`/`name@<hash>`; undefined when absent, null when malformed. */
+  const environmentQuery = (c: Context) => {
+    const e = c.req.query("environment");
+    if (e === undefined || e === "") return undefined;
+    const [name, version, ...rest] = e.split("@");
+    return ENVIRONMENT_NAME.test(name ?? "") && !rest.length && (version === undefined || COUNTER.test(version) || HASH.test(version)) ? e : null;
+  };
   app.get("/v1/sandboxes", guard(["admin"], "read"), async (c) => {
     const view = c.req.query("view") === "recent" ? "recent" : "live";
-    return c.json(await reads.sandboxes(db, c.get("principal").accountId, view, intParam(c.req.query("limit"), 100, 1, 500)));
+    const environment = environmentQuery(c);
+    if (environment === null) return fail(c, 400, "invalid", "environment is a name, or name@version");
+    return c.json(await reads.sandboxes(db, c.get("principal").accountId, view, intParam(c.req.query("limit"), 100, 1, 500), environment));
   });
-  app.get("/v1/jobs", guard(["admin"], "read"), async (c) => c.json(await reads.jobs(db, c.get("principal").accountId, intParam(c.req.query("limit"), 100, 1, 500))));
+  app.get("/v1/jobs", guard(["admin"], "read"), async (c) => {
+    const environment = environmentQuery(c);
+    if (environment === null) return fail(c, 400, "invalid", "environment is a name, or name@version");
+    return c.json(await reads.jobs(db, c.get("principal").accountId, intParam(c.req.query("limit"), 100, 1, 500), environment));
+  });
   app.get("/v1/refusals", guard(["admin"], "read"), async (c) => c.json(await reads.refusals(db, c.get("principal").accountId, intParam(c.req.query("days"), 30, 1, 366))));
 
   // ---------------------------------------------------------------- keys
@@ -195,15 +309,22 @@ export function createApp(opts: AppOptions): Hono<Env> {
     return c.json(out);
   });
 
-  const newKey = z.object({ name: z.string().trim().min(1).max(100), scope: z.enum(["ingest", "admin", "router"]) }).strict();
+  const newKey = z
+    .object({
+      name: z.string().trim().min(1).max(100),
+      scope: z.enum(["ingest", "admin", "router"]),
+      environments: z.array(z.string().regex(ENVIRONMENT_GLOB)).max(100).optional(),
+    })
+    .strict();
   app.post("/v1/keys", guard(["admin"], "keys.manage"), async (c) => {
     const parsed = newKey.safeParse(await c.req.json().catch(() => undefined));
-    if (!parsed.success) return fail(c, 400, "invalid", "send { name, scope: \"ingest\" | \"admin\" | \"router\" }");
+    if (!parsed.success) return fail(c, 400, "invalid", "send { name, scope: \"ingest\" | \"admin\" | \"router\", environments?: [\"name or glob\"] }");
+    if (parsed.data.environments && parsed.data.scope !== "router") return fail(c, 400, "invalid", "only a router key takes environments: admin keys see every one, ingest keys none");
     const p = c.get("principal");
     const out = await db.tx(async (q) => {
       await lockAccount(q, p.accountId);
       if (!(await plugins.auth.stillAuthorized(p, q))) return undefined;
-      return createKey(q, p.accountId, parsed.data.name, parsed.data.scope);
+      return createKey(q, p.accountId, parsed.data.name, parsed.data.scope, [...new Set(parsed.data.environments ?? ["*"])]);
     });
     if (!out) return fail(c, 401, "unauthorized", "Your key or sign-in was revoked meanwhile.");
     return c.json(out satisfies CreatedKey, 201);
@@ -312,11 +433,212 @@ export function createApp(opts: AppOptions): Hono<Env> {
     if (!parsed.success) return fail(c, 400, "invalid", "send { config, expectedVersion }");
     const checked = checkHostedConfig(parsed.data.config);
     if (!checked.ok) return fail(c, 400, "invalid", checked.message);
+    const envProblem = configEnvironmentsProblem(checked.config);
+    if (envProblem) return fail(c, 400, "invalid", envProblem);
     const p = c.get("principal");
     const out = await locked(p, async (q) => saveConfig(q, p, checked.config, parsed.data.expectedVersion, new Date(await dbNow(q)).toISOString()));
     if ("unauthorized" in out) return revokedMeanwhile(c);
     if (out.value.outcome === "stale") return fail(c, 409, "stale", "The config changed since you loaded it. Here is how it stands now.", { config: out.value.view });
     return c.json(out.value.view satisfies RouterConfigView);
+  });
+
+  // ---------------------------------------------------------------- environments
+  const readOnly = <T>(fn: (q: Queryable) => Promise<T>) => db.tx(fn, { isolation: "repeatable read", readOnly: true });
+  const envName = (c: Context) => {
+    const n = c.req.param("name") ?? "";
+    return ENVIRONMENT_NAME.test(n) ? n : undefined;
+  };
+  const noEnvironment = (c: Context, name: string) => fail(c, 404, "not_found", `no environment ${name}`);
+  /** A write's outcome as the API answers it. */
+  const answer = (c: Context, out: WriteOutcome) => {
+    switch (out.outcome) {
+      case "saved":
+        return c.json({ environment: out.view, outcome: "saved", widens: out.widens } satisfies EnvironmentSaved, 201);
+      case "unchanged":
+        return c.json({ environment: out.view, outcome: "unchanged", widens: [] } satisfies EnvironmentSaved);
+      case "promoted":
+        return c.json({ environment: out.view, outcome: "promoted", widens: out.widens } satisfies EnvironmentSaved);
+      case "deleted":
+        return c.json({ name: out.name, deleted: true, version: out.version } satisfies EnvironmentDeleted);
+      case "stale":
+        return fail(
+          c,
+          409,
+          "stale",
+          out.view ? "This environment changed since you loaded it. Here is how it stands now." : "This environment was deleted (or never existed) since you loaded it: save with baseVersion 0 to make it.",
+          out.view ? { environment: out.view } : {},
+        );
+      case "taken":
+        return fail(c, 409, "taken", out.message);
+      case "not_found":
+        return fail(c, 404, "not_found", out.message);
+      case "invalid":
+        return fail(c, 400, "invalid", out.message);
+      case "forbidden":
+        return fail(c, 403, "wrong_scope", out.message);
+    }
+  };
+
+  app.get("/v1/environments", guard(["admin", "router"], "read"), async (c) => {
+    const p = c.get("principal");
+    return c.json((await readOnly(async (q) => listEnvironments(q, await viewerFor(q, p)))) satisfies EnvironmentsView);
+  });
+
+  app.get("/v1/environments/:name", guard(["admin", "router"], "read"), async (c) => {
+    const name = envName(c);
+    if (!name) return fail(c, 404, "not_found", "no such environment");
+    const version = c.req.query("version") || undefined;
+    if (version !== undefined && !COUNTER.test(version) && !HASH.test(version)) return fail(c, 400, "invalid", "version is a number (7) or a content hash (12 hex characters)");
+    const p = c.get("principal");
+    const out = await readOnly(async (q) => getEnvironment(q, await viewerFor(q, p), name, version));
+    return out ? c.json(out satisfies EnvironmentView) : noEnvironment(c, version ? `${name}@${version}` : name);
+  });
+
+  const saveEnv = z
+    .object({
+      spec: z.unknown(),
+      baseVersion: version,
+      scope: z.enum(["account", "member"]).optional(),
+      note: z.string().trim().max(500).optional(),
+      draft: z.boolean().optional(),
+    })
+    .strict();
+  app.put("/v1/environments/:name", bodyLimit({ maxSize: 512 * 1024, onError: (c) => fail(c, 413, "too_large", "at most 512 KiB") }), guard(["admin"], "environments.manage"), async (c) => {
+    const name = envName(c);
+    if (!name) return fail(c, 400, "invalid", "an environment name is 1 to 64 of a-z, 0-9 and '-', starting with a letter or digit");
+    const parsed = saveEnv.safeParse(await c.req.json().catch(() => undefined));
+    if (!parsed.success) return fail(c, 400, "invalid", "send { spec, baseVersion (0 for a new one), scope?: \"account\" | \"member\", note?, draft? }");
+    const checked = checkSpec(name, parsed.data.spec);
+    if (!checked.ok) return fail(c, 400, "invalid", checked.message);
+    const p = c.get("principal");
+    const { baseVersion, scope, note, draft } = parsed.data;
+    const out = await locked(p, async (q) =>
+      saveEnvironment(q, p, await viewerFor(q, p), { spec: checked.spec, baseVersion, ...(scope ? { scope } : {}), ...(note ? { note } : {}), ...(draft ? { draft } : {}) }),
+    );
+    if ("unauthorized" in out) return revokedMeanwhile(c);
+    return answer(c, out.value);
+  });
+
+  app.delete("/v1/environments/:name", guard(["admin"], "environments.manage"), async (c) => {
+    const name = envName(c);
+    if (!name) return fail(c, 404, "not_found", "no such environment");
+    const base = version.safeParse(Number(c.req.query("baseVersion") ?? "NaN"));
+    if (!base.success) return fail(c, 400, "invalid", "send ?baseVersion=<the version you saw>");
+    const p = c.get("principal");
+    const out = await locked(p, async (q) => deleteEnvironment(q, p, await viewerFor(q, p), name, base.data));
+    if ("unauthorized" in out) return revokedMeanwhile(c);
+    return answer(c, out.value);
+  });
+
+  const promoteBody = z.object({ version: z.number().int().min(1).max(2 ** 31 - 2), baseVersion: version }).strict();
+  app.post("/v1/environments/:name/promote", guard(["admin"], "environments.manage"), async (c) => {
+    const name = envName(c);
+    if (!name) return fail(c, 404, "not_found", "no such environment");
+    const parsed = promoteBody.safeParse(await c.req.json().catch(() => undefined));
+    if (!parsed.success) return fail(c, 400, "invalid", "send { version: <the draft>, baseVersion: <the current version you compared it with> }");
+    const p = c.get("principal");
+    const out = await locked(p, async (q) => promoteDraft(q, p, await viewerFor(q, p), name, parsed.data.version, parsed.data.baseVersion));
+    if ("unauthorized" in out) return revokedMeanwhile(c);
+    return answer(c, out.value);
+  });
+
+  app.get("/v1/environments/:name/versions", guard(["admin", "router"], "read"), async (c) => {
+    const name = envName(c);
+    if (!name) return fail(c, 404, "not_found", "no such environment");
+    const p = c.get("principal");
+    const out = await readOnly(async (q) => listVersions(q, await viewerFor(q, p), name));
+    return out ? c.json(out satisfies EnvironmentVersionsView) : noEnvironment(c, name);
+  });
+
+  app.get("/v1/environments/:name/events", guard(["admin", "router"], "read"), async (c) => {
+    const name = envName(c);
+    if (!name) return fail(c, 404, "not_found", "no such environment");
+    const p = c.get("principal");
+    const out = await readOnly(async (q) => listEvents(q, await viewerFor(q, p), name, intParam(c.req.query("limit"), 100, 1, 500)));
+    return out ? c.json(out satisfies EnvironmentEventsView) : noEnvironment(c, name);
+  });
+
+  const planBody = z
+    .object({
+      version: z.union([z.string(), z.number()]).optional(),
+      spec: z.unknown().optional(),
+      request: z.record(z.unknown()).optional(),
+    })
+    .strict();
+  app.post("/v1/environments/:name/plan", bodyLimit({ maxSize: 512 * 1024, onError: (c) => fail(c, 413, "too_large", "at most 512 KiB") }), guard(["admin", "router"], "read"), async (c) => {
+    const planner = opts.planEnvironment;
+    if (!planner) return fail(c, 404, "planner_off", "Planning environments isn't set up on this server (it needs SBR_KMS_KEY or SBR_SECRETS_KEY, as the hosted router does).");
+    const name = envName(c);
+    if (!name) return fail(c, 404, "not_found", "no such environment");
+    const parsed = planBody.safeParse((await c.req.json().catch(() => undefined)) ?? {});
+    if (!parsed.success) return fail(c, 400, "invalid", "send { version?, spec?, request? }");
+    const { spec, request } = parsed.data;
+    const ver = parsed.data.version === undefined ? undefined : String(parsed.data.version);
+    if (ver !== undefined && !COUNTER.test(ver) && !HASH.test(ver)) return fail(c, 400, "invalid", "version is a number (7) or a content hash (12 hex characters)");
+    let environment: string | EnvironmentSpec = ver ? `${name}@${ver}` : name;
+    if (spec !== undefined) {
+      // An unsaved definition (the editor's form): planned as it is, without saving anything.
+      const checked = checkSpec(name, spec);
+      if (!checked.ok) return fail(c, 400, "invalid", checked.message);
+      environment = checked.spec;
+    }
+    try {
+      return c.json((await planner(c.get("principal"), environment, request ?? {})) as Record<string, unknown>);
+    } catch (err) {
+      const kind = (err as { kind?: string }).kind;
+      if (kind === "invalid") return fail(c, 400, "invalid", (err as Error).message);
+      throw err;
+    }
+  });
+
+  const buildsOff = (c: Context) =>
+    fail(c, 404, "builds_off", "Prepared builds aren't set up on this server (they need SBR_KMS_KEY or SBR_SECRETS_KEY, as the hosted router does).");
+  const routerFailure = (c: Context, err: unknown) => {
+    const kind = (err as { kind?: string }).kind;
+    if (kind === "not_found") return fail(c, 404, "not_found", (err as Error).message);
+    if (kind === "invalid" || kind === "unsupported") return fail(c, 400, "invalid", (err as Error).message);
+    throw err;
+  };
+  app.get("/v1/environments/:name/builds", guard(["admin", "router"], "read"), async (c) => {
+    const builder = opts.environmentBuilds;
+    if (!builder) return buildsOff(c);
+    const name = envName(c);
+    if (!name) return fail(c, 404, "not_found", "no such environment");
+    const p = c.get("principal");
+    if (!(await readOnly(async (q) => getEnvironment(q, await viewerFor(q, p), name)))) return noEnvironment(c, name);
+    try {
+      const builds = await builder.builds(p, name);
+      return c.json({ now: new Date(await dbNow(db)).toISOString(), name, builds: builds.map((b) => buildView(b)) } satisfies EnvironmentBuildsView);
+    } catch (err) {
+      return routerFailure(c, err);
+    }
+  });
+
+  const prepareBody = z.object({ providers: z.array(z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/)).min(1).max(50).optional() }).strict();
+  app.post("/v1/environments/:name/prepare", guard(["admin"], "environments.manage"), async (c) => {
+    const builder = opts.environmentBuilds;
+    if (!builder) return buildsOff(c);
+    const name = envName(c);
+    if (!name) return fail(c, 404, "not_found", "no such environment");
+    const parsed = prepareBody.safeParse((await c.req.json().catch(() => undefined)) ?? {});
+    if (!parsed.success) return fail(c, 400, "invalid", "send { providers?: [\"e2b\", …] }");
+    const p = c.get("principal");
+    if (!(await readOnly(async (q) => getEnvironment(q, await viewerFor(q, p), name)))) return noEnvironment(c, name);
+    try {
+      const out = await builder.prepare(p, name, parsed.data.providers);
+      return c.json(
+        {
+          now: new Date(await dbNow(db)).toISOString(),
+          name: out.name,
+          version: out.version,
+          builds: out.builds.map((b) => buildView(b, true)),
+          skipped: out.skipped,
+        } satisfies EnvironmentPrepareView,
+        202,
+      );
+    } catch (err) {
+      return routerFailure(c, err);
+    }
   });
 
   // ---------------------------------------------------------------- sweep

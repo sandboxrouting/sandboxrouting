@@ -51,6 +51,8 @@ async function workspace(ctx: ProviderContext): Promise<string> {
 export const boxcomputeProvider = defineProvider({
   info: {
     id: "boxcompute",
+    // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+    envAtCreate: false,
     name: "BoxCompute",
     homepage: "https://boxcompute.ai",
     env: ["BOXCOMPUTE_API_KEY"],

@@ -11,7 +11,8 @@ import type { AccountCredentials } from "./credentials.js";
 import type { AccountSecrets } from "./onepassword.js";
 import { PostgresLedger } from "./ledger.js";
 import { HostedBrokerClient } from "./broker.js";
-import { hostedAdapters, observeInto, OWNER_KEY, providerSnapshots, SandboxRouter, toRouterConfig, type ProviderAdapter } from "./from-router.js";
+import { PostgresEnvironmentStore } from "../environments.js";
+import { ENVIRONMENT_KEY, hostedAdapters, observeInto, OWNER_KEY, providerSnapshots, SandboxRouter, toRouterConfig, type ProviderAdapter } from "./from-router.js";
 
 export interface AccountRouterDeps {
   db: Db;
@@ -28,15 +29,19 @@ export interface AccountRouterDeps {
   /** The router's version, recorded on the account's "hosted" install. */
   version: string;
   now?: () => number;
+  /** How often a box's detached setup is polled while it comes up. Default the router's (2 s). Tests shorten it. */
+  bringUpPollMs?: number;
   log: (msg: string, err?: unknown) => void;
 }
 
 /**
  * Sandbox metadata the hosted router reports to the dashboard's tables: who made each sandbox,
- * and the GitHub Actions run it belongs to. Nothing else a caller puts in metadata leaves the ledger.
+ * the environment it was made from (`name@version`), and the GitHub Actions run it belongs to.
+ * Nothing else a caller puts in metadata leaves the ledger.
  */
 export const HOSTED_METADATA_KEYS = [
   OWNER_KEY,
+  ENVIRONMENT_KEY,
   "github.repository",
   "github.workflow_ref",
   "github.run_id",
@@ -92,6 +97,8 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
         db,
         accountId,
         url: deps.brokerUrl,
+        // Readable grants' tokens are sealed with the same KEK as the account's saved keys.
+        box: deps.credentials.box,
         // The broker reads with the saved connection, never the request's header token.
         savedSecrets: () => deps.accountSecrets.for(db, accountId, config),
         ...("principal" in acting ? { principal: acting.principal, authorized: (q) => plugins.auth.stillAuthorized(acting.principal, q) } : {}),
@@ -105,9 +112,17 @@ export async function accountRouter(deps: AccountRouterDeps, acting: Acting): Pr
     maxLive: deps.maxLive,
     now,
     compactAfterDays: HOSTED_COMPACT_AFTER_DAYS,
+    ...(deps.bringUpPollMs !== undefined ? { bringUp: { pollMs: deps.bringUpPollMs } } : {}),
+    // A create from an environment with setup queues its build (config environments.prepare can say
+    // "explicit"); the hosted sweep runs queued builds, a few per account per run (server.ts).
+    prepare: "lazy",
     secrets,
+    // Read from Postgres on every lookup, for this caller: its scope, sign-in and key allow list.
+    environments: new PostgresEnvironmentStore(db, "principal" in acting ? { principal: acting.principal } : { accountId }),
     ...owner,
     ...(broker ? { broker } : {}),
+    // Keys here are saved per account (the dashboard's Provider keys), not read from variables.
+    unconfigured: (a) => `no key saved for ${a.info.name} (the dashboard's Provider keys page)`,
   });
 }
 

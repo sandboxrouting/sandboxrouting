@@ -6,11 +6,14 @@
 import { packageVersion } from "../version.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { SandboxRouter } from "../core/router.js";
+import { checkCallerVersion, type SandboxRouter } from "../core/router.js";
 import { asAgentCall } from "../core/secrets/index.js";
 import { strategyNameFor } from "../core/config.js";
 import { classify, SandboxRouterError } from "../core/errors.js";
 import type { JobManagerApi, JobRunOptions, JobSpec, JobView } from "../core/jobs/types.js";
+import { widenings } from "../core/environments/diff.js";
+import type { EnvironmentVersion } from "../core/environments/types.js";
+import type { BuildView } from "../core/environments/builds.js";
 
 const text = (value: unknown) => ({
   content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
@@ -38,6 +41,12 @@ const envSchema = z
 
 /** Where a sandbox goes. create_sandbox takes these, and so does run_job's `sandbox`. */
 const sandboxSpec = {
+  environment: z
+    .string()
+    .optional()
+    .describe(
+      "A named environment from list_environments (name, or name@version). The box comes set up already: its repositories, files and setup script are in place before it is returned, so don't redo them. Its network allows only what the environment says (get_environment shows it): don't try to install from or reach other hosts. Your other fields merge over its defaults and may only narrow its security fields; widening an environment needs a person",
+    ),
   image: z.string().optional().describe("OCI image, e.g. python:3.12-slim (only providers that run custom images)"),
   timeoutSec: z.number().int().positive().optional().describe("Lifetime in seconds (default 300)"),
   cpu: z.number().positive().optional(),
@@ -166,6 +175,62 @@ async function follow(jobs: JobManagerApi, go: (opts: JobRunOptions) => Promise<
   return text({ ...jobSummary(now), note: `Still running after ${wait} s; it goes on in the background. Poll job_status with id ${id}.` });
 }
 
+/** A glob over environment names: `*` any run of characters, `?` one. */
+export function globMatch(glob: string, name: string): boolean {
+  const re = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${re}$`).test(name);
+}
+
+/**
+ * Whether an MCP client may name this environment (config `environments.mcp.mayUse`). Throws an
+ * invalid-request error saying why not. Opting out of the router's default environment (`""`) is
+ * refused too: the default is the person's choice for every box, not the agent's.
+ */
+function checkMayUse(router: SandboxRouter, ref: string | undefined): void {
+  if (ref === undefined) return;
+  const cfg = router.config.environments;
+  if (ref === "") {
+    if (cfg.default) throw new SandboxRouterError("invalid", `this router makes every box from environment ${cfg.default}; an MCP client can't opt out of it (only a person can, in the router's config)`);
+    return;
+  }
+  const name = ref.split("@", 1)[0]!;
+  if (!cfg.mcp.mayUse.some((g) => globMatch(g, name))) {
+    throw new SandboxRouterError("invalid", `environment ${name} isn't one an MCP client may use here (environments.mcp.mayUse: ${cfg.mcp.mayUse.join(", ") || "none"}); a person can allow it in the router's config`);
+  }
+}
+
+/** checkMayUse, and for what makes or changes a box, that the reference names the current version (`checkCallerVersion`). */
+async function checkMayMake(router: SandboxRouter, ref: string | undefined): Promise<void> {
+  checkMayUse(router, ref);
+  await checkCallerVersion(router, ref);
+}
+
+/** How a person widens an environment, for an error an agent reads. */
+function wideningHint(router: SandboxRouter, name: string): string {
+  return router.config.environments.mcp.mayPropose
+    ? `only a person can widen environment ${name}: propose the change with propose_environment_change, and a person promotes it`
+    : `only a person can widen environment ${name} (they edit its definition); ask them`;
+}
+
+/** What an agent should know about an environment before using it: what is set up, and what its network allows. */
+function environmentBrief(v: EnvironmentVersion) {
+  const e = v.spec;
+  return {
+    name: v.name,
+    version: v.version,
+    ...(e.description ? { description: e.description } : {}),
+    network: e.network ?? { mode: "open" },
+    setUp: {
+      repos: (e.repos ?? []).map((r) => ({ url: r.url, path: r.path, ref: r.ref })),
+      files: Object.keys(e.files ?? {}),
+      setupScript: e.setup?.script !== undefined,
+      ready: e.setup?.ready?.command,
+    },
+    variables: Object.keys(e.env ?? {}),
+    secrets: Object.keys(e.secrets ?? {}),
+  };
+}
+
 export interface McpServerOptions {
   version?: string;
   /**
@@ -174,6 +239,18 @@ export interface McpServerOptions {
    * Default true.
    */
   jobs?: boolean;
+  /**
+   * false leaves out propose_environment_change, for a host that serves its own (the hosted router
+   * saves drafts in Postgres, not in an environments/ directory). Default true, when config
+   * environments.mcp.mayPropose is on.
+   */
+  proposeTool?: boolean;
+  /**
+   * The providers check_environment runs, given what the client named: the host's own limits (the
+   * hosted router: its catalog, a few per call; src/hosted/checks.ts). Throws to refuse. Default:
+   * those named, or every provider the environment routes to.
+   */
+  checkProviders?: (ref: string, providers?: string[]) => Promise<string[]>;
 }
 
 export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | string = {}): McpServer {
@@ -214,10 +291,213 @@ export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | 
     },
     (spec) =>
       guarded(async () => {
-        const sbx = await router.create(spec);
-        return { id: sbx.id, provider: sbx.provider, route: sbx.route, sandbox: await sbx.info() };
+        await checkMayMake(router, spec.environment);
+        let sbx;
+        try {
+          sbx = await router.create(spec);
+        } catch (raw) {
+          const err = classify(raw);
+          // The merge refused the request (it asked for more than the environment gives): say who can widen it.
+          const named = (spec.environment || router.config.environments.default)?.split("@", 1)[0];
+          if (err.kind === "invalid" && named && err.message.startsWith(`environment ${named}: `)) throw new SandboxRouterError("invalid", `${err.message} (${wideningHint(router, named)})`, err.provider, { cause: raw });
+          throw raw;
+        }
+        const made = sbx.environment && (await router.environments.get(`${sbx.environment.name}@${sbx.environment.version}`));
+        return {
+          id: sbx.id,
+          provider: sbx.provider,
+          route: sbx.route,
+          sandbox: await sbx.info(),
+          ...(made ? { environment: { ...environmentBrief(made), start: sbx.environment!.start, enforcement: sbx.environment!.network.enforcement, bringUp: sbx.environment!.bringUp } } : {}),
+        };
       }),
   );
+
+  server.registerTool(
+    "list_environments",
+    {
+      description:
+        "List the named environments you may use: for each, what is set up in a box made from it (repositories, files, a setup script) and what its network allows. Pass a name as `environment` to create_sandbox or run_job's sandbox.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    () =>
+      guarded(async () => {
+        const globs = router.config.environments.mcp.mayUse;
+        const out = [];
+        for (const s of await router.environments.list()) {
+          if (!globs.some((g) => globMatch(g, s.name))) continue;
+          const v = await router.environments.get(s.name);
+          if (v) out.push(environmentBrief(v));
+        }
+        return out;
+      }),
+  );
+
+  server.registerTool(
+    "get_environment",
+    {
+      description:
+        "One environment's whole definition (name, or name@version): start image or templates, variables (plain values; secrets as op:// references, never values), brokered secrets, network policy, repositories, files and setup.",
+      inputSchema: { name: z.string().describe("name or name@version") },
+      annotations: { readOnlyHint: true },
+    },
+    ({ name }) =>
+      guarded(async () => {
+        checkMayUse(router, name);
+        const v = await router.environments.get(name);
+        if (!v) throw new SandboxRouterError("not_found", `environment ${JSON.stringify(name)} not found`);
+        return v;
+      }),
+  );
+
+  server.registerTool(
+    "plan_environment",
+    {
+      description:
+        "Which providers can make a box from an environment, and how (start, network enforcement, setup, repositories, variables), or why each can't; plus the order the router would try them in. Nothing is created.",
+      inputSchema: {
+        name: z.string().describe("name or name@version"),
+        spec: z.object(sandboxSpec).omit({ environment: true }).optional().describe("Request fields to merge over the environment, as create_sandbox would"),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    ({ name, spec }) =>
+      guarded(async () => {
+        checkMayUse(router, name);
+        const r = await router.environments.plan(name, spec ?? {});
+        return {
+          name: r.name,
+          version: r.version,
+          order: r.route.ordered.map((e) => ({ provider: e.provider, lane: e.lane })),
+          providers: r.providers.map((p) => (p.skipped !== undefined ? { provider: p.provider, skipped: p.skipped } : { provider: p.provider, plan: p.plan })),
+        };
+      }),
+  );
+
+  /** A build as an agent needs it: where it stands, why, and how big. */
+  const buildBrief = (b: BuildView) => ({
+    provider: b.provider,
+    status: b.status,
+    usable: b.usable,
+    ...(b.current !== undefined ? { current: b.current } : {}),
+    ...(b.why ? { why: b.why } : {}),
+    attempts: b.attempts,
+    ...(b.ref ? { ref: b.ref } : {}),
+    ...(b.bytes !== undefined ? { bytes: b.bytes } : {}),
+    ...(b.buildMs !== undefined ? { buildMs: b.buildMs } : {}),
+    ...(b.lastError ? { lastError: b.lastError } : {}),
+    createdAt: b.createdAt,
+    ...(b.readyAt ? { readyAt: b.readyAt } : {}),
+  });
+
+  server.registerTool(
+    "prepare_environment",
+    {
+      description:
+        "Set an environment up once per provider and keep the result (a prepared artifact), so later boxes from it start with setup already done. Queues a build on each provider (default: every provider routing would use that can prepare); builds run in the background, so poll environment_builds. Spends the provider's free tier or credit and its storage like a box would.",
+      inputSchema: {
+        name: z.string().describe("name or name@version"),
+        providers: z.array(z.string()).optional().describe("Only these provider ids"),
+        wait: z.boolean().optional().describe(o.jobs === false ? "Ignored here: builds run in the background" : "Run the builds here and answer once each is ready or failed (can take minutes)"),
+      },
+    },
+    ({ name, providers, wait }) =>
+      guarded(async () => {
+        checkMayUse(router, name);
+        const r = await router.environments.prepare(name, { ...(providers ? { providers } : {}), wait: wait === true && o.jobs !== false });
+        return { name: r.name, version: r.version, builds: r.builds.map(buildBrief), skipped: r.skipped };
+      }),
+  );
+
+  server.registerTool(
+    "environment_builds",
+    {
+      description:
+        "An environment's prepared builds per provider: queued, building, ready (a create there starts from it, setup done), stale, retrying, failed (with why) or retired.",
+      inputSchema: { name: z.string().describe("name or name@version") },
+      annotations: { readOnlyHint: true },
+    },
+    ({ name }) =>
+      guarded(async () => {
+        checkMayUse(router, name);
+        return (await router.environments.builds(name)).map(buildBrief);
+      }),
+  );
+
+  server.registerTool(
+    "switch_sandbox_network",
+    {
+      description:
+        "Narrow a running sandbox's network: switch it to another environment's network (from list_environments) or to a policy you give, live, on providers that can change a running box's policy. You can only narrow: a switch that would let the box reach anything it can't reach now is refused (only a person can widen it).",
+      inputSchema: {
+        id: z.string().describe("Sandbox id from create_sandbox"),
+        environment: z.string().optional().describe("Take this environment's network (name or name@version)"),
+        network: z
+          .object({
+            mode: z.enum(["none", "limited", "open"]),
+            allow: z.array(z.string()).optional(),
+            presets: z.array(z.string()).optional(),
+            deny: z.array(z.string()).optional(),
+            minEnforcement: z.enum(["provider", "router", "advisory"]).optional(),
+            dns: z.boolean().optional(),
+          })
+          .optional()
+          .describe("Or this policy: none (no egress), limited (only allow and presets), open"),
+      },
+    },
+    ({ id, environment, network }) =>
+      guarded(async () => {
+        if ((environment === undefined) === (network === undefined)) throw new SandboxRouterError("invalid", "give environment or network, not both");
+        if (environment !== undefined) await checkMayMake(router, environment);
+        return router.switchNetwork(id, environment !== undefined ? { environment } : { network: network! }, { mayWiden: false });
+      }),
+  );
+
+  if (router.config.environments.mcp.mayCheck) {
+    server.registerTool(
+      "check_environment",
+      {
+        description:
+          "Verify an environment on live boxes: makes a box from it on each provider (default: every provider it routes to), probes from inside that its network allows what it should and blocks the rest (also after root flushes the firewall), and that its variables are there, then kills the boxes. Each row passes, fails or is skipped with why. Creates real boxes.",
+        inputSchema: {
+          name: z.string().describe("name or name@version"),
+          providers: z.array(z.string()).optional().describe("Only these provider ids"),
+        },
+      },
+      ({ name, providers }) =>
+        guarded(async () => {
+          checkMayUse(router, name);
+          const chosen = o.checkProviders ? await o.checkProviders(name, providers) : providers;
+          return router.environments.check(name, chosen?.length ? { providers: chosen } : {});
+        }),
+    );
+  }
+
+  if (router.config.environments.mcp.mayPropose && o.proposeTool !== false) {
+    server.registerTool(
+      "propose_environment_change",
+      {
+        description:
+          "Propose a new definition for an environment (or a new environment): it is saved as a draft that no box can use until a person reviews and promotes it. Give the whole definition (get_environment's spec, changed). Returns what the draft would allow that the current version doesn't. Use it when the work needs a host, secret or tool the environment doesn't give; never retry a blocked request around it.",
+        inputSchema: {
+          name: z.string().describe("The environment's name"),
+          spec: z.record(z.unknown()).describe("The whole definition: scripts and file contents inline, secrets as op:// references only"),
+        },
+      },
+      ({ name, spec }) =>
+        guarded(async () => {
+          checkMayUse(router, name);
+          const current = await router.environments.get(name);
+          const draft = await router.environments.propose(name, spec);
+          return {
+            draft: { name: draft.name, hash: draft.hash },
+            widens: widenings(current?.spec, draft.spec),
+            next: `Saved as a draft; no box uses it. A person reviews it and runs: sbr environment promote ${name}`,
+          };
+        }),
+    );
+  }
 
   server.registerTool(
     "run_command",
@@ -329,13 +609,13 @@ export function createMcpServer(router: SandboxRouter, opts: McpServerOptions | 
     );
   }
 
-  if (o.jobs !== false) registerJobTools(server, router.jobs);
+  if (o.jobs !== false) registerJobTools(server, router.jobs, (ref) => checkMayMake(router, ref));
 
   return server;
 }
 
 /** run_job, list_jobs, job_status, resume_job and cancel_job. */
-function registerJobTools(server: McpServer, jobs: JobManagerApi): void {
+function registerJobTools(server: McpServer, jobs: JobManagerApi, check?: (environment: string | undefined) => Promise<void>): void {
   server.registerTool(
     "run_job",
     {
@@ -352,7 +632,15 @@ function registerJobTools(server: McpServer, jobs: JobManagerApi): void {
         waitSec,
       },
     },
-    ({ waitSec: wait, ...spec }) => asAgentCall(() => follow(jobs, (opts) => jobs.run(spec as JobSpec, opts), wait ?? DEFAULT_WAIT_SEC)),
+    ({ waitSec: wait, ...spec }) =>
+      asAgentCall(async () => {
+        try {
+          await check?.(spec.sandbox?.environment);
+        } catch (raw) {
+          return failure(raw);
+        }
+        return follow(jobs, (opts) => jobs.run(spec as JobSpec, opts), wait ?? DEFAULT_WAIT_SEC);
+      }),
   );
 
   server.registerTool(

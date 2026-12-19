@@ -7,6 +7,7 @@ import type { SandboxRouter, SandboxView } from "./router.js";
 import { classify, SandboxRouterError, type RouteAttempt } from "./errors.js";
 import type { SandboxHandle } from "./api.js";
 import { hasSecretRefs } from "./secrets/index.js";
+import type { EnvironmentRecord } from "./environments/types.js";
 
 export const shellQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const UNSUPPORTED = Symbol("unsupported");
@@ -21,6 +22,12 @@ export class Sandbox implements SandboxHandle {
     list: (path?: string) => Promise<FileInfo[]>;
   };
 
+  /**
+   * What `connect` found wrong with the box, that doesn't stop it working: for now, variables that
+   * carry its broker grant which couldn't be rebuilt in this process (docs/brokered-secrets.md, "Reconnecting").
+   */
+  readonly warnings: string[] = [];
+
   constructor(
     private readonly router: SandboxRouter,
     /** Router id (`sbr_…`): what you pass to `connect`, the CLI, REST and MCP. */
@@ -31,6 +38,8 @@ export class Sandbox implements SandboxHandle {
     readonly route: RouteAttempt[],
     /** True when a create returned the sandbox its idempotency key had already made. */
     readonly reused = false,
+    /** The environment it was made from (name, version, start, network) and how its bring-up went. */
+    readonly environment?: EnvironmentRecord,
   ) {
     this.commands = { run: (c, o) => this.run(c, o) };
     this.files = {
@@ -96,9 +105,14 @@ export class Sandbox implements SandboxHandle {
     return s.maskResult(await this.raw(command, masked));
   }
 
-  /** Runs a command as given, output unmasked: the router's own file fallbacks. */
-  private raw(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
-    return this.call(async () => this.adapter.exec(this.providerSandboxId, command, opts, await this.ctx()));
+  /**
+   * Runs a command as given, output unmasked: the router's own file fallbacks. On a provider that
+   * takes no variables at create, the create's variables go with every command (the command's own win).
+   */
+  private async raw(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
+    const replay = await this.router.execEnvFor(this.id, this.provider);
+    const withEnv = replay && Object.keys(replay).length ? { ...opts, env: { ...replay, ...opts.env } } : opts;
+    return this.call(async () => this.adapter.exec(this.providerSandboxId, command, withEnv, await this.ctx()));
   }
 
   private async readBytes(path: string): Promise<Uint8Array> {
@@ -183,7 +197,8 @@ export class Sandbox implements SandboxHandle {
     await this.router.apply(this.id, { type: "paused" });
   }
 
-  async resume(timeoutSec = this.router.config.defaults.timeoutSec): Promise<void> {
+  /** Resumes a paused box for `timeoutSec` (default config's `defaults.timeoutSec`, held to its environment's `maxTimeoutSec`). */
+  async resume(timeoutSec?: number): Promise<void> {
     const a = this.adapter;
     if (!a.resume) throw new SandboxRouterError("unsupported", `${this.provider} cannot resume`, this.provider);
     // Same as setTimeout: what it may spend is reserved in the write that checks it fits.

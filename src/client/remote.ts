@@ -11,10 +11,12 @@
 // may not be safe.
 
 import { randomUUID } from "node:crypto";
-import type { RouterApi, SandboxHandle } from "../core/api.js";
+import type { RouterApi, RouterEnvironmentsApi, SandboxHandle } from "../core/api.js";
+import type { BoxNetwork, EnvironmentSummary, EnvironmentVersion, NetworkPolicy } from "../core/environments/types.js";
+import type { CheckView, EnvironmentCheckReport } from "../core/environments/checks.js";
 import { NoProviderAvailableError, SandboxRouterError, type ErrorKind, type RouteAttempt } from "../core/errors.js";
 import type { Plan } from "../core/policy.js";
-import type { CreateOptions, ProviderStatus, SandboxView, StrategyInfo } from "../core/router.js";
+import type { CreateOptions, EnvironmentPlanReport, ProviderStatus, SandboxView, StrategyInfo } from "../core/router.js";
 import type { ExecOptions, ExecResult, FileInfo, SandboxSpec } from "../core/types.js";
 import { packageVersion } from "../version.js";
 import { authFromEnv, type Auth } from "./auth.js";
@@ -50,6 +52,11 @@ interface Call {
   raw?: Uint8Array;
   headers?: Record<string, string>;
   retry: Retry;
+  /**
+   * A delete: a 404 on a retry is the answer the caller wanted (an earlier try that lost its
+   * response may have deleted it), so it is returned rather than thrown.
+   */
+  goneOnRetry?: boolean;
 }
 
 /** The error a REST answer stands for, as the router's own class. */
@@ -76,6 +83,8 @@ export class RemoteRouter implements RouterApi {
   private readonly attempts: number;
   private readonly retryDelayMs: number;
   private readonly env: Record<string, string | undefined>;
+  /** Sandboxes whose `warnings` this process has already said as a process warning. */
+  private readonly warned = new Set<string>();
 
   constructor(opts: ConnectOptions = {}) {
     const env = opts.env ?? process.env;
@@ -137,6 +146,7 @@ export class RemoteRouter implements RouterApi {
         await this.pause(attempt, res.headers.get("retry-after"));
         continue;
       }
+      if (res.status === 404 && call.goneOnRetry && attempt > 1) return res;
       if (!res.ok) throw await errorFrom(res);
       return res;
     }
@@ -185,7 +195,17 @@ export class RemoteRouter implements RouterApi {
     const view = await this.get(id);
     if (!view) throw new SandboxRouterError("not_found", `no sandbox ${id}`);
     if (!view.providerSandboxId) throw new SandboxRouterError(view.state === "creating" ? "invalid" : "not_found", `${id} ${view.state === "creating" ? "is still being created" : `never started (${view.state})`}`);
-    return this.handle(view, [], false);
+    const sbx = this.handle(view, [], false);
+    // What the server's connect found, said as a local connect says it: in the handle, and once
+    // per sandbox as a process warning.
+    if (Array.isArray(view.warnings)) {
+      sbx.warnings.push(...view.warnings.filter((w): w is string => typeof w === "string"));
+      if (sbx.warnings.length && !this.warned.has(view.id)) {
+        this.warned.add(view.id);
+        for (const w of sbx.warnings) process.emitWarning(`sandboxrouting: ${view.id}: ${w}`);
+      }
+    }
+    return sbx;
   }
 
   async get(id: string): Promise<SandboxView | undefined> {
@@ -216,6 +236,74 @@ export class RemoteRouter implements RouterApi {
     return this.handle(view, view.route ?? [], false);
   }
 
+  /** The server decides whether a switch may widen (environments.restWrites); `mayWiden: false` asks it not to. */
+  switchNetwork(id: string, target: string | { environment: string } | { network: NetworkPolicy }, opts: { mayWiden?: boolean } = {}): Promise<{ id: string; provider: string; network: BoxNetwork }> {
+    const body = typeof target === "string" ? { environment: target } : target;
+    // Not retried: the server converges a switch that raced another, and a repeat is the caller's choice.
+    return this.json({ method: "POST", path: `/sandboxes/${encodeURIComponent(id)}/network`, body: { ...body, ...(opts.mayWiden === false ? { widen: false } : {}) }, retry: "never" });
+  }
+
+  /**
+   * Named environments on the server: definitions, versions and per-provider plans. Writes need
+   * the server to take them (config `environments.restWrites`); a create names one with
+   * `create({ environment: "name" })`.
+   */
+  get environments(): RouterEnvironmentsApi {
+    const path = (name: string) => `/environments/${encodeURIComponent(name)}`;
+    return {
+      list: () => this.json<EnvironmentSummary[]>({ method: "GET", path: "/environments", retry: "safe" }),
+      get: async (ref) => {
+        const at = ref.indexOf("@");
+        const name = at < 0 ? ref : ref.slice(0, at);
+        const query = at < 0 ? "" : `?version=${encodeURIComponent(ref.slice(at + 1))}`;
+        try {
+          return await this.json<EnvironmentVersion>({ method: "GET", path: `${path(name)}${query}`, retry: "safe" });
+        } catch (err) {
+          if (err instanceof SandboxRouterError && err.kind === "not_found") return undefined;
+          throw err;
+        }
+      },
+      plan: (name, spec) => this.json<EnvironmentPlanReport>({ method: "POST", path: `${path(name)}/plan`, body: spec === undefined ? {} : { spec }, retry: "safe" }),
+      // Not retried: a retry of a save that landed would answer 409 against its own version.
+      save: (name, spec, opts) => this.json<EnvironmentVersion>({ method: "PUT", path: path(name), body: { spec, baseVersion: opts.baseVersion }, retry: "never" }),
+      delete: async (name, opts = {}) => {
+        try {
+          // Retried, and a 404 on a retry counts as deleted: the try whose response was lost may have done it.
+          await this.request({ method: "DELETE", path: `${path(name)}${opts.baseVersion ? `?baseVersion=${encodeURIComponent(opts.baseVersion)}` : ""}`, retry: "safe", goneOnRetry: true });
+          return true;
+        } catch (err) {
+          if (err instanceof SandboxRouterError && err.kind === "not_found") return false;
+          throw err;
+        }
+      },
+      draft: async (name) => {
+        try {
+          return await this.json<EnvironmentVersion>({ method: "GET", path: `${path(name)}/draft`, retry: "safe" });
+        } catch (err) {
+          if (err instanceof SandboxRouterError && err.kind === "not_found") return undefined;
+          throw err;
+        }
+      },
+      // Not retried: a retry of a promote that landed would find no draft (404).
+      promote: (name, opts = {}) => this.json<EnvironmentVersion>({ method: "POST", path: `${path(name)}/promote`, body: opts.draft === undefined ? {} : { draft: opts.draft }, retry: "never" }),
+      // Not retried: each try makes a box per provider, and the server refuses a second check box on a provider while one lives.
+      check: (ref, opts = {}) =>
+        this.json<EnvironmentCheckReport>({
+          method: "POST",
+          path: `${path(ref)}/check`,
+          body: { ...(opts.providers?.length ? { providers: opts.providers } : {}), ...(opts.record === false ? { record: false } : {}) },
+          retry: "never",
+        }),
+      checks: (opts = {}) => {
+        const q = new URLSearchParams();
+        if (opts.provider) q.set("provider", opts.provider);
+        if (opts.environment) q.set("environment", opts.environment);
+        const query = q.toString();
+        return this.json<CheckView[]>({ method: "GET", path: `/environments/checks${query ? `?${query}` : ""}`, retry: "safe" });
+      },
+    };
+  }
+
   /** Reconciles the server's ledger with its providers. */
   sweep(): Promise<{ sandboxes: { stopped: number; failed: number; reaped: number } }> {
     return this.json({ method: "POST", path: "/sweep", retry: "safe" });
@@ -233,6 +321,8 @@ type StreamLine = { t: "out" | "err"; d: string } | { t: "hb" } | { t: "exit"; c
 export class RemoteSandbox implements SandboxHandle {
   readonly commands: SandboxHandle["commands"];
   readonly files: SandboxHandle["files"];
+  /** What the server's `connect` found wrong with the box (the sandbox object's `warnings`); empty otherwise. */
+  readonly warnings: string[] = [];
 
   constructor(
     private readonly router: RemoteRouter,

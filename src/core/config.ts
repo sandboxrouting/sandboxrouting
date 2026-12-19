@@ -2,9 +2,10 @@
 // free-tier terms and prices (they change, and accounts differ).
 
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { defaultHome } from "./ledger.js";
+import { ENVIRONMENT_NAME, environmentSourceSchema } from "./environments/schema.js";
 
 const freeTierSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("none") }),
@@ -47,6 +48,15 @@ const providerConfigSchema = z
      * to the broker yourself (a VPC rule, a Kubernetes NetworkPolicy). See docs/brokered-secrets.md.
      */
     secretProtection: z.enum(["injected", "brokered", "sealed", "native"]).optional(),
+    /**
+     * Egress the router can't set per box but an operator did (a template, an account or VPC
+     * policy): `none` (no egress at all) or `egress-to-proxy` (locked to the router's proxy,
+     * `secrets.broker.proxyUrl`). `sbr environment check` verifies it. See docs/environments.md, "Network".
+     */
+    network: z
+      .object({ declared: z.enum(["none", "egress-to-proxy"]) })
+      .strict()
+      .optional(),
   })
   .strict();
 
@@ -82,6 +92,19 @@ const brokerSchema = z
     resolve: z.enum(["broker", "router"]).default("broker"),
     /** More presets, or overrides of the built-in ones, by name. */
     presets: z.record(secretPresetSchema).default({}),
+    /**
+     * The broker's forward proxy as sandboxes reach it: `https://broker.example.com:8443` (TLS to
+     * the proxy, the default `sbr broker` serves on its own port) or `http://…`. Set, a sandbox
+     * whose provider can lock its egress to one host may have an environment's network policy
+     * enforced by the proxy (docs/environments.md, "Network": `router`).
+     */
+    proxyUrl: z
+      .string()
+      .url()
+      .refine((u) => /^https?:\/\//.test(u), "proxyUrl is http:// or https://")
+      .optional(),
+    /** The proxy's static addresses, for providers whose allowlists take only IPs or CIDRs (Koyeb, Beam). */
+    proxyAddresses: z.array(z.string().ip()).optional(),
   })
   .strict()
   .default({});
@@ -147,6 +170,102 @@ export const jobPolicySchema = z
     maxCheckpointBytes: z.number().int().positive().default(256 * 1024 * 1024),
   })
   .strict();
+
+/** Environments: named, versioned box setups (docs/environments.md). */
+const environmentsSchema = z
+  .object({
+    /** Applied to a request that names no environment. Unset by default; a request's `environment: ""` opts out. */
+    default: z.string().min(1).optional(),
+    /** The directory of `<name>.json` definitions. Relative to the config file. Default `environments` next to it. */
+    dir: z.string().min(1).optional(),
+    /** A few small definitions inline, by name. The same name here and in `dir` is an error. */
+    definitions: z
+      .record(environmentSourceSchema)
+      .superRefine((defs, ctx) => {
+        for (const k of Object.keys(defs)) {
+          if (!ENVIRONMENT_NAME.test(k)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [k], message: `"${k}" is not an environment name (a-z, 0-9 and '-', at most 64)` });
+        }
+      })
+      .default({}),
+    /** Attempts per prepared build before it stays failed. */
+    maxBuildAttempts: z.number().int().positive().default(3),
+    /** Prepared artifacts kept per provider (the sweep retires the least recently used beyond it). */
+    maxPreparedPerProvider: z.number().int().positive().default(20),
+    /** A prepared build of a superseded version is retired this long after it was last used. */
+    retireAfterSec: z.number().int().nonnegative().default(86_400),
+    /** More network presets, or overrides of the built-in ones, by name. */
+    networkPresets: z.record(z.object({ hosts: z.array(z.string().min(1)).min(1) }).strict()).default({}),
+    mcp: z
+      .object({
+        /** Environments an MCP client may name (globs). Default any. */
+        mayUse: z.array(z.string().min(1)).default(["*"]),
+        /** Let an MCP client save a draft version for a person to promote. */
+        mayPropose: z.boolean().default(false),
+        /** Let an MCP client run `check_environment`, which creates a box per provider. Off by default. */
+        mayCheck: z.boolean().default(false),
+      })
+      .strict()
+      .default({}),
+    /**
+     * `sbr environment check` results (docs/environments.md, "Checking it"): how long a recorded
+     * result counts for routing, and checks to run on a schedule (`sbr serve`, the hosted router's
+     * POST /internal/checks, or `router.environments.runScheduledChecks()`).
+     */
+    checks: z
+      .object({
+        /** A recorded result older than this is ignored: a failed network check stops downgrading its provider. */
+        maxAgeDays: z.number().positive().default(30),
+        schedule: z
+          .array(
+            z
+              .object({
+                /** The environment to check (`name`; the current version at each run). */
+                environment: z.string().min(1),
+                /** Providers to check it on. Default: every provider routing would use for it (a downgraded one included). */
+                providers: z.array(z.string().min(1)).min(1).optional(),
+                /** Due once the environment's latest check on a provider is this old. */
+                everyHours: z.number().positive(),
+              })
+              .strict(),
+          )
+          .default([]),
+      })
+      .strict()
+      .default({}),
+    /** Let `sbr serve` take writes to definitions over REST. Off: definitions are files. */
+    restWrites: z.boolean().default(false),
+    /**
+     * Let REST and MCP callers name an environment's earlier version (`name@version`). Off: they
+     * get only the current one, so narrowing an environment can't be undone by asking for the old
+     * hash. The SDK and the CLI (a person's surfaces) always may; jobs and moves keep the version
+     * they pinned whatever this says.
+     */
+    allowOldVersions: z.boolean().default(false),
+    /**
+     * `lazy`: the first create on a provider queues a prepared build there. `explicit`: only
+     * `sbr environment prepare`. Unset: lazy for `sbr serve`, explicit for the
+     * one-shot CLI and the SDK (`RouterOptions.prepare`, `router.setPrepareDefault`).
+     */
+    prepare: z.enum(["lazy", "explicit"]).optional(),
+    /**
+     * The OCI image tier (docs/environments.md, "Images"): build `FROM <image>` + files + setup
+     * with local Docker, tagged `<registry>/sbr-<env>:<hash12>`. Pushed only with `registry`; without
+     * one the image stays local and only the docker provider starts from it.
+     */
+    imageBuilder: z
+      .object({
+        via: z.literal("docker"),
+        /** Where to push, e.g. ghcr.io/acme/sbr-envs. Unset: build and tag locally, push nothing. */
+        registry: z
+          .string()
+          .regex(/^[a-z0-9.-]+(:[0-9]+)?(\/[a-z0-9._-]+)*$/, "a registry and path, e.g. ghcr.io/acme/sbr-envs")
+          .optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .default({});
 
 export const configSchema = z
   .object({
@@ -223,6 +342,7 @@ export const configSchema = z
      * SBR_REPORT_TOKEN). Only ids, providers, sizes, times, states and prices leave the machine,
      * plus the metadata keys listed here. See src/report/.
      */
+    environments: environmentsSchema,
     report: z
       .object({
         url: z.string().url().optional(),
@@ -239,6 +359,7 @@ export type RouterConfig = z.infer<typeof configSchema>;
 export type ProviderConfig = z.infer<typeof providerConfigSchema>;
 export type RoutingConfig = RouterConfig["routing"];
 export type JobPolicy = z.infer<typeof jobPolicySchema>;
+export type EnvironmentsConfig = RouterConfig["environments"];
 
 export const DEFAULT_STRATEGY = "free-first";
 
@@ -256,13 +377,20 @@ export function parseConfig(input: unknown): RouterConfig {
  * Missing files mean defaults. `SBR_ALLOW_PAID=1` turns on paid usage for one invocation.
  */
 export async function loadConfig(env: Record<string, string | undefined> = process.env, cwd = process.cwd()): Promise<RouterConfig> {
+  return (await loadConfigFile(env, cwd)).config;
+}
+
+/** As loadConfig, and which file it read (undefined: none, defaults). Relative paths in config are relative to it. */
+export async function loadConfigFile(env: Record<string, string | undefined> = process.env, cwd = process.cwd()): Promise<{ config: RouterConfig; path?: string }> {
   const candidates = env["SBR_CONFIG"]
     ? [env["SBR_CONFIG"]]
     : [join(cwd, "sandboxrouting.json"), join(defaultHome(env), "config.json")];
   let raw: unknown = {};
+  let found: string | undefined;
   for (const path of candidates) {
     try {
       raw = JSON.parse(await readFile(path, "utf8"));
+      found = path;
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT" && !env["SBR_CONFIG"]) continue;
@@ -278,5 +406,5 @@ export async function loadConfig(env: Record<string, string | undefined> = proce
     if (env["SBR_REPORT_TOKEN"]) report.token = env["SBR_REPORT_TOKEN"];
     if (env["SBR_REPORT"] === "0" || env["SBR_REPORT"] === "false") report.enabled = false;
   }
-  return config;
+  return found === undefined ? { config } : { config, path: resolve(cwd, found) };
 }

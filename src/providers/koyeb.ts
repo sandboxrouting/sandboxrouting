@@ -13,6 +13,8 @@ import { defineProvider, dispatcherFor, http, HttpError, httpJson } from "./util
 import { pollMs, sleep, sse } from "./rest-helpers.js";
 import { SandboxRouterError } from "../core/errors.js";
 import type { ExecOptions, ExecResult, ProviderContext } from "../core/types.js";
+import { cidrs } from "./egress.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 /** How long create waits for the sandbox to answer, the SDK's default (300 s). */
 const READY_SEC = 300;
@@ -267,6 +269,16 @@ async function waitReady(ctx: ProviderContext, service: Service, secret: string)
   throw new SandboxRouterError("transient", `koyeb: sandbox '${service.name}' did not become ready within ${READY_SEC} seconds`, "koyeb");
 }
 
+/** How long a snapshot of a sandbox may take to become available. */
+const SNAPSHOT_WAIT_SEC = 900;
+
+interface KoyebSnapshot {
+  id: string;
+  name?: string;
+  status?: string;
+  messages?: string[];
+}
+
 /** Koyeb sizes: vCPU → instance type (memory follows the type). */
 function instanceType(cpu: number): { type: string; cpu: number; memoryMiB: number } {
   if (cpu <= 0.25) return { type: "nano", cpu: 0.25, memoryMiB: 256 };
@@ -274,6 +286,12 @@ function instanceType(cpu: number): { type: string; cpu: number; memoryMiB: numb
   if (cpu <= 1) return { type: "small", cpu: 1, memoryMiB: 1024 };
   if (cpu <= 2) return { type: "medium", cpu: 2, memoryMiB: 2048 };
   return { type: "large", cpu: 4, memoryMiB: 4096 };
+}
+
+/** definition.network_policy, as the SDK's buildNetworkPolicy builds it (bare IPs as /32 and /128). */
+export function koyebNetworkPolicy(n: CompiledNetwork): { egress: { mode: string; allow_list?: { cidr: string }[] } } {
+  if (n.mode !== "limited") return { egress: { mode: "EGRESS_POLICY_MODE_DENY_ALL" } };
+  return { egress: { mode: "EGRESS_POLICY_MODE_DENY_ALL", allow_list: cidrs(n.allow).map((cidr) => ({ cidr })) } };
 }
 
 export const koyebProvider = defineProvider({
@@ -296,6 +314,17 @@ export const koyebProvider = defineProvider({
     // large), which is what `instanceType` creates: medium (2 vCPU / 2 GB) is $0.0288/h.
     pricing: { vcpuSecondUsd: 0.0144 / 3600, gibSecondUsd: 0, defaultCpu: 1, defaultMemoryMiB: 1024, source: "https://www.koyeb.com/docs/reference/instances" },
     surfaces: { rest: "https://app.koyeb.com/v1", sdk: ["@koyeb/sandbox-sdk (npm)", "koyeb-sdk (PyPI)"], cli: "koyeb" },
+    prepareVersion: "1",
+    // definition.network_policy: deny all, with an optional allow list of IPs and CIDRs. Changing
+    // it redeploys the service, which restarts the box, so there's no live update.
+    egress: {
+      control: "allowlist",
+      match: ["ip", "ipv6", "cidr4", "cidr6"],
+      setAt: "create",
+      enforced: "outside",
+      source: "https://github.com/koyeb/koyeb-sandbox-sdk-js/blob/main/README.md",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -321,6 +350,7 @@ export const koyebProvider = defineProvider({
       env: [{ key: "SANDBOX_SECRET", value: secret }, ...Object.entries(spec.env ?? {}).map(([key, value]) => ({ key, value }))],
       mesh: "DEPLOYMENT_MESH_AUTO",
       scalings: [{ min: 0, max: 1, targets: [{ sleep_idle_delay: { deep_sleep_value: IDLE_TIMEOUT_SEC } }] }],
+      ...(spec.compiledNetwork && spec.compiledNetwork.mode !== "open" ? { network_policy: koyebNetworkPolicy(spec.compiledNetwork) } : {}),
     };
     const { app } = await api<{ app: { id: string } }>(ctx, "/apps", {
       method: "POST",
@@ -330,7 +360,14 @@ export const koyebProvider = defineProvider({
     try {
       ({ service } = await api<{ service: Service }>(ctx, "/services", {
         method: "POST",
-        body: { app_id: app.id, definition, life_cycle: { delete_after_create: Math.min(spec.timeoutSec, 24 * 3600) } },
+        body: {
+          app_id: app.id,
+          // A prepared environment starts from the filesystem snapshot of its build box; a
+          // FILESYSTEM snapshot still takes the definition, as the SDK sends it.
+          ...(spec.prepared ? { instance_snapshot_id: spec.prepared.ref } : {}),
+          definition,
+          life_cycle: { delete_after_create: Math.min(spec.timeoutSec, 24 * 3600) },
+        },
       }));
     } catch (err) {
       // The app is ours and empty: remove it, without hiding why the service failed.
@@ -379,5 +416,46 @@ export const koyebProvider = defineProvider({
     // The sandbox owns its app (create made it), so deleting the app deletes everything.
     const service = await getService(ctx, id);
     await deleteApp(ctx, service.app_id);
+  },
+
+  // Preparation: the SDK's `sandbox.snapshot(name)` (POST /v1/instance_snapshots {instance_id,
+  // name, type: FILESYSTEM} for the service's running instance), polled until AVAILABLE.
+  async snapshotForReuse(id, name, ctx) {
+    const q = new URLSearchParams({ service_id: id, limit: "1" });
+    for (const st of ["HEALTHY", "STARTING", "ALLOCATING"]) q.append("statuses", st);
+    const instance = (await api<{ instances?: { id: string }[] }>(ctx, `/instances?${q}`)).instances?.[0];
+    if (!instance) throw new Error(`koyeb: no running instance for service ${id}`);
+    const created = await api<{ instance_snapshot: KoyebSnapshot }>(ctx, "/instance_snapshots", {
+      method: "POST",
+      body: { instance_id: instance.id, name, type: "INSTANCE_SNAPSHOT_TYPE_FILESYSTEM" },
+    });
+    let snap = created.instance_snapshot;
+    const deadline = Date.now() + SNAPSHOT_WAIT_SEC * 1000;
+    while (!snap.status?.endsWith("AVAILABLE")) {
+      if (snap.status?.endsWith("ERROR")) throw new Error(`koyeb: snapshot ${name} failed${snap.messages?.length ? `: ${snap.messages.join("; ")}` : ""}`);
+      if (Date.now() > deadline) throw new Error(`koyeb: snapshot ${name} not available after ${SNAPSHOT_WAIT_SEC} s (status ${snap.status})`);
+      await sleep(pollMs(ctx, 2000));
+      snap = (await api<{ instance_snapshot: KoyebSnapshot }>(ctx, `/instance_snapshots/${encodeURIComponent(snap.id)}`)).instance_snapshot;
+    }
+    return { ref: snap.id };
+  },
+
+  async deletePrepared(ref, ctx) {
+    try {
+      await api(ctx, `/instance_snapshots/${encodeURIComponent(ref)}`, { method: "DELETE" });
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 404)) throw err;
+    }
+  },
+
+  async listPrepared(prefix, ctx) {
+    const out: { ref: string; name: string }[] = [];
+    for (let offset = 0; ; offset += 100) {
+      const q = new URLSearchParams({ limit: "100", offset: String(offset) });
+      for (const st of ["INSTANCE_SNAPSHOT_STATUS_CREATING", "INSTANCE_SNAPSHOT_STATUS_AVAILABLE", "INSTANCE_SNAPSHOT_STATUS_ERROR"]) q.append("statuses", st);
+      const page = await api<{ instance_snapshots?: KoyebSnapshot[]; has_next?: boolean }>(ctx, `/instance_snapshots?${q}`);
+      for (const snap of page.instance_snapshots ?? []) if (snap.name?.startsWith(prefix)) out.push({ ref: snap.id, name: snap.name });
+      if (!page.has_next) return out;
+    }
   },
 });

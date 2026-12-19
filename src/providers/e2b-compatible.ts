@@ -15,6 +15,8 @@
 import { connectStream, connectUnary } from "./connect-rpc.js";
 import { defineProvider, http, HttpError, httpJson } from "./util.js";
 import type { NativeSecret, ProviderAdapter, ProviderContext, ProviderInfo } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
+import { cidrs, hostNames } from "./egress.js";
 
 /** What it takes to reach a service: a key, plus its domain or API URL. */
 export interface E2bConnection {
@@ -42,6 +44,12 @@ export interface E2bCompatibleOptions {
   ports?: boolean;
   /** Lists running and paused sandboxes; an object narrows the list by metadata. */
   listAlive?: boolean | ((ctx: ProviderContext) => Record<string, string>);
+  /**
+   * Prepared environments through snapshots (`POST /sandboxes/{id}/snapshots`, a template in the
+   * team's namespace that outlives its sandbox; deleted with `DELETE /templates/{id}`). E2B's own
+   * API; the compatible clouds don't say they have it.
+   */
+  prepare?: boolean;
 }
 
 /** envd's port inside every sandbox. */
@@ -109,9 +117,37 @@ export function e2bSecretNetwork(secrets: NativeSecret[]): { allowOut: string[];
   return { allowOut: [...byHost.keys()], rules };
 }
 
+/** E2B's "everything" range: in `denyOut`, with the allowed destinations in `allowOut` (which wins). */
+const ALL_TRAFFIC = "0.0.0.0/0";
+
+/**
+ * A compiled network policy as E2B's create (and `PUT /sandboxes/{id}/network`) fields: `none` turns
+ * internet access off; `limited` denies everything (`0.0.0.0/0`) and allows the list, with no DNS
+ * servers when the policy turns DNS off; `open` with a deny list sends only `denyOut`. Brokered
+ * secrets keep their header rules; their hosts are added to `allowOut` only when the policy is open
+ * (a limited policy already says what is reachable). Only E2B itself (`info.egress`) gets these.
+ */
+export function e2bNetworkFields(n: CompiledNetwork, secrets: NativeSecret[] = []): { allow_internet_access?: boolean; network?: Record<string, unknown> } {
+  const s = secrets.length ? e2bSecretNetwork(secrets) : undefined;
+  if (n.mode === "none") return { allow_internet_access: false };
+  const deny = cidrs(n.deny, { v4: true });
+  if (n.mode === "open") return { network: { ...(s ? { allowOut: s.allowOut, rules: s.rules } : {}), denyOut: deny } };
+  return {
+    allow_internet_access: true,
+    network: {
+      allowOut: [...hostNames(n.allow), ...cidrs(n.allow, { v4: true })],
+      denyOut: [ALL_TRAFFIC, ...deny],
+      ...(n.dns ? {} : { dnsServers: [] }),
+      ...(s ? { rules: s.rules } : {}),
+    },
+  };
+}
+
 export function e2bCompatible(o: E2bCompatibleOptions): ProviderAdapter {
   const id = o.info.id;
   const cache = new Map<string, Handle>();
+  /** Header rules of a sandbox's brokered secrets, re-sent when its network is replaced (a PUT clears what it omits). */
+  const secretRules = new Map<string, NativeSecret[]>();
   const reconnect = o.reconnect ?? true;
 
   /** The service's endpoints. Unset fields fall back to the E2B_* variables, as the SDK's do. */
@@ -162,17 +198,21 @@ export function e2bCompatible(o: E2bCompatibleOptions): ProviderAdapter {
     info: o.info,
 
     async create(spec, ctx) {
+      const native = o.info.secretInjection && spec.nativeSecrets?.length ? spec.nativeSecrets : undefined;
+      // Only E2B itself says it limits egress (info.egress) and injects (info.secretInjection); its clones never get these.
+      const net = o.info.egress && spec.compiledNetwork ? e2bNetworkFields(spec.compiledNetwork, native) : native ? { network: e2bSecretNetwork(native) } : {};
       const r = await api<SandboxResponse>(ctx, "/v2/sandboxes", {
         method: "POST",
         body: {
-          templateID: spec.nativeTemplate ?? o.template?.(ctx) ?? DEFAULT_TEMPLATE,
+          // A prepared environment is a snapshot template: a create names it like any template.
+          templateID: spec.prepared?.ref ?? spec.nativeTemplate ?? o.template?.(ctx) ?? DEFAULT_TEMPLATE,
           metadata: spec.metadata,
           envVars: spec.env,
           timeout: Math.ceil(spec.timeoutSec),
-          // Only E2B itself says it injects (info.secretInjection); its clones never get these.
-          ...(o.info.secretInjection && spec.nativeSecrets?.length ? { network: e2bSecretNetwork(spec.nativeSecrets) } : {}),
+          ...net,
         },
       });
+      if (native) secretRules.set(r.sandboxID, native);
       if (compareVersions(r.envdVersion, "0.1.0") < 0) {
         await adapter.kill(r.sandboxID, ctx);
         throw new Error(`${id}: the template runs envd ${r.envdVersion}, older than 0.1.0; rebuild it`);
@@ -229,6 +269,7 @@ export function e2bCompatible(o: E2bCompatibleOptions): ProviderAdapter {
 
     async kill(sandboxId, ctx) {
       cache.delete(sandboxId);
+      secretRules.delete(sandboxId);
       try {
         await api(ctx, `/sandboxes/${encodeURIComponent(sandboxId)}`, { method: "DELETE" });
       } catch (err) {
@@ -237,6 +278,24 @@ export function e2bCompatible(o: E2bCompatibleOptions): ProviderAdapter {
       }
     },
   };
+
+  if (o.info.egress?.liveUpdate) {
+    adapter.setNetwork = async (sandboxId, n, ctx) => {
+      const f = e2bNetworkFields(n, secretRules.get(sandboxId));
+      // A full replacement: what the body omits is cleared.
+      const body = n.mode === "none" ? { allow_internet_access: false, allowOut: [], denyOut: [ALL_TRAFFIC] } : { ...(f.network ?? {}), ...(f.allow_internet_access === undefined ? {} : { allow_internet_access: f.allow_internet_access }) };
+      await api(ctx, `/sandboxes/${encodeURIComponent(sandboxId)}/network`, { method: "PUT", body });
+      // Confirmed by reading it back: both lists (the deny list is what makes `limited` restrictive) and internet access.
+      const got = await api<{ allowInternetAccess?: boolean; network?: { allowOut?: string[]; denyOut?: string[] } }>(ctx, `/sandboxes/${encodeURIComponent(sandboxId)}`);
+      const sameList = (want: string[] = [], have: string[] = []) => new Set(want).size === new Set(have).size && want.every((x) => have.includes(x));
+      const sent = body as { allowOut?: string[]; denyOut?: string[]; allow_internet_access?: boolean };
+      const ok =
+        n.mode === "none"
+          ? got.allowInternetAccess === false
+          : sameList(sent.allowOut, got.network?.allowOut) && sameList(sent.denyOut, got.network?.denyOut) && (sent.allow_internet_access !== true || got.allowInternetAccess !== false);
+      if (!ok) throw new Error(`${id}: sandbox ${sandboxId} doesn't show the network policy just set`);
+    };
+  }
 
   if (o.ports) {
     adapter.getUrl = async (sandboxId, port, ctx) => `https://${port}-${sandboxId}.${(await get(sandboxId, ctx)).domain}`;
@@ -261,6 +320,38 @@ export function e2bCompatible(o: E2bCompatibleOptions): ProviderAdapter {
     adapter.resume = async (sandboxId, ctx) => {
       cache.delete(sandboxId);
       await get(sandboxId, ctx); // connect resumes a paused sandbox
+    };
+  }
+  if (o.prepare) {
+    // The name we give a snapshot comes back namespaced and tagged (`team-slug/sbr-x-<hash>:default`).
+    const bareName = (full: string) => full.replace(/^.*\//, "").replace(/:[^:]*$/, "");
+    adapter.snapshotForReuse = async (sandboxId, name, ctx) => {
+      // No `memory` field: the API's default, a full snapshot (running services survive).
+      const r = await api<{ snapshotID: string; names?: string[] }>(ctx, `/sandboxes/${encodeURIComponent(sandboxId)}/snapshots`, { method: "POST", body: { name } });
+      return { ref: r.snapshotID };
+    };
+    adapter.deletePrepared = async (ref, ctx) => {
+      try {
+        await api(ctx, `/templates/${encodeURIComponent(ref)}`, { method: "DELETE" });
+      } catch (err) {
+        if (!(err instanceof HttpError && err.status === 404)) throw err;
+      }
+    };
+    adapter.listPrepared = async (prefix, ctx) => {
+      const c = conn(ctx);
+      const out: { ref: string; name: string }[] = [];
+      let nextToken: string | undefined;
+      do {
+        const q = new URLSearchParams({ limit: "100" });
+        if (nextToken) q.set("nextToken", nextToken);
+        const res = await http(`${c.apiUrl}/snapshots?${q}`, { headers: c.apiKey ? { "X-API-KEY": c.apiKey } : {}, timeoutMs: 60_000 });
+        for (const s of ((await res.json()) as { snapshotID: string; names?: string[] }[] | null) ?? []) {
+          const name = bareName(s.names?.[0] ?? s.snapshotID);
+          if (name.startsWith(prefix)) out.push({ ref: s.snapshotID, name });
+        }
+        nextToken = res.headers.get("x-next-token") || undefined;
+      } while (nextToken);
+      return out;
     };
   }
   if (o.listAlive) {

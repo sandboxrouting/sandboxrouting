@@ -30,7 +30,9 @@ import { isLive, type SandboxRecord } from "../src/core/state.js";
 import type { RoutingStrategy } from "../src/core/routing/types.js";
 import type { Capability, FreeTier, Pricing, ProviderAdapter, SandboxSpec } from "../src/core/types.js";
 import { defineProvider } from "../src/providers/util.js";
-import { scenarioNames, scenarios, type ProviderModel, type Scenario } from "./scenarios.js";
+import { MemoryEnvironmentStore } from "../src/core/environments/store.js";
+import { ENVIRONMENT_KEY, PURPOSE_KEY } from "../src/core/router.js";
+import { scenarioNames, scenarios, type EnvironmentLoad, type ProviderModel, type Scenario } from "./scenarios.js";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -129,6 +131,14 @@ export interface Metrics {
   readyP95Ms: number;
   /** Share of served sandboxes per provider, 0..1. */
   share: Record<string, number>;
+  /** Requests that named an environment, and of those served, how many started from a prepared build. */
+  envRequests: number;
+  envPrepared: number;
+  /** Request to ready sandbox (setup included) for served requests that named an environment. */
+  envReadyMeanMs: number;
+  envReadyP95Ms: number;
+  /** Boxes the router made to build and check prepared artifacts. */
+  buildBoxes: number;
 }
 
 /** One call to a simulated provider's create(). */
@@ -244,6 +254,8 @@ async function runOne(scenario: Scenario, strategy: string, arrivals: Arrival[],
   // Copies, so an outage picked for this run stays in this run.
   const models = scenario.providers.map((m) => ({ ...m, outages: [...(m.outages ?? [])] }));
   const ledger = o.memoryLedger ? new MemoryLedger() : new SimLedger();
+  const load = scenario.environments;
+  if (load) sim.setupMs = load.setupMs;
   const router = new SandboxRouter({
     providers: models.map((m) => simProvider(m, sim)),
     config: configFor(scenario, o, strategy),
@@ -251,6 +263,7 @@ async function runOne(scenario: Scenario, strategy: string, arrivals: Arrival[],
     env: {},
     now: sim.now,
     strategies: o.strategies,
+    ...(load ? { environments: new MemoryEnvironmentStore(load.definitions), bringUp: { sleep: sim.sleep, now: sim.now, pollMs: 5_000 } } : {}),
   });
   const terms: Terms = new Map();
   for (const a of router.providers()) {
@@ -274,8 +287,14 @@ async function runOne(scenario: Scenario, strategy: string, arrivals: Arrival[],
     readyMeanMs: 0,
     readyP95Ms: 0,
     share: {},
+    envRequests: 0,
+    envPrepared: 0,
+    envReadyMeanMs: 0,
+    envReadyP95Ms: 0,
+    buildBoxes: 0,
   };
   const ready: number[] = [];
+  const envReady: number[] = [];
   const servedBy: Record<string, number> = {};
   const countFailures = (route: readonly RouteAttempt[]) => {
     for (const a of route) {
@@ -297,10 +316,16 @@ async function runOne(scenario: Scenario, strategy: string, arrivals: Arrival[],
 
   const outcomes: Outcome[] = [];
   const serve = async (a: Arrival) => {
+    const spec = load ? withEnvironment(a, load, o.seed) : a.spec;
+    if (spec.environment) m.envRequests++;
     try {
-      const sbx = await router.create(a.spec);
+      const sbx = await router.create(spec);
       countFailures(sbx.route);
       m.served++;
+      if (spec.environment) {
+        envReady.push(clock.t - a.at);
+        if (sbx.environment?.start === "prepared") m.envPrepared++;
+      }
       if (sbx.route.some((x) => x.outcome === "created" && x.billing === "paid")) m.paidSandboxes++;
       servedBy[sbx.provider] = (servedBy[sbx.provider] ?? 0) + 1;
       ready.push(clock.t - a.at);
@@ -332,6 +357,20 @@ async function runOne(scenario: Scenario, strategy: string, arrivals: Arrival[],
   if (ledger instanceof SimLedger) {
     for (let t = o.start + HOUR; t <= o.end; t += HOUR) queue.push(t, () => track(ledger.fold(clock.t, terms)));
   }
+  // Queued builds run in the background, as `sbr serve` runs them (one run at a time).
+  if (load) {
+    let running = false;
+    const runBuilds = async () => {
+      if (running) return;
+      running = true;
+      try {
+        await router.environments.runBuilds();
+      } finally {
+        running = false;
+      }
+    };
+    for (let t = o.start + BUILD_EVERY_MS; t <= o.end; t += BUILD_EVERY_MS) queue.push(t, () => track(runBuilds()));
+  }
   let outage: Run["outage"];
   if (scenario.outageOfTop) {
     const { fromMs, durationMs } = scenario.outageOfTop;
@@ -362,14 +401,36 @@ async function runOne(scenario: Scenario, strategy: string, arrivals: Arrival[],
   if (live.length) throw new Error(`${live.length} sandboxes still live at the end of the run`);
   Object.assign(m, usage(router, data, o.start, clock.t));
 
-  ready.sort((x, y) => x - y);
-  m.readyMeanMs = ready.length ? ready.reduce((sum, x) => sum + x, 0) / ready.length : 0;
-  m.readyP95Ms = ready.length ? ready[Math.min(ready.length - 1, Math.ceil(0.95 * ready.length) - 1)]! : 0;
+  [m.readyMeanMs, m.readyP95Ms] = meanP95(ready);
+  [m.envReadyMeanMs, m.envReadyP95Ms] = meanP95(envReady);
+  m.buildBoxes = Object.values(data.sandboxes).filter((r) => r.metadata[PURPOSE_KEY] === "prepare").length;
   for (const [provider, n] of Object.entries(servedBy)) m.share[provider] = n / m.served;
   return { strategy, metrics: m, ...(outage ? { outage } : {}), ...(o.trace ? { attempts, outcomes } : {}) };
 }
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/** How often queued prepared builds run (`sbr serve` runs them on an interval). */
+const BUILD_EVERY_MS = 2 * 60_000;
+
+function meanP95(xs: number[]): [number, number] {
+  if (!xs.length) return [0, 0];
+  const s = [...xs].sort((x, y) => x - y);
+  return [s.reduce((sum, x) => sum + x, 0) / s.length, s[Math.min(s.length - 1, Math.ceil(0.95 * s.length) - 1)]!];
+}
+
+/**
+ * The request, naming an environment for `load.share` of requests (the same ones for every
+ * strategy). Such a request brings no image of its own, and its timeout leaves room for setup.
+ */
+function withEnvironment(a: Arrival, load: EnvironmentLoad, seed: number): SandboxSpec {
+  const draw = mulberry32(hash(`${seed}:env:${a.index}`));
+  if (draw() >= load.share) return a.spec;
+  const env = load.definitions[Math.floor(draw() * load.definitions.length)]!;
+  const spec: SandboxSpec = { ...a.spec, environment: env.name, timeoutSec: Math.max(a.spec.timeoutSec ?? 0, 1800) };
+  delete spec.image;
+  return spec;
+}
 
 /**
  * Free and paid usage per provider and month, with the router's own metering (the same
@@ -473,6 +534,8 @@ interface SimContext {
   seed: number;
   start: number;
   attempts: CreateAttempt[];
+  /** Environments' setup times at a setup factor of 1, by name. */
+  setupMs?: Record<string, number>;
 }
 
 const unavailable = (id: string) => Object.assign(new Error(`${id}: 503 service unavailable`), { status: 503 });
@@ -482,6 +545,10 @@ const refused = (id: string) => Object.assign(new Error(`${id}: 402 payment requ
 function simProvider(model: ProviderModel, sim: SimContext): ProviderAdapter {
   const id = model.info.id;
   let made = 0;
+  let unnamed = 0;
+  // Boxes made from an environment: how long their setup takes, and when it started.
+  const setups = new Map<string, { ms: number; startedAt?: number }>();
+  const artifacts = new Set<string>();
   // The provider's own meter, which sees usage the router doesn't (only kept when it matters).
   const boxes = new Map<string, { from: number; to: number; usdPerSecond: number }>();
   const spentUsd = (now: number) => {
@@ -496,7 +563,8 @@ function simProvider(model: ProviderModel, sim: SimContext): ProviderAdapter {
     async create(spec) {
       const start = sim.now();
       const request = Number(spec.metadata[REQUEST] ?? -1);
-      const draw = mulberry32(hash(`${sim.seed}:${id}:${request}`));
+      // Boxes the router makes itself (prepared builds) draw their own luck.
+      const draw = mulberry32(hash(`${sim.seed}:${id}:${spec.metadata[REQUEST] ?? `router-${++unnamed}`}`));
       const fails = draw() < model.failRate;
       const latencyMs = Math.round(model.latency.p50Ms * Math.exp(model.latency.sigma * normal(draw)));
       const log = (outcome: CreateAttempt["outcome"]) => sim.attempts.push({ provider: id, request, start, end: sim.now(), outcome });
@@ -517,6 +585,8 @@ function simProvider(model: ProviderModel, sim: SimContext): ProviderAdapter {
         throw unavailable(id);
       }
       const providerSandboxId = `${id}-${++made}`;
+      const env = spec.metadata[ENVIRONMENT_KEY]?.split("@")[0];
+      if (env !== undefined && !spec.prepared) setups.set(providerSandboxId, { ms: Math.round((sim.setupMs?.[env] ?? 0) * (model.setupFactor ?? 1)) });
       if (model.trueCreditUsd !== undefined) {
         const now = sim.now();
         boxes.set(providerSandboxId, { from: now, to: now + spec.timeoutSec * 1000, usdPerSecond: ratePerSecond(model.info.pricing, spec.cpu, spec.memoryMiB) });
@@ -524,13 +594,43 @@ function simProvider(model: ProviderModel, sim: SimContext): ProviderAdapter {
       log("ok");
       return { providerSandboxId };
     },
-    async exec() {
-      return { stdout: "", stderr: "", exitCode: 0 };
+    // Bring-up's commands, answered as a box whose setup takes its time: started detached, then
+    // polled until its exit file appears. Everything else succeeds at once.
+    async exec(providerSandboxId, command) {
+      const ok = (stdout = "") => ({ stdout, stderr: "", exitCode: 0 });
+      if (command.startsWith("printf '%s' \"$HOME\"")) return ok("/root");
+      if (command.includes("sudo -n true")) return ok("root\n");
+      // The baked-secrets check on a prepared artifact's first boot (canarySearchScript): nothing found.
+      if (command.includes("SBR_NEEDLE_0_A")) return ok("clean\n");
+      const setup = setups.get(providerSandboxId);
+      if (setup && command.includes("setsid sh")) {
+        setup.startedAt = sim.now();
+        return ok("started\n");
+      }
+      if (setup && /^cat .*setup\.exit/.test(command)) return ok(setup.startedAt !== undefined && sim.now() >= setup.startedAt + setup.ms ? "0\n" : "");
+      return ok();
     },
     async kill(providerSandboxId) {
       const box = boxes.get(providerSandboxId);
       if (box) box.to = Math.min(box.to, sim.now());
+      setups.delete(providerSandboxId);
     },
+    // Preparation, where the real adapter has it.
+    ...(model.info.prepareVersion
+      ? {
+          async snapshotForReuse(_providerSandboxId: string, name: string) {
+            await sim.sleep(model.snapshotMs ?? 30_000);
+            artifacts.add(name);
+            return { ref: name };
+          },
+          async deletePrepared(ref: string) {
+            artifacts.delete(ref);
+          },
+          async listPrepared(prefix: string) {
+            return [...artifacts].filter((a) => a.startsWith(prefix)).map((a) => ({ ref: a, name: a }));
+          },
+        }
+      : {}),
   });
 }
 
@@ -710,6 +810,12 @@ export function toMarkdown(sim: Simulation): string {
         `| ${strategy} | ${m.served} | ${m.unserved} | ${m.failovers} | ${usd(m.paidUsd)} | ${usd(m.freeMonthlyUsd)} | ${usd(m.freeOneTimeUsd)} | ` +
           `${m.freeHours.toFixed(1)} | ${usd(m.expiredUsd)} | ${secs(m.readyMeanMs)} | ${secs(m.readyP95Ms)} | ${shares(m.share)} |`,
       );
+    }
+    if (s.runs.some((r) => r.metrics.envRequests > 0)) {
+      lines.push("", "| strategy | env requests | started prepared | build boxes | env ready mean | env ready p95 |", "|---|--:|--:|--:|--:|--:|");
+      for (const { strategy, metrics: m } of s.runs) {
+        lines.push(`| ${strategy} | ${m.envRequests} | ${m.envPrepared} | ${m.buildBoxes} | ${secs(m.envReadyMeanMs)} | ${secs(m.envReadyP95Ms)} |`);
+      }
     }
     const down = s.runs.flatMap((r) => (r.outage ? [`${r.strategy}: ${r.outage.provider}`] : []));
     const from = s.runs.find((r) => r.outage)?.outage?.from;

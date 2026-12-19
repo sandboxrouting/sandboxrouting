@@ -6,11 +6,11 @@
 // Two parts: the hub's seven calls and their failures, by hand; then every example in
 // docs/rest.md, run as written against a fresh server, so the document's examples stay true.
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
-import { createServer, MemoryLedger, SandboxRouter } from "../src/index.js";
+import { createServer, defineProvider, MemoryEnvironmentStore, MemoryLedger, SandboxRouter, type BrokerClient } from "../src/index.js";
 import { fakeProvider } from "./fake.js";
 
 const TOKEN = "contract-token";
@@ -33,11 +33,11 @@ function hubProvider(o: { createDelayMs?: number } = {}) {
   });
 }
 
-async function serve(o: { createDelayMs?: number; maxLive?: number } = {}) {
+async function serve(o: { createDelayMs?: number; maxLive?: number; config?: object } = {}) {
   const p = hubProvider({ createDelayMs: o.createDelayMs });
   const router = new SandboxRouter({
     providers: [p],
-    config: { serverToken: TOKEN },
+    config: { serverToken: TOKEN, ...o.config },
     ledger: new MemoryLedger(),
     env: {},
     ...(o.maxLive === undefined ? {} : { maxLive: o.maxLive }),
@@ -494,6 +494,81 @@ function shapeOf(v: unknown): unknown {
   if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === "metadata" ? "object" : shapeOf(x)]));
   return kindOf(v);
 }
+
+describe("REST contract: a sandbox made from an environment (not stable)", () => {
+  it("the sandbox object gains environment (name@version), only when it was made from one", async () => {
+    const { base } = await serve({ config: { environments: { definitions: { py: { cpu: 2, metadata: { team: "ml" } } } } } });
+    const made = await call(base, "POST", "/v1/sandboxes", { json: { environment: "py" } });
+    expect(made.status).toBe(201);
+    expectShape(made.body, { ...CREATED, environment: "string" });
+    expect(made.body.environment).toMatch(/^py@[0-9a-f]{12}$/);
+    expect(made.body.metadata["sandboxrouting.environment"]).toBe(made.body.environment);
+    expect(made.body.metadata.team).toBe("ml");
+    expect(made.body.cpu).toBe(2);
+    const got = await call(base, "GET", `/v1/sandboxes/${made.body.id}`);
+    expectShape(got.body, { ...LIVE, environment: "string" });
+    const killed = await call(base, "DELETE", `/v1/sandboxes/${made.body.id}`);
+    expectShape(killed.body, { ...STOPPED, environment: "string" });
+    // Without one, the object is exactly as before.
+    const plain = await call(base, "POST", "/v1/sandboxes", { json: {} });
+    expectShape(plain.body, CREATED);
+  });
+
+  it("an unknown environment, or an inline definition, is 400 invalid", async () => {
+    const { base } = await serve();
+    const unknown = await call(base, "POST", "/v1/sandboxes", { json: { environment: "nope" } });
+    expect(unknown.status).toBe(400);
+    expectShape(unknown.body, KINDED);
+    expect(unknown.body.error).toBe('environment "nope" not found');
+    const inline = await call(base, "POST", "/v1/sandboxes", { json: { environment: { name: "x", files: { a: { path: "/etc/passwd" } } } } });
+    expect(inline.status).toBe(400);
+    expect(inline.body.error).toMatch(/inline definitions are for the SDK only/);
+  });
+});
+
+describe("REST contract: warnings on the sandbox object (optional, additive)", () => {
+  it("GET one carries warnings only when connect found something: a grant's variables this server can't rebuild", async () => {
+    // A provider that takes its variables with every command: the ones carrying the box's broker
+    // grant need the grant's credential back from the broker in a process that didn't make it.
+    const p = defineProvider({
+      info: { id: "p", name: "p", homepage: "https://example.com", env: [], capabilities: [], isolation: "microvm", envAtCreate: false, freeTier: { tier: { kind: "unlimited" } }, pricing: { vcpuSecondUsd: 0, gibSecondUsd: 0, defaultCpu: 1, defaultMemoryMiB: 1024 } },
+      create: async () => ({ providerSandboxId: `p-${Math.random().toString(36).slice(2)}` }),
+      exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      kill: async () => undefined,
+    });
+    const broker: BrokerClient = {
+      url: "https://broker.example",
+      resolves: false,
+      grant: async () => ({ token: "sbr_gt_CONTRACT0123456789" }),
+      extend: async () => undefined,
+      revoke: async () => undefined,
+      credential: async (id) => {
+        throw Object.assign(new Error(`no grant ${id}: revoked, or never made`), { kind: "not_found" });
+      },
+    };
+    vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+    const ledger = new MemoryLedger();
+    const routerOf = (b: BrokerClient) => new SandboxRouter({ providers: [p], ledger, env: {}, environments: new MemoryEnvironmentStore([]), broker: b, config: { serverToken: TOKEN } });
+    const made = await routerOf({ ...broker, credential: async () => ({ token: "sbr_gt_CONTRACT0123456789" }) }).create({ secrets: { OPENAI_API_KEY: { preset: "openai", value: "sk-contract-0123456789" } } });
+    const plain = await routerOf(broker).create({});
+    const server = createServer(routerOf(broker), { heartbeatMs: 60_000 }).listen(0, "127.0.0.1");
+    servers.push(server);
+    await new Promise((ok) => server.once("listening", ok));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const one = await call(base, "GET", `/v1/sandboxes/${made.id}`);
+    expect(one.status).toBe(200);
+    expectShape(one.body, { ...LIVE, warnings: "array" });
+    expect(one.body.warnings).toEqual([expect.stringMatching(/^commands run without the variables that carry its broker grant \(OPENAI_BASE_URL\): no grant sbr_\S+: revoked, or never made$/)]);
+    // Nothing to say: no key at all, never [].
+    expectShape((await call(base, "GET", `/v1/sandboxes/${plain.id}`)).body, LIVE);
+    // The list and the kill never carry it.
+    for (const s of (await call(base, "GET", "/v1/sandboxes")).body) expectShape(s, LIVE);
+    expectShape((await call(base, "DELETE", `/v1/sandboxes/${made.id}`)).body, STOPPED);
+    expectShape((await call(base, "GET", `/v1/sandboxes/${made.id}`)).body, STOPPED);
+    vi.restoreAllMocks();
+  });
+});
 
 describe("REST contract: docs/rest.md's examples, as written", () => {
   const all = examples();

@@ -5,9 +5,9 @@
 //   OpenAPI https://www.daytona.io/docs/toolbox-openapi.json. MCP: `daytona mcp start`.
 
 import { createHash } from "node:crypto";
-import { defineProvider, http, httpJson } from "./util.js";
+import { defineProvider, http, httpJson, HttpError } from "./util.js";
 import { pollMs, sleep } from "./rest-helpers.js";
-import type { ProviderContext } from "../core/types.js";
+import type { PreparedArtifact, ProviderContext } from "../core/types.js";
 
 /** The SDK labels every sandbox with its code-run language; `python` when none is asked for. */
 const LANGUAGE_LABEL = "code-toolbox-language";
@@ -17,6 +17,7 @@ const WAIT_SEC = 60;
 interface SandboxDto {
   id: string;
   state?: string;
+  networkBlockAll?: boolean;
   errorReason?: string;
   toolboxProxyUrl?: string;
 }
@@ -61,6 +62,26 @@ async function waitFor(id: string, ctx: ProviderContext, want: string[], dto?: S
   return s;
 }
 
+/** How long a snapshot of a sandbox may take to become usable (a large disk takes minutes). */
+const SNAPSHOT_WAIT_SEC = 900;
+
+interface SnapshotDto {
+  id: string;
+  name: string;
+  state?: string;
+  errorReason?: string | null;
+}
+
+/** Snapshots whose name contains `name` (the API matches part of a name), every page. */
+async function snapshotsNamed(ctx: ProviderContext, name: string): Promise<SnapshotDto[]> {
+  const out: SnapshotDto[] = [];
+  for (let page = 1; ; page++) {
+    const r = await api<{ items: SnapshotDto[]; totalPages?: number }>(ctx, `/snapshots?${new URLSearchParams({ page: String(page), limit: "100", name })}`);
+    out.push(...r.items);
+    if (!r.items.length || page >= (r.totalPages ?? 1)) return out;
+  }
+}
+
 export const daytonaProvider = defineProvider({
   info: {
     id: "daytona",
@@ -86,14 +107,28 @@ export const daytonaProvider = defineProvider({
       source: "https://www.daytona.io/pricing",
     },
     surfaces: { rest: "https://app.daytona.io/api", sdk: ["@daytona/sdk (npm)", "daytona (PyPI)"], cli: "daytona", mcp: "daytona mcp start" },
+    prepareVersion: "1",
+    // networkBlockAll cuts a sandbox off; networkAllowList / domainAllowList allow a list, but its
+    // own services and package registries stay reachable beside it, so `limited` isn't exact.
+    egress: {
+      control: "allowlist",
+      match: ["host", "wildcard", "cidr4"],
+      setAt: "create",
+      liveUpdate: true,
+      enforced: "outside",
+      inexact: { limited: "daytona keeps its own services and package registries reachable beside an allowlist, so it would allow more than the policy" },
+      source: "https://www.daytona.io/docs/en/network-limits",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
-    const custom = !spec.nativeTemplate && spec.image;
+    const custom = !spec.prepared && !spec.nativeTemplate && spec.image;
     const dto = await api<SandboxDto>(ctx, "/sandbox", {
       method: "POST",
       body: {
-        snapshot: spec.nativeTemplate,
+        // A prepared environment starts from the snapshot of its build box, by name.
+        snapshot: spec.prepared?.ref ?? spec.nativeTemplate,
         // An image by name is built from a one-line Dockerfile, as the SDK's Image.base does.
         buildInfo: custom ? { dockerfileContent: `FROM ${spec.image}\n` } : undefined,
         env: spec.env,
@@ -106,12 +141,21 @@ export const daytonaProvider = defineProvider({
         autoStopInterval: 0,
         // Ephemeral: deleted as soon as it stops.
         autoDeleteInterval: 0,
+        // Only `none` is ever handed over (info.egress).
+        networkBlockAll: spec.compiledNetwork?.mode === "none" ? true : undefined,
       },
       timeoutMs: WAIT_SEC * 1000,
     });
     await toolbox(dto.id, ctx, dto);
     await waitFor(dto.id, ctx, ["started"], dto);
     return { providerSandboxId: dto.id };
+  },
+
+  async setNetwork(id, network, ctx) {
+    if (network.mode !== "none") throw new Error(`daytona can only cut a sandbox off, not apply a ${network.mode} policy`);
+    await api(ctx, `/sandbox/${encodeURIComponent(id)}/network-settings`, { method: "PUT", body: { networkBlockAll: true } });
+    const s = await api<SandboxDto>(ctx, `/sandbox/${encodeURIComponent(id)}`);
+    if (s.networkBlockAll !== true) throw new Error(`daytona sandbox ${id} still has network access after blocking it`);
   },
 
   async exec(id, command, o, ctx) {
@@ -184,5 +228,42 @@ export const daytonaProvider = defineProvider({
       cursor = page.nextCursor ?? undefined;
     } while (cursor);
     return ids;
+  },
+
+  // Preparation: the SDK's `sandbox.createSnapshot(name)` (POST /sandbox/{id}/snapshot, the
+  // sandbox goes `snapshotting` and back), then the snapshot builds until `active`. A snapshot
+  // name is unique in the organization, and create takes it by name. Delete takes the id.
+  async snapshotForReuse(id, name, ctx) {
+    const path = `/sandbox/${encodeURIComponent(id)}`;
+    const deadline = Date.now() + SNAPSHOT_WAIT_SEC * 1000;
+    let s = await api<SandboxDto>(ctx, `${path}/snapshot`, { method: "POST", body: { name }, timeoutMs: WAIT_SEC * 1000 });
+    while (s.state === "snapshotting") {
+      if (Date.now() > deadline) throw new Error(`daytona sandbox ${id} still snapshotting after ${SNAPSHOT_WAIT_SEC} s`);
+      await sleep(pollMs(ctx, 2000));
+      s = await api<SandboxDto>(ctx, path);
+    }
+    if (s.state === "error" || s.state === "build_failed") throw new Error(`daytona snapshot of ${id} failed: ${s.errorReason ?? s.state}`);
+    for (;;) {
+      const snap = (await snapshotsNamed(ctx, name)).find((x) => x.name === name);
+      // `size` is left out: the API does not say its unit.
+      if (snap?.state === "active") return { ref: snap.name };
+      if (snap && (snap.state === "error" || snap.state === "build_failed")) throw new Error(`daytona snapshot ${name} is ${snap.state}${snap.errorReason ? `: ${snap.errorReason}` : ""}`);
+      if (Date.now() > deadline) throw new Error(`daytona snapshot ${name} not active after ${SNAPSHOT_WAIT_SEC} s (state ${snap?.state ?? "missing"})`);
+      await sleep(pollMs(ctx, 2000));
+    }
+  },
+
+  async deletePrepared(ref, ctx) {
+    for (const snap of (await snapshotsNamed(ctx, ref)).filter((x) => x.name === ref)) {
+      try {
+        await api(ctx, `/snapshots/${encodeURIComponent(snap.id)}`, { method: "DELETE" });
+      } catch (err) {
+        if (!(err instanceof HttpError && err.status === 404)) throw err;
+      }
+    }
+  },
+
+  async listPrepared(prefix, ctx): Promise<PreparedArtifact[]> {
+    return (await snapshotsNamed(ctx, prefix)).filter((x) => x.name.startsWith(prefix)).map((x) => ({ ref: x.name, name: x.name }));
   },
 });

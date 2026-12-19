@@ -27,6 +27,15 @@ describe("the simulator", () => {
     expect(await simulate(options)).toEqual(await simulate({ ...options, memoryLedger: true }));
   });
 
+  it("environments: lazy preparation builds, and later boxes start from the builds", async () => {
+    // A build whose artifact check the simulated box can't answer fails every time: no box would
+    // ever start prepared, and the scenario would measure nothing.
+    const sim = await simulate({ days: 1, scenarios: ["environments"], only: ["free-first"] });
+    const m = runs(sim)[0]!.metrics;
+    expect(m.buildBoxes).toBeGreaterThan(0);
+    expect(m.envPrepared).toBeGreaterThan(0);
+  });
+
   it("runs your own strategy through the router next to the built-ins", async () => {
     const alphabetical: RoutingStrategy = {
       name: "alphabetical",

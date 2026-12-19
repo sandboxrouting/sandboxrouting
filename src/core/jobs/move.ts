@@ -19,7 +19,17 @@ export async function moveSandbox(router: SandboxRouter, id: string, opts: { wor
   const archive = await captureWorkspace(old, await boxPaths(old, workdir), { maxBytes: router.config.jobs.maxCheckpointBytes });
 
   // The router id, not `id`: they differ when `id` adopted a sandbox as provider:providerSandboxId.
-  const next = await router.create({ ...opts.spec, metadata: { ...opts.spec?.metadata, "sandboxrouting.movedFrom": old.id } });
+  // The new box is made from the same environment version as the old one, unless the caller says otherwise.
+  const environment = opts.spec?.environment ?? view?.environment;
+  if (opts.spec?.environment === undefined && view?.environment && !(await router.environments.get(view.environment))) {
+    // An inline environment (the SDK's) isn't in the store: the caller has to give it again.
+    throw new SandboxRouterError("invalid", `${old.id} was made from environment ${view.environment}, which this router can't find; pass spec.environment`, old.provider);
+  }
+  const next = await router.create({
+    ...opts.spec,
+    ...(environment === undefined ? {} : { environment }),
+    metadata: { ...opts.spec?.metadata, "sandboxrouting.movedFrom": old.id },
+  });
   try {
     await restoreWorkspace(next, await boxPaths(next, workdir), archive);
   } catch (err) {

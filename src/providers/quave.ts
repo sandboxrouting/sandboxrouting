@@ -55,6 +55,8 @@ const gateway = (ctx: ProviderContext, id: string) =>
 export const quaveProvider = defineProvider({
   info: {
     id: "quave",
+    // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+    envAtCreate: false,
     name: "Quave ONE",
     homepage: "https://quave.one",
     env: ["QUAVEONE_USER_TOKEN", "QUAVEONE_ACCOUNT_ID", "QUAVEONE_APP_ID", "QUAVEONE_SANDBOX_TEMPLATE_ID"],

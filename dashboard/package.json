@@ -14,7 +14,8 @@
     "build": "hushrun run --scope dashboard dashboard-build -- next build",
     "typecheck": "hushrun run --scope dashboard dashboard-typecheck -- tsc -p tsconfig.json --noEmit",
     "lint": "hushrun run --scope dashboard dashboard-lint -- eslint .",
-    "test": "hushrun run --scope dashboard dashboard-test -- vitest run"
+    "test": "hushrun run --scope dashboard dashboard-test -- vitest run",
+    "test:e2e": "node test/e2e/environments.mjs"
   },
   "dependencies": {
     "@sandboxrouting/back": "0.1.0",

@@ -6,6 +6,7 @@ import type { JobView, JobsView } from "@sandboxrouting/back/api";
 import { usePoll } from "@/lib/use-poll";
 import { EmptyState, Freshness, Loaded, PageHeader, TableSkeleton } from "@/components/view";
 import { JobState } from "@/components/status";
+import { EnvironmentFilter, EnvironmentRef } from "@/components/environment-filter";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { dateTime, relative } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -25,21 +26,29 @@ const REASON: Record<string, string> = {
 };
 
 export default function Jobs() {
-  const view = usePoll<JobsView>("jobs?limit=200", 10_000);
+  const [environment, setEnvironment] = useState("");
+  const view = usePoll<JobsView>(`jobs?limit=200${environment ? `&environment=${encodeURIComponent(environment)}` : ""}`, 10_000);
   const [open, setOpen] = useState<string | null>(null);
   return (
     <>
       <PageHeader title="Jobs" description="Multi-step work that moves between boxes when one dies, runs out of free usage or can't fit the next step. Each move says why.">
         <Freshness view={view} onRetry={view.refresh} />
+        <EnvironmentFilter value={environment} onChange={setEnvironment} />
       </PageHeader>
       <Loaded view={view} skeleton={<TableSkeleton rows={6} cols={6} />}>
         {(d) => {
           const now = Date.parse(d.now);
           if (!d.jobs.length)
             return (
+              environment ? (
+                <EmptyState title={`No jobs on boxes from ${environment}`} icon={Route}>
+                  Choose Any environment to see the rest.
+                </EmptyState>
+              ) : (
               <EmptyState title="No jobs yet" icon={Route}>
                 Jobs appear when a reporting router runs one (<code className="font-mono text-[12.5px] text-foreground">router.jobs.run</code>, <code className="font-mono text-[12.5px] text-foreground">sbr job run</code>).
               </EmptyState>
+              )
             );
           return (
             <Table>
@@ -50,6 +59,7 @@ export default function Jobs() {
                   <TableHead>State</TableHead>
                   <TableHead>Progress</TableHead>
                   <TableHead>On</TableHead>
+                  <TableHead>Environment</TableHead>
                   <TableHead className="text-right">Moves</TableHead>
                   <TableHead>Updated</TableHead>
                 </TableRow>
@@ -83,6 +93,9 @@ export default function Jobs() {
                           <Progress cursor={j.cursor} steps={j.steps} />
                         </TableCell>
                         <TableCell className="text-muted-foreground">{j.provider ?? "—"}</TableCell>
+                        <TableCell>
+                          <EnvironmentRef value={j.environment} />
+                        </TableCell>
                         <TableCell className="text-right">{j.moves.length}</TableCell>
                         <TableCell className="text-muted-foreground" title={j.updatedAt}>
                           {relative(j.updatedAt, now)}
@@ -91,7 +104,7 @@ export default function Jobs() {
                       {expanded && (
                         <TableRow className="hover:bg-transparent">
                           <TableCell />
-                          <TableCell colSpan={6} className="whitespace-normal pb-5 pt-1">
+                          <TableCell colSpan={7} className="whitespace-normal pb-5 pt-1">
                             <Placements job={j} />
                           </TableCell>
                         </TableRow>

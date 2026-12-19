@@ -24,6 +24,10 @@ import {
 import { availability, quotaProbeInFlight, quotaState } from "../marks.js";
 import { providerHealth } from "../health.js";
 import { planSecrets } from "../secrets/bindings.js";
+import { environmentPlan, needsEnvironmentPlan } from "../environments/plan.js";
+import { secretConfinement } from "../environments/network.js";
+import { measuredSetupMs, preparedBuild } from "../environments/builds.js";
+import { checkContext, secretFailureText } from "../environments/checks.js";
 import type { Billing, Candidate, PolicyInput, Skip } from "./types.js";
 
 const HOUR = 3_600_000;
@@ -118,7 +122,7 @@ function assess(input: PolicyInput, adapter: ProviderAdapter, budget: Budget | u
   if (info.selfHosted && config.selfHosted === "never" && !spec.providers?.includes(id)) {
     return { reason: "self-hosted providers are off (selfHosted: never)" };
   }
-  if (!isConfigured(adapter, input.ctxFor(adapter))) return { reason: `not configured (set ${info.env.join(", ")})` };
+  if (!isConfigured(adapter, input.ctxFor(adapter))) return { reason: input.unconfigured?.(adapter) ?? `not configured (set ${info.env.join(", ")})` };
   const missing = (spec.needs ?? []).filter((c) => !info.capabilities.includes(c));
   if (missing.length) return { reason: `lacks ${missing.join(", ")}` };
   const os = info.os ?? "linux";
@@ -141,15 +145,34 @@ function assess(input: PolicyInput, adapter: ProviderAdapter, budget: Budget | u
       return { reason: `isolation ${isolation} is weaker than ${spec.minIsolation}` };
     }
   }
+  // A failed check (still within environments.checks.maxAgeDays) rules out the enforcement or the secret level it failed for.
+  const checks = input.ignoreChecks ? undefined : checkContext(data, id, now, config.environments.checks.maxAgeDays);
   if (spec.secretBindings?.length) {
     const caps = input.secretCaps ?? { broker: false, nativeAllowed: true };
     const min = spec.minSecretProtection ?? config.secrets.broker.minProtection;
     const seal = SECRET_PROTECTION_STRENGTH[min] >= SECRET_PROTECTION_STRENGTH.sealed;
-    const sp = planSecrets(adapter, spec.secretBindings, { ...caps, seal, ...(cfg?.secretProtection ? { override: cfg.secretProtection } : {}) });
+    const envCaps = input.environmentCaps ?? { secretCaps: caps };
+    const confinement = secretConfinement(spec.network, adapter, { ...envCaps, ...checks }, spec.environment?.setup?.network, spec.secretBindings.flatMap((b) => b.hosts), seal);
+    const failed = checks?.secretChecks?.[id];
+    const checkFailure = failed ? secretFailureText(failed) : undefined;
+    const sp = planSecrets(adapter, spec.secretBindings, { ...caps, seal, confinement, ...(checkFailure ? { checkFailure } : {}), ...(cfg?.secretProtection ? { override: cfg.secretProtection } : {}) });
     if ("reason" in sp) return { reason: sp.reason };
     if (SECRET_PROTECTION_STRENGTH[sp.level] < SECRET_PROTECTION_STRENGTH[min]) {
-      return { reason: `secret protection ${sp.level} is weaker than ${min}${sp.level === "brokered" ? " (it can't lock egress to the broker)" : ""}` };
+      const why = sp.level === "brokered" && confinement.why ? ` (${confinement.why})` : sp.level === "injected" && checkFailure ? ` (${checkFailure})` : "";
+      return { reason: `secret protection ${sp.level} is weaker than ${min}${why}` };
     }
+  }
+  let prepared = false;
+  let setupMs: number | undefined;
+  if (needsEnvironmentPlan(spec)) {
+    // A ready prepared build of this environment here: the box starts from it, setup done.
+    const build = spec.environment ? preparedBuild(data, spec, adapter, now) : undefined;
+    prepared = build !== undefined;
+    // The environment's facets (start, network, setup, repos), on the merged spec.
+    const caps = input.environmentCaps ?? (input.secretCaps ? { secretCaps: input.secretCaps } : {});
+    const ep = environmentPlan(spec, adapter, { ...caps, ...checks, ...(build?.ref ? { prepared: build.ref } : {}) });
+    if (ep.problem) return { reason: ep.problem };
+    setupMs = prepared || spec.environment?.setup?.script === undefined ? 0 : measuredSetupMs(data, spec.environment.name, id);
   }
   const avail = availability(data, id, now);
   if (!avail.ok) return { reason: `${avail.reason} (until ${iso(avail.until)})`, until: avail.until };
@@ -213,6 +236,8 @@ function assess(input: PolicyInput, adapter: ProviderAdapter, budget: Budget | u
     preferred: spec.prefer?.includes(id) ?? false,
     avoided: spec.avoid?.includes(id) ?? false,
     health,
+    ...(prepared ? { prepared } : {}),
+    ...(setupMs === undefined ? {} : { setupMs }),
   };
   const billing = billingOf(candidate);
   if (!billing) {

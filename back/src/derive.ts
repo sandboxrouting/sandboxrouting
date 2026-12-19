@@ -28,6 +28,7 @@ import {
   type ProviderMark,
   type SandboxRecord,
   type Window,
+  ENVIRONMENT_KEY,
   type WireProvider,
   type WireSandbox,
 } from "./router.js";
@@ -115,6 +116,7 @@ export function sandboxView(row: SandboxRow, pricing: Pricing | undefined, now: 
     gibHours: gibSeconds(rec, ALL_TIME, now) / 3600,
     costUsd: usdIn(rec, pricing, ALL_TIME, now),
     metadata: rec.metadata,
+    environment: rec.metadata[ENVIRONMENT_KEY] ?? null,
     observedAt: iso(row.observed_at),
   };
 }
@@ -205,6 +207,8 @@ export function ledgerFor(p: WireProvider, recs: SandboxRecord[], marks: Provide
     archivedUsd: { [p.id]: p.priorUsd },
     health: { [p.id]: health },
     jobs: {},
+    environmentBuilds: {},
+    environmentChecks: {},
   };
 }
 
@@ -264,7 +268,16 @@ export interface JobRow {
   box: { sandboxId: string; provider: string } | null;
   reason: string | null;
   placements: { sandboxId: string; provider: string; lane?: string; billing?: string; placedAt: string; endedAt?: string; endReason?: string }[];
+  /** Its current (or last) box's `sandboxrouting.environment`, joined in by the read (JOB_ENVIRONMENT). */
+  environment?: string | null;
 }
+
+/**
+ * SQL for a job row's environment (alias `j`): its current box's, else its last placement's,
+ * `sandboxrouting.environment` metadata. Jobs carry no environment on the wire; their boxes do.
+ */
+export const JOB_ENVIRONMENT = `(SELECT s.metadata->>'${ENVIRONMENT_KEY}' FROM sandboxes s
+  WHERE s.account_id = j.account_id AND s.install_id = j.install_id AND s.id = COALESCE(j.box->>'sandboxId', j.placements->-1->>'sandboxId'))`;
 
 const NOT_A_MOVE = new Set(["finished", "failed", "cancelled"]);
 
@@ -310,5 +323,6 @@ export function jobView(r: JobRow, now: number): JobView {
       endReason: p.endReason ?? null,
     })),
     moves,
+    environment: r.environment ?? null,
   };
 }

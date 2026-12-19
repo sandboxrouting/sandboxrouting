@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { closeAll, emptyDb, fixture, type Fixture } from "./helpers.js";
 import { migrate, MIGRATIONS } from "../src/migrate.js";
-import { createAccount, createKey } from "../src/keys.js";
+import { createAccount, hashToken, newToken } from "../src/keys.js";
 import { defaultAuth, signIn } from "../src/sessions.js";
 import { allowEverything, type BackPlugins } from "../src/plugins.js";
 import type { GitHubConfig } from "../src/github.js";
@@ -174,7 +174,9 @@ describe("migration 2 on a database with data", () => {
     const db = await emptyDb();
     await migrate(db, MIGRATIONS.slice(0, 1));
     const { accountId, adminToken } = await createAccount(db, "before");
-    const ingest = await db.tx(async (q) => (await createKey(q, accountId, "r", "ingest")).token);
+    // As a key made at migration 1 was: only that schema's columns (createKey writes later ones).
+    const ingest = newToken();
+    await db.query("INSERT INTO api_keys (account_id, name, scope, prefix, hash) VALUES ($1, 'r', 'ingest', 'sbrk_', $2)", [accountId, hashToken(ingest)]);
     expect(await migrate(db, MIGRATIONS.slice(0, 2))).toEqual([2]);
     expect(await defaultAuth.authenticate(adminToken, db)).toMatchObject({ accountId, via: "key", scope: "admin" });
     expect(await defaultAuth.authenticate(ingest, db)).toMatchObject({ accountId, via: "key", scope: "ingest" });

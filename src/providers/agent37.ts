@@ -7,16 +7,28 @@
 
 import { defineProvider, http, httpJson } from "./util.js";
 import { inline } from "./rest-helpers.js";
+import { cidrs, hostNames } from "./egress.js";
 import type { ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 const control = (ctx: ProviderContext) => String(ctx.env["AGENT37_API_URL"] ?? "https://api.agent37.com/v1").replace(/\/+$/, "");
 const execBase = (ctx: ProviderContext) => String(ctx.env["AGENT37_EXEC_URL"] ?? "https://sandbox.agent37.app").replace(/\/+$/, "");
 const key = (ctx: ProviderContext) => String(ctx.env["AGENT37_API_KEY"]);
 
+type Agent37Network = "allow-all" | "deny-all" | { allow: string[] };
+
 interface Instance {
   id: string;
   status?: string;
   state?: string;
+  network?: Agent37Network;
+}
+
+/** The `network` field of create and PATCH: deny-all, or an allow list of names (HTTPS only), IPs and CIDRs. */
+export function agent37Network(n: CompiledNetwork): Agent37Network {
+  if (n.mode === "none") return "deny-all";
+  if (n.mode === "open") return "allow-all";
+  return { allow: [...hostNames(n.allow), ...cidrs(n.allow, { v4: true })] };
 }
 
 export const agent37Provider = defineProvider({
@@ -38,6 +50,19 @@ export const agent37Provider = defineProvider({
     },
     pricing: { vcpuSecondUsd: 0.0011 / 3600, gibSecondUsd: 0.00096 / 3600, defaultCpu: 1, defaultMemoryMiB: 2048, source: "https://www.agent37.com/docs/agents-api/billing.md" },
     surfaces: { rest: "https://api.agent37.com/v1 + https://sandbox.agent37.app", sdk: ["agent37.py (single file)"], cli: "agent37 (npm, UNVERIFIED)" },
+    // `network`: deny-all, or up to 100 allowed IPs and CIDRs (every port) and names (HTTPS on 443).
+    egress: {
+      control: "allowlist",
+      match: ["host", "ip", "cidr4"],
+      hostPorts: [443],
+      maxEntries: 100,
+      setAt: "create",
+      liveUpdate: true,
+      dnsWithAllowlist: "blocked",
+      enforced: "outside",
+      source: "https://www.agent37.com/docs/agents-api/instance-network",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -50,6 +75,7 @@ export const agent37Provider = defineProvider({
         env: spec.env,
         region: spec.region,
         auto_sleep: false,
+        ...(spec.compiledNetwork ? { network: agent37Network(spec.compiledNetwork) } : {}),
       },
       timeoutMs: 300_000,
     });
@@ -75,6 +101,16 @@ export const agent37Provider = defineProvider({
       body: { port },
     });
     return r.url ?? `https://${id}-${port}.agent37.app`;
+  },
+
+  async setNetwork(id, network, ctx) {
+    const want = agent37Network(network);
+    const url = `${control(ctx)}/instances/${encodeURIComponent(id)}`;
+    await http(url, { method: "PATCH", headers: { authorization: `Bearer ${key(ctx)}` }, body: { network: want } });
+    // Confirmed only by the policy the instance reports: a 2xx alone doesn't say it is in force.
+    const got = (await httpJson<Instance>(url, { headers: { authorization: `Bearer ${key(ctx)}` } })).network;
+    if (got === undefined) throw new Error(`agent37 instance ${id} doesn't report its network policy, so the change can't be confirmed`);
+    if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`agent37 instance ${id} didn't take the network policy`);
   },
 
   async kill(id, ctx) {

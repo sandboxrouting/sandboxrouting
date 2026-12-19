@@ -13,6 +13,7 @@ import { classify } from "../src/core/errors.js";
 import { decode, get, pb, type Fields } from "../src/providers/grpc-web.js";
 import { concat, lenField } from "../src/providers/tenki-grpc.js";
 import { tenkiProvider } from "../src/providers/tenki.js";
+import { compileNetwork } from "../src/core/environments/compile.js";
 import { depotProvider, depotStatus } from "../src/providers/depot.js";
 import type { ProviderContext } from "../src/index.js";
 
@@ -456,6 +457,21 @@ describe("tenki (Luxor) over Connect and gRPC", () => {
     expect(dp.calls.every((c) => c.headers["x-tenki-session-cert"] === "cert-1")).toBe(true);
     expect(cp.minted()).toBe(0);
     expect(dp.calls[0]!.headers["content-type"]).toBe("application/grpc");
+  });
+
+  it("a network policy turns outbound off, or sends the egress allowlist", async () => {
+    const dp = await luxorDataPlane();
+    const cp = await luxorControl({ endpoint: dp.url, readyAtCreate: true });
+    const ctx = ctxOf({ LUXOR_API_KEY: "lx_key", LUXOR_API_ENDPOINT: cp.url });
+    await tenkiProvider.create({ ...spec, compiledNetwork: compileNetwork({ mode: "none" }) }, ctx);
+    await tenkiProvider.create({ ...spec, compiledNetwork: compileNetwork({ mode: "limited", allow: ["pypi.org", "*.pythonhosted.org", "203.0.113.7"] }) }, ctx);
+    const [none, limited] = cp.bodies.filter((b) => b.method === "CreateSession").map((b) => b.body as Record<string, unknown>);
+    expect(none).toMatchObject({ allowOutbound: false });
+    expect(none).not.toHaveProperty("egress");
+    expect(limited).toMatchObject({
+      allowOutbound: true,
+      egress: { allowDomains: ["pypi.org", "**.pythonhosted.org"], allowCidrs: ["203.0.113.7/32"], interceptHttps: false, allowedPorts: [], httpRules: [] },
+    });
   });
 
   it("maps the spec and returns the size the session got", async () => {

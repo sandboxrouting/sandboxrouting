@@ -31,3 +31,14 @@ export type { ProviderHealth } from "../../src/core/routing/types.js";
 export type { ProviderConfig } from "../../src/core/config.js";
 export type { FreeTier, Pricing, ProviderInfo } from "../../src/core/types.js";
 export * from "../../src/report/wire.js";
+/**
+ * The metadata key a box made from an environment carries (`name@version`). The router's own
+ * constant lives in src/core/router.ts, which would pull every provider into the type graph of
+ * anything importing this file (the dashboard, through api.ts); test/environments.test.ts holds the
+ * two equal.
+ */
+export const ENVIRONMENT_KEY = "sandboxrouting.environment";
+export { COUNTER, HASH, environmentHash, parseEnvironmentRef, type EnvironmentStore } from "../../src/core/environments/store.js";
+export { ENVIRONMENT_NAME, environmentStoredSchema, formatIssues, parseStoredEnvironment } from "../../src/core/environments/schema.js";
+export type { EnvironmentSpec, EnvironmentSummary, EnvironmentVersion } from "../../src/core/environments/types.js";
+export { widenings } from "../../src/core/environments/diff.js";

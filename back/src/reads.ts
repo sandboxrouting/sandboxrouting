@@ -21,10 +21,11 @@ import {
   sandboxView,
   usageForDays,
   type JobRow,
+  JOB_ENVIRONMENT,
   type MarkRow,
   type SandboxRow,
 } from "./derive.js";
-import type { HealthSample, Pricing, WireProvider } from "./router.js";
+import { ENVIRONMENT_KEY, type HealthSample, type Pricing, type WireProvider } from "./router.js";
 import type {
   FailedCreateDay,
   InstallView,
@@ -172,14 +173,23 @@ export async function providers(db: Db, accountId: string): Promise<ProvidersVie
   });
 }
 
-export async function sandboxes(db: Db, accountId: string, view: "live" | "recent", limit: number): Promise<SandboxesView> {
+/**
+ * SQL matching an environment filter (the parameter `p`, e.g. "$3") on a metadata column: a name
+ * matches every version of it (`name@…`), `name@7` exactly that one.
+ */
+const environmentFilter = (metadata: string, p: string) =>
+  ` AND (${metadata}->>'${ENVIRONMENT_KEY}' = ${p}::text OR (strpos(${p}::text, '@') = 0 AND ${metadata}->>'${ENVIRONMENT_KEY}' LIKE ${p}::text || '@%'))`;
+
+export async function sandboxes(db: Db, accountId: string, view: "live" | "recent", limit: number, environment?: string): Promise<SandboxesView> {
   return read(db, async (q) => {
     const now = await dbNow(q);
     const pricing = await pricingMap(q, accountId);
+    const env = environment ? environmentFilter("metadata", view === "live" ? "$2" : "$3") : "";
+    const extra = environment ? [environment] : [];
     const { rows } =
       view === "live"
-        ? await q.query<SandboxRow>(`SELECT ${SANDBOX_COLUMNS} FROM sandboxes WHERE account_id = $1 AND state IN ('creating', 'running', 'paused') ORDER BY created_at DESC`, [accountId])
-        : await q.query<SandboxRow>(`SELECT ${SANDBOX_COLUMNS} FROM sandboxes WHERE account_id = $1 ORDER BY created_at DESC, id LIMIT $2`, [accountId, limit]);
+        ? await q.query<SandboxRow>(`SELECT ${SANDBOX_COLUMNS} FROM sandboxes WHERE account_id = $1 AND state IN ('creating', 'running', 'paused')${env} ORDER BY created_at DESC`, [accountId, ...extra])
+        : await q.query<SandboxRow>(`SELECT ${SANDBOX_COLUMNS} FROM sandboxes WHERE account_id = $1${env} ORDER BY created_at DESC, id LIMIT $2`, [accountId, limit, ...extra]);
     let list = rows.map((r) => sandboxView(r, pricing.get(pricingKey(r.install_id, r.provider)), now));
     // "Live" by the derived state: a running sandbox past its deadline reads as expired, not live.
     if (view === "live") list = list.filter((s) => s.state === "creating" || s.state === "running" || s.state === "paused").slice(0, limit);
@@ -187,13 +197,17 @@ export async function sandboxes(db: Db, accountId: string, view: "live" | "recen
   });
 }
 
-export async function jobs(db: Db, accountId: string, limit: number): Promise<JobsView> {
+export async function jobs(db: Db, accountId: string, limit: number, environment?: string): Promise<JobsView> {
   return read(db, async (q) => {
     const now = await dbNow(q);
     const { rows } = await q.query<JobRow>(
-      `SELECT id, install_id, state, cursor, steps, migrations, created_at, updated_at, ended_at, lease_until, box, reason, placements
-       FROM jobs WHERE account_id = $1 ORDER BY created_at DESC, id LIMIT $2`,
-      [accountId, limit],
+      `SELECT * FROM (
+         SELECT j.id, j.install_id, j.state, j.cursor, j.steps, j.migrations, j.created_at, j.updated_at, j.ended_at, j.lease_until, j.box, j.reason, j.placements,
+           ${JOB_ENVIRONMENT} AS environment
+         FROM jobs j WHERE j.account_id = $1) x
+       WHERE ($3::text IS NULL OR x.environment = $3::text OR (strpos($3::text, '@') = 0 AND x.environment LIKE $3::text || '@%'))
+       ORDER BY x.created_at DESC, x.id LIMIT $2`,
+      [accountId, limit, environment ?? null],
     );
     return { now: new Date(now).toISOString(), jobs: rows.map((r) => jobView(r, now)) };
   });

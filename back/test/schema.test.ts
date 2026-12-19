@@ -41,10 +41,20 @@ describe("migrations", () => {
     expect((await db.query("SELECT name, note FROM accounts")).rows).toEqual([{ name: "kept", note: null }]);
   });
 
+  it("versions need not be contiguous: one numbered lower that lands later still runs", async () => {
+    // 0010 (environment secret values) went in before 0009 (the hosted broker's).
+    const db = await emptyDb();
+    const without9 = MIGRATIONS.filter((m) => m.version !== 9);
+    await migrate(db, without9);
+    const nine = { version: 9, name: "lands-later", sql: "ALTER TABLE accounts ADD COLUMN later text" };
+    const all = MIGRATIONS.some((m) => m.version === 9) ? MIGRATIONS : [...MIGRATIONS, nine];
+    expect(await migrate(db, all)).toEqual([9]);
+  });
+
   it("two instances starting together run each migration once", async () => {
     const db = await emptyDb();
     const [a, b] = await Promise.all([migrate(db), migrate(db)]);
-    expect([...a, ...b].sort()).toEqual(MIGRATIONS.map((m) => m.version));
+    expect([...a, ...b].sort((x, y) => x - y)).toEqual(MIGRATIONS.map((m) => m.version));
   });
 });
 
@@ -138,6 +148,18 @@ describe("state lists match the router's", () => {
     expect(await allowed(db, table, column)).toEqual([...states].sort());
   });
 
+  // Environments' lists are the plan's (docs/environments-plan.md 9.2); builds' are the build lifecycle's.
+  it.each([
+    ["environments", "scope", ["account", "member"]],
+    ["environments", "state", ["active", "deleted"]],
+    ["environment_versions", "status", ["draft", "published"]],
+    ["environment_builds", "state", ["queued", "building", "ready", "failed", "retired"]],
+    ["environment_events", "action", ["create", "update", "draft", "promote", "delete"]],
+  ] as const)("%s.%s", async (table, column, states) => {
+    const db = await freshDb();
+    expect(await allowed(db, table, column)).toEqual([...states].sort());
+  });
+
   it("install_providers' free tier kinds", async () => {
     const db = await freshDb();
     const { rows } = await db.query<{ def: string }>(
@@ -209,6 +231,36 @@ describe("impossible rows are unrepresentable", () => {
          VALUES ($1, 'job_x', 'ins_test_0001', $2, 1, 0, 1, 0, $3, $3, $4, $5, $6::jsonb, $7, '[]', $3, 1)`,
         [account, state, t, ended, lease, box, reason],
       ),
+    ).rejects.toThrow(/check constraint/i);
+  });
+
+  it("refuses a member environment without its owner, an account one with one, a ready build without a ref, and a building one without a lease", async () => {
+    const { db, account } = await setup();
+    const env = (scope: string, owner: string | null) =>
+      db.query("INSERT INTO environments (account_id, name, scope, owner_user, state, current_version, updated_by) VALUES ($1, 'e', $2, $3, 'active', 1, 't')", [account, scope, owner]);
+    await expect(env("member", null)).rejects.toThrow(/check constraint/i);
+    const { rows } = await db.query<{ id: string }>("INSERT INTO users (github_id, login) VALUES (77, 'u') RETURNING id");
+    await expect(env("account", rows[0]!.id)).rejects.toThrow(/check constraint/i);
+    await env("account", null);
+    const build = (state: string, ref: string | null, lease: string | null, more: { notBefore?: string; retiredAt?: string; uncacheable?: string } = {}) =>
+      db.query(
+        `INSERT INTO environment_builds (account_id, name, hash, provider, version, artifact, state, via, prepare_version, attempts, ref, lease_owner, lease_until,
+           not_before, retired_at, uncacheable, created_at, updated_at)
+         VALUES ($1, 'e', 'abcdefabcdef', 'e2b', '1', 'sbr-e-abcdefabcdef', $2, 'recipe', '1', 0, $3, $4, $5, $6, $7, $8, now(), now())`,
+        [account, state, ref, lease && "router-1", lease, more.notBefore ?? null, more.retiredAt ?? null, more.uncacheable ?? null],
+      );
+    await expect(build("ready", null, null)).rejects.toThrow(/check constraint/i);
+    await expect(build("retired", null, null, { retiredAt: t })).rejects.toThrow(/check constraint/i);
+    await expect(build("retired", "tpl-1", null)).rejects.toThrow(/check constraint/i);
+    await expect(build("queued", "tpl-1", null)).rejects.toThrow(/check constraint/i);
+    await expect(build("failed", null, null)).rejects.toThrow(/check constraint/i);
+    await expect(build("queued", null, null, { uncacheable: "writes a secret" })).rejects.toThrow(/check constraint/i);
+    await expect(build("building", null, null)).rejects.toThrow(/check constraint/i);
+    await expect(build("ready", "tpl-1", t)).rejects.toThrow(/check constraint/i);
+    // A building build may know its ref already (after the snapshot, before the check box).
+    await build("building", "tpl-1", t);
+    await expect(
+      db.query("INSERT INTO environment_events (account_id, name, actor, action, version, diff) VALUES ($1, 'e', 't', 'delete', 1, '{}')", [account]),
     ).rejects.toThrow(/check constraint/i);
   });
 

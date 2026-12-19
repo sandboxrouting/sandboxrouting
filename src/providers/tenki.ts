@@ -25,6 +25,8 @@ import { concat, GrpcError, grpcCall, grpcUnary, lenField } from "./tenki-grpc.j
 import { defineProvider, HttpError } from "./util.js";
 import { SandboxRouterError } from "../core/errors.js";
 import type { ProviderContext } from "../core/types.js";
+import { cidrs, hostNames } from "./egress.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 const DEFAULT_BASE_URL = "https://api.luxor.ai";
 const SERVICE = "tenki.sandbox.v1.SandboxService";
@@ -298,6 +300,17 @@ async function waitReady(id: string, s: SessionJson, ctx: ProviderContext, timeo
   throw new Error(`tenki: session ${id} created but not ready within wait budget${last instanceof Error ? ` (last error: ${last.message})` : ""}`);
 }
 
+/**
+ * allowOutbound and egress of CreateSession for a compiled policy. `*.x` (any depth) is Luxor's
+ * `**.x`; Luxor's own `*.` matches one label.
+ */
+export function tenkiNetwork(n: CompiledNetwork): { allowOutbound: boolean; egress?: Record<string, unknown> } {
+  if (n.mode === "none") return { allowOutbound: false };
+  if (n.mode === "open") return { allowOutbound: true };
+  const allowDomains = hostNames(n.allow).map((h) => (h.startsWith("*.") ? `*${h}` : h));
+  return { allowOutbound: true, egress: { allowDomains, allowCidrs: cidrs(n.allow, { v4: true }), interceptHttps: false, allowedPorts: [], httpRules: [] } };
+}
+
 export const tenkiProvider = defineProvider({
   info: {
     id: "tenki",
@@ -321,6 +334,17 @@ export const tenkiProvider = defineProvider({
       cli: "luxor",
       mcp: "https://mcp.luxor.ai/mcp",
     },
+    // allowOutbound false cuts a session off; egress.allowDomains (exact, `**.` any depth) and
+    // allowCidrs (IPv4) allow a list. Pinned at create.
+    egress: {
+      control: "allowlist",
+      match: ["host", "wildcard", "ip", "cidr4"],
+      setAt: "create",
+      dnsWithAllowlist: "filtered",
+      enforced: "outside",
+      source: "https://www.npmjs.com/package/@tenkicloud/sandbox",
+      checked: "2026-12-19",
+    },
   },
 
   isConfigured(ctx) {
@@ -336,6 +360,7 @@ export const tenkiProvider = defineProvider({
       ownerId: "self",
       allowInbound: true,
       allowOutbound: true,
+      ...(spec.compiledNetwork ? tenkiNetwork(spec.compiledNetwork) : {}),
       metadata: spec.metadata,
       env: { ...spec.env },
       cpuCores: Math.max(1, Math.round(spec.cpu)),

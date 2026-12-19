@@ -57,6 +57,8 @@ async function must(ctx: ProviderContext, line: string): Promise<string> {
 export const exedevProvider = defineProvider({
   info: {
     id: "exedev",
+    // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+    envAtCreate: false,
     name: "exe.dev",
     homepage: "https://exe.dev",
     env: ["EXE_API_TOKEN"],

@@ -8,7 +8,9 @@
 
 import { defineProvider, http, httpJson } from "./util.js";
 import { pollMs, sleep } from "./rest-helpers.js";
+import { cidrs } from "./egress.js";
 import type { ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 const base = (ctx: ProviderContext) => String(ctx.env["LIZARD_API_URL"] ?? "https://lizard.build").replace(/\/+$/, "");
 const auth = (ctx: ProviderContext) => ({ authorization: `Bearer ${ctx.env["LIZARD_API_KEY"]}` });
@@ -31,6 +33,19 @@ interface Info {
   id?: string;
   status?: "none" | "running" | "crashed" | "stopped" | "paused";
   pauseError?: string | null;
+}
+
+/**
+ * The create fields for a compiled policy: `internetAccess: false` and, for `limited`, the allowed
+ * addresses and ranges (`allowedHosts`; setting it implies no other internet access). Host names
+ * aren't sent: Lizard matches them on 80 and 443 only and opens DNS to 8.8.8.8 when one is listed,
+ * neither of which the policy says, so a name goes through the router's proxy instead (locked to
+ * the proxy's address). LOW CONFIDENCE: field names from @lizard-build/sdk 1.0.28's create body, not
+ * a fetched API reference; the enforcement layer isn't documented.
+ */
+export function lizardNetwork(n: CompiledNetwork): { internetAccess: false; allowedHosts?: string[] } {
+  if (n.mode === "limited") return { internetAccess: false, allowedHosts: cidrs(n.allow, { v4: true }) };
+  return { internetAccess: false };
 }
 
 /** Waits for a status: pause and resume are queued and answer at once. */
@@ -67,6 +82,19 @@ export const lizardProvider = defineProvider({
     // $0.0081 per vCPU-hour with its 2 GB included.
     pricing: { vcpuSecondUsd: 0.0081 / 3600, gibSecondUsd: 0, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://lizard.build/pricing" },
     surfaces: { rest: "https://lizard.build/api", sdk: ["@lizard-build/sdk (npm)", "lizard-sdk (PyPI)"], cli: "lizard", mcp: "Lizard MCP" },
+    // internetAccess:false with up to 50 allowedHosts (IPv4 addresses and CIDRs on every port), set
+    // at create for the sandbox's whole life; DNS stays closed with addresses only. Not with a
+    // snapshot or volume create. Names: see lizardNetwork.
+    egress: {
+      control: "allowlist",
+      match: ["ip", "cidr4"],
+      maxEntries: 50,
+      setAt: "create",
+      dnsWithAllowlist: "blocked",
+      enforced: "outside",
+      source: "https://www.npmjs.com/package/@lizard-build/sdk/v/1.0.28 (dist/index.d.ts SandboxOpts.internetAccess/allowedHosts)",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -81,6 +109,7 @@ export const lizardProvider = defineProvider({
         envs: spec.env,
         metadata: spec.metadata,
         region: spec.region,
+        ...(spec.compiledNetwork && spec.compiledNetwork.mode !== "open" ? lizardNetwork(spec.compiledNetwork) : {}),
       },
       timeoutMs: 180_000,
     });

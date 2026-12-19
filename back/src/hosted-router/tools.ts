@@ -16,6 +16,7 @@ import type { SecretBox } from "../secrets.js";
 import { getConfig, listCredentials, removeCredentials, removeSource, saveConfig, saveCredentials, saveSource, sourceConnection } from "../vault.js";
 import { catalogEntry, checkCredentials, checkHostedConfig, checkOnePasswordToken, ONEPASSWORD_HEADER } from "../hosted.js";
 import { verifyOnePasswordToken } from "./onepassword.js";
+import { configEnvironmentsProblem } from "../environments.js";
 import type { OpSdkOptions } from "./from-router.js";
 
 export interface VaultToolsDeps {
@@ -185,6 +186,8 @@ export function registerVaultTools(server: McpServer, deps: VaultToolsDeps): voi
     async ({ config, expectedVersion }) => {
       const checked = checkHostedConfig(config);
       if (!checked.ok) return failure(checked.message);
+      const envProblem = configEnvironmentsProblem(checked.config);
+      if (envProblem) return failure(envProblem);
       const refused = await allowed("config.manage");
       if (refused) return refused;
       const out = await underAccountLock(db, plugins.auth, p, async (q) => saveConfig(q, p, checked.config, expectedVersion, new Date(await dbNow(q)).toISOString()));

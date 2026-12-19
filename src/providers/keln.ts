@@ -13,6 +13,8 @@ import { randomUUID } from "node:crypto";
 import { defineProvider, http, httpJson, HttpError, refusals } from "./util.js";
 import { pollMs, sleep, sse } from "./rest-helpers.js";
 import type { ProviderContext } from "../core/types.js";
+import { cidrs } from "./egress.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 const base = (ctx: ProviderContext) => String(ctx.env["KELN_SANDBOX_URL"] ?? "https://sandbox.keln.ai").replace(/\/+$/, "");
 const auth = (ctx: ProviderContext) => ({ authorization: `Bearer ${ctx.env["KELN_API_KEY"]}` });
@@ -44,6 +46,13 @@ interface Sandbox {
   ports?: { port: number; public: boolean; url: string }[];
 }
 
+/** The create body's `network`: no internet but the allowed addresses and ranges, minus the deny list (which wins). */
+export function kelnNetwork(n: CompiledNetwork): { internet: false; allow: string[]; deny?: string[] } {
+  if (n.mode !== "limited") return { internet: false, allow: [] };
+  const deny = cidrs(n.deny, { v4: true });
+  return { internet: false, allow: cidrs(n.allow, { v4: true }), ...(deny.length ? { deny } : {}) };
+}
+
 export const kelnProvider = defineProvider({
   info: {
     id: "keln",
@@ -64,6 +73,22 @@ export const kelnProvider = defineProvider({
     // 2 vCPU / 4 GiB is $0.166/h.
     pricing: { vcpuSecondUsd: 0.0504 / 3600, gibSecondUsd: 0.0162 / 3600, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://docs.keln.ai/sandboxes/" },
     surfaces: { rest: "https://sandbox.keln.ai/v1", mcp: "docs.keln.ai/mcp/" },
+    // network {internet: false, allow, deny}: IPv4 addresses and CIDRs (and domains), deny wins, no
+    // port field; internet:false closes DNS too, so names wouldn't resolve in the box and aren't
+    // claimed (they go through the router's proxy). LOW CONFIDENCE: from @keln.ai/sdk 0.1.0's types
+    // and create body; docs.keln.ai/api was unreachable.
+    egress: {
+      control: "allowlist",
+      match: ["ip", "cidr4"],
+      denylist: ["ip", "cidr4"],
+      denyWins: true,
+      openDeny: false,
+      setAt: "create",
+      dnsWithAllowlist: "blocked",
+      enforced: "outside",
+      source: "https://www.npmjs.com/package/@keln.ai/sdk (0.1.0 dist/types.d.ts Network, dist/sandbox.js)",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -80,6 +105,7 @@ export const kelnProvider = defineProvider({
           timeout_s: Math.min(86_400, Math.max(1, Math.ceil(spec.timeoutSec))),
           env: spec.env,
           metadata: metadata(spec.metadata),
+          ...(spec.compiledNetwork && spec.compiledNetwork.mode !== "open" ? { network: kelnNetwork(spec.compiledNetwork) } : {}),
         },
         timeoutMs: 300_000,
       });

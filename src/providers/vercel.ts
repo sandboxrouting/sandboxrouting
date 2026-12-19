@@ -10,6 +10,8 @@ import { posix } from "node:path";
 import { gzipSync } from "node:zlib";
 import { defineProvider, http, httpJson, HttpError } from "./util.js";
 import type { ExecOptions, ExecResult, NativeSecret, ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
+import { cidrs, hostNames } from "./egress.js";
 
 const API = "https://vercel.com/api";
 /** A command with no timeout of its own still needs a deadline: the longest sandbox lifetime. */
@@ -222,6 +224,29 @@ export function vercelSecretPolicy(secrets: NativeSecret[]): { allow: Record<str
   return { allow };
 }
 
+type VercelPolicy = { mode: "deny-all" } | { allow: Record<string, unknown[]>; subnets?: { allow?: string[]; deny?: string[] } };
+
+/**
+ * A compiled network policy as Vercel's `networkPolicy` (the API form the SDK's toAPINetworkPolicy
+ * sends): `none` is deny-all; `limited` allows the listed domains (TLS by SNI) and subnets, nothing
+ * else; `open` with a deny list allows every domain ("*") and denies the subnets. Brokered secrets
+ * keep their transforms on their hosts, which a limited policy must already allow.
+ */
+export function vercelNetworkPolicy(n: CompiledNetwork, secrets: NativeSecret[] = []): VercelPolicy {
+  if (n.mode === "none") return { mode: "deny-all" };
+  const withSecrets = secrets.length ? vercelSecretPolicy(secrets).allow : {};
+  const deny = cidrs(n.deny, { v4: true });
+  if (n.mode === "open") return { allow: { ...withSecrets, "*": [] }, subnets: { deny } };
+  const allow: Record<string, unknown[]> = {};
+  for (const h of hostNames(n.allow)) allow[h] = withSecrets[h] ?? [];
+  const subnets = cidrs(n.allow, { v4: true });
+  // A deny list only matters inside allowed subnets (domains are matched by name).
+  return { allow, ...(subnets.length ? { subnets: { allow: subnets, deny } } : {}) };
+}
+
+/** Native secrets a sandbox was created with, re-sent when its policy is replaced. */
+const secretsOf = new Map<string, NativeSecret[]>();
+
 export const vercelProvider = defineProvider({
   info: {
     id: "vercel",
@@ -250,6 +275,24 @@ export const vercelProvider = defineProvider({
     },
     surfaces: { rest: "https://api.vercel.com (/v2/sandboxes)", sdk: ["@vercel/sandbox (npm)", "vercel (PyPI)"], cli: "sandbox" },
     secretInjection: { source: "https://vercel.com/docs/sandbox/concepts/firewall", checked: "2026-12-04" },
+    prepareVersion: "1",
+    // networkPolicy on create, POST /v2/sandboxes/sessions/{id}/network-policy on a running one.
+    // Domains admit TLS by SNI only (443); subnets are CIDRs on every port; deny beats allow.
+    egress: {
+      control: "allowlist",
+      match: ["host", "ip", "cidr4"],
+      hostPorts: [443],
+      denylist: ["ip", "cidr4"],
+      denyWins: true,
+      setAt: "create",
+      // setNetwork can't read the policy back: the API only accepts it.
+      liveUpdate: "unconfirmed",
+      dnsWithAllowlist: "allowed",
+      enforced: "outside",
+      refused: { wildcard: "vercel's *. wildcards aren't documented to exclude the apex or to match every depth" },
+      source: "https://vercel.com/docs/sandbox/concepts/firewall (npm @vercel/sandbox dist/network-policy.d.ts)",
+      checked: "2026-12-19",
+    },
   },
 
   isConfigured(ctx) {
@@ -259,23 +302,29 @@ export const vercelProvider = defineProvider({
   async create(spec, ctx) {
     const ports = (ctx.options["ports"] as number[] | undefined) ?? [];
     const vcpus = Math.min(8, Math.max(1, Math.round(spec.cpu)));
-    const image = spec.nativeTemplate ?? spec.image;
-    // An image goes to /v3, a runtime to /v2, as the SDK picks.
-    const r = await api<SandboxAndSession>(ctx, image ? "/v3/sandboxes" : "/v2/sandboxes", {
+    const image = spec.prepared ? undefined : (spec.nativeTemplate ?? spec.image);
+    // An image or a snapshot goes to /v3, a runtime to /v2, as the SDK picks.
+    const r = await api<SandboxAndSession>(ctx, image || spec.prepared ? "/v3/sandboxes" : "/v2/sandboxes", {
       method: "POST",
       body: {
         projectId: creds(ctx).projectId,
         ports,
         timeout: spec.timeoutSec * 1000,
         resources: { vcpus },
-        ...(image ? { image } : { runtime: String(ctx.options["runtime"] ?? "node22") }),
+        // A prepared environment starts from the snapshot of its build box (`createFromSnapshot`).
+        ...(spec.prepared ? { source: { type: "snapshot", snapshotId: spec.prepared.ref } } : image ? { image } : { runtime: String(ctx.options["runtime"] ?? "node22") }),
         env: spec.env,
         tags: spec.metadata,
         persistent: false,
-        ...(spec.nativeSecrets?.length ? { networkPolicy: vercelSecretPolicy(spec.nativeSecrets) } : {}),
+        ...(spec.compiledNetwork
+          ? { networkPolicy: vercelNetworkPolicy(spec.compiledNetwork, spec.nativeSecrets) }
+          : spec.nativeSecrets?.length
+            ? { networkPolicy: vercelSecretPolicy(spec.nativeSecrets) }
+            : {}),
       },
     });
     remember(r.sandbox.name, r);
+    if (spec.nativeSecrets?.length) secretsOf.set(r.sandbox.name, spec.nativeSecrets);
     return { providerSandboxId: r.sandbox.name, cpu: vcpus, memoryMiB: vcpus * 2048 };
   },
 
@@ -322,9 +371,35 @@ export const vercelProvider = defineProvider({
     await get(id, ctx, true);
   },
 
+  async setNetwork(id, n, ctx) {
+    // Answers with the session, whose policy is the one now in force.
+    await withResume(id, ctx, (s) => api(ctx, `/v2/sandboxes/sessions/${s.id}/network-policy`, { method: "POST", body: vercelNetworkPolicy(n, secretsOf.get(id)) }));
+  },
+
   async kill(id, ctx) {
     await get(id, ctx);
     cache.delete(id);
+    secretsOf.delete(id);
     await api(ctx, `/v2/sandboxes/${encodeURIComponent(id)}`, { method: "DELETE", query: { projectId: creds(ctx).projectId } });
+  },
+
+  // Preparation: the SDK's `sandbox.snapshot({expiration})` (POST
+  // /v2/sandboxes/sessions/{id}/snapshot), which stops the sandbox. A snapshot carries no name
+  // to list it by, so there is no listPrepared: each expires by itself (`expiration`, default
+  // 14 days, `options.preparedExpirationMs`; 0 keeps it), which is how one a crash left behind
+  // goes, and the router rebuilds an expired one.
+  async snapshotForReuse(id, _name, ctx) {
+    const s = await get(id, ctx);
+    const expiration = Number(ctx.options["preparedExpirationMs"] ?? 14 * 86400_000);
+    const r = await api<{ snapshot: { id: string; sizeBytes?: number; expiresAt?: number } }>(ctx, `/v2/sandboxes/sessions/${s.id}/snapshot`, { method: "POST", body: { expiration } });
+    return { ref: r.snapshot.id, bytes: r.snapshot.sizeBytes, expiresAt: r.snapshot.expiresAt ? new Date(r.snapshot.expiresAt).toISOString() : undefined };
+  },
+
+  async deletePrepared(ref, ctx) {
+    try {
+      await api(ctx, `/v2/sandboxes/snapshots/${encodeURIComponent(ref)}`, { method: "DELETE" });
+    } catch (err) {
+      if (!(err instanceof HttpError && (err.status === 404 || err.status === 410))) throw err;
+    }
   },
 });

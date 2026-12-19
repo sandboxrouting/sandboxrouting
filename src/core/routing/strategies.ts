@@ -3,7 +3,8 @@
 // candidates and context give the same order.
 //
 // Every built-in breaks ties the same way: lane (or the strategy's own tiers), then avoided
-// last, then config priority, then preferred first, then the request's `providers` order, then
+// last, then config priority, then preferred first (or holding a prepared build of the request's
+// environment), then the request's `providers` order, then
 // the strategy's score, then price, then name. In the paid lane only `fastest` puts anything
 // before price: the others spend a budget on as many sandboxes as it buys.
 
@@ -94,9 +95,9 @@ export const fastest: RoutingStrategy = {
         const lane = freeFirstLane(c, ctx.config);
         const ready = expectedReadyMs(c, untried);
         const basis =
-          c.health.samples === 0
+          (c.health.samples === 0
             ? "not tried yet, so assumed as fast as the fastest"
-            : `${c.health.createP50Ms === undefined ? "no successful create yet" : `p50 ${Math.round(c.health.createP50Ms)} ms`}, ${pct(c.health.successRate)} ok`;
+            : `${c.health.createP50Ms === undefined ? "no successful create yet" : `p50 ${Math.round(c.health.createP50Ms)} ms`}, ${pct(c.health.successRate)} ok`) + setupText(c);
         return {
           ...row(c, lane, [-ready], [lane, `~${(ready / 1000).toFixed(1)} s to ready (${basis})`]),
           tier: lane === "paid" ? 1 : 0,
@@ -168,8 +169,16 @@ function freeValues(candidates: readonly Candidate[], lanes: Lane[], now: number
  * failed gets the slow default, divided by its poor success rate.
  */
 function expectedReadyMs(c: Candidate, untriedMs: number): number {
-  if (c.health.samples === 0) return untriedMs;
-  return (c.health.createP50Ms ?? DEFAULT_CREATE_MS) / c.health.successRate;
+  // An environment's setup runs after the create (0 when the box starts from a prepared build).
+  const setup = c.setupMs ?? 0;
+  if (c.health.samples === 0) return untriedMs + setup;
+  return (c.health.createP50Ms ?? DEFAULT_CREATE_MS) / c.health.successRate + setup;
+}
+
+/** The setup part of the time to ready, for `fastest`'s reason. */
+function setupText(c: Candidate): string {
+  if (c.prepared) return ", prepared";
+  return c.setupMs ? `, + setup ~${(c.setupMs / 1000).toFixed(0)} s` : "";
 }
 
 /**
@@ -202,7 +211,7 @@ function toResult(rows: Row[]): StrategyResult {
       ratePerSecondUsd: c.ratePerSecondUsd,
       maxRatePerSecondUsd: c.maxRatePerSecondUsd,
       score: keys[0] ?? 0,
-      why: [...why, ...(c.avoided ? ["avoided"] : []), ...(c.preferred ? ["preferred"] : [])],
+      why: [...why, ...(c.avoided ? ["avoided"] : []), ...(c.preferred ? ["preferred"] : []), ...(c.prepared ? ["prepared"] : [])],
     })),
   };
 }
@@ -212,7 +221,8 @@ function compareRows(a: Row, b: Row): number {
     a.tier - b.tier ||
     Number(a.c.avoided) - Number(b.c.avoided) ||
     a.c.priority - b.c.priority ||
-    Number(b.c.preferred) - Number(a.c.preferred) ||
+    // A provider holding a prepared build of the request's environment counts as preferred.
+    Number(b.c.preferred || b.c.prepared === true) - Number(a.c.preferred || a.c.prepared === true) ||
     requestOrder(a.c) - requestOrder(b.c) ||
     compareKeys(a.keys, b.keys) ||
     a.c.ratePerSecondUsd - b.c.ratePerSecondUsd ||

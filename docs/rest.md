@@ -10,8 +10,19 @@ test's fake provider (id `fake`, gVisor isolation, any image); with real provide
 do not.
 
 The other routes (`/v1/providers`, `/v1/route`, `/v1/strategies`, `/v1/secrets`, files list and read, `url`,
-`pause`, `resume`, `move`, `/v1/jobs`, `/v1/sweep`) are listed at the top of `src/server/http.ts` and are not
-part of this contract.
+`pause`, `resume`, `move`, `/v1/jobs`, `/v1/sweep`, and the environment routes `GET /v1/environments`,
+`GET /v1/environments/{name}[?version=]`, `POST /v1/environments/{name}/plan`, `PUT /v1/environments/{name}`,
+`DELETE /v1/environments/{name}`, `GET /v1/environments/{name}/draft`, `POST /v1/environments/{name}/promote`,
+`GET /v1/environments/{ref}/builds`, `POST /v1/environments/{ref}/prepare`, `GET /v1/environments/checks` and
+`POST /v1/environments/{ref}/check`, and `POST /v1/sandboxes/{id}/network`,
+which switches a running sandbox's network) are listed at the top of `src/server/http.ts` and are not part of this
+contract. The environment routes are described in [environments.md](environments.md#rest); their writes (`PUT`,
+`DELETE`, `promote`) and `check` (which makes a box per provider and records what it found) answer `405` unless
+the server's config sets `environments.restWrites` (the hosted router takes the writes from admin keys, `403` for a
+router key, and queues `prepare` without `wait`; it runs `check` for admin keys, and for router keys only when the
+account's config sets `environments.mcp.mayCheck`, on at most 3 of its catalog's providers per call); without it, a network
+switch that would widen a sandbox is `400`. `POST /v1/route` checks its body as a create does (an
+`environment` object or a key in the router's metadata namespace is `400`).
 
 ## What is stable
 
@@ -119,11 +130,21 @@ empty is left out, never sent as `null`.
 | `costUsd` | number | always: what it has cost so far, by the router's metering | |
 | `metadata` | object of strings | always | yes |
 | `error` | string | when `failed` | |
+| `environment` | string, `name@version` | when it was made from an environment ([environments.md](environments.md)) | |
+| `warnings` | array of strings | only when there is one, and only on `GET /v1/sandboxes/{id}`, `timeout`, `pause` and `resume` (below) | |
 
 `expired` is a sandbox whose deadline has passed without a kill: the provider has stopped it, or will.
 
+`warnings` is optional and additive: an answer about one sandbox the server reached carries it when the server's
+`connect` found something wrong that doesn't stop the sandbox working, in words for people. Today that is one case:
+a sandbox on a provider that takes its variables with every command (rather than at create), whose variables
+that carry its broker grant (`docs/brokered-secrets.md`) the server can't rebuild because the broker can't give
+the grant's credential back (revoked, expired, unreachable). Its commands still run, without those variables.
+Without anything to say the key is absent, never `[]`; the create, list and kill answers never carry it.
+
 `metadata` holds the caller's keys as sent, plus the router's own keys, which all start with `sandboxrouting.`
-(today `sandboxrouting.id`, and `sandboxrouting.idempotency` when a key was sent). A caller may not send a key
+(today `sandboxrouting.id`, `sandboxrouting.idempotency` when a key was sent, and `sandboxrouting.environment`, the
+same `name@version` as `environment`, for a sandbox made from an environment). A caller may not send a key
 that starts with `sandboxrouting.`: the create is refused with `400` (`kind: "invalid"`). A metadata value must be
 a string.
 
@@ -171,6 +192,8 @@ Without a key, every create makes a new sandbox, and a create retried after a lo
 | `strategy` | string | | A routing strategy (`docs/routing.md`). |
 | `avoid`, `prefer` | array of strings | | Rank these providers last, or first, within their lane. |
 | `os` | `linux` or `macos` | | Default `linux`. |
+| `environment` | string | | A named environment, `name` or `name@version` ([environments.md](environments.md)): its fields are the defaults and the body's fields merge over them. `""` opts out of the server's default environment. A name only: an object is `400`, and so is a version that isn't the current one unless the server sets `environments.allowOldVersions`. |
+| `network` | object | | What the sandbox may reach (`{"mode": "open" \| "limited" \| "none", "allow": […]}`). With an environment it may only narrow the environment's. Enforced by a provider that limits egress itself, or by the router's forward proxy with a self-hosted broker (never on the hosted router, whose broker runs none); a provider that can do neither is skipped with why (docs/environments.md, "Network"). |
 
 An unknown field is ignored today; don't rely on that.
 
@@ -180,7 +203,7 @@ An unknown field is ignored today; don't rely on that.
 | --- | --- |
 | 201 | The sandbox object, plus `route`: the attempts it took, the last one `created`. |
 | 200 | The sandbox the key made, plus `route: []`. |
-| 400 | `{error, kind: "invalid"}`: a bad key, a reserved metadata key, an unknown `minIsolation`, and the like; `{error}` for a body that is not JSON. |
+| 400 | `{error, kind: "invalid"}`: a bad key, a reserved metadata key, an unknown `minIsolation`, an unknown environment, an environment whose setup failed (the error ends with its log's tail), and the like; `{error}` for a body that is not JSON. |
 | 402 | `{error, kind: "quota"}`: a limit on the router (live sandboxes, budget) refused it. |
 | 409 | `{error, kind: "conflict"}`, with `Retry-After: 2`. |
 | 503 | `{error, attempts}`: no provider could take it. A provider's own quota or rate limit shows up here, in its attempt. |

@@ -8,7 +8,9 @@
 
 import { defineProvider, loadSdk, withCwdEnv } from "./util.js";
 import { sbrName } from "./rest-helpers.js";
+import { cidrs } from "./egress.js";
 import type { ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 type BeamSdk = typeof import("@beamcloud/beam-js");
 type Instance = InstanceType<BeamSdk["SandboxInstance"]>;
@@ -20,6 +22,17 @@ async function beam(ctx: ProviderContext): Promise<BeamSdk> {
   sdk.beamOpts.workspaceId = String(ctx.env["BEAM_WORKSPACE_ID"]);
   if (ctx.env["BEAM_GATEWAY_URL"]) sdk.beamOpts.gatewayUrl = ctx.env["BEAM_GATEWAY_URL"];
   return sdk;
+}
+
+/**
+ * The SDK's network fields: `blockNetwork` for none, else `allowList` of IPv4 CIDRs (everything
+ * else blocked). Names are left out: the SDK's own docs disagree on whether `allowList` takes them.
+ * LOW CONFIDENCE: the 10-entry limit is the sandbox docs' (the pod docs say 64), unconfirmed live.
+ */
+export function beamNetwork(n: CompiledNetwork): { blockNetwork: true } | { allowList: string[] } | Record<string, never> {
+  if (n.mode === "none") return { blockNetwork: true };
+  if (n.mode === "open") return {};
+  return { allowList: cidrs(n.allow, { v4: true }) };
 }
 
 // Connected instances, so each call doesn't reconnect. Dropped on kill.
@@ -49,6 +62,19 @@ export const beamProvider = defineProvider({
     },
     pricing: { vcpuSecondUsd: 0.05 / 3600, gibSecondUsd: 0.01 / 3600, defaultCpu: 1, defaultMemoryMiB: 1024, source: "https://docs.beam.cloud/v2/resources/pricing-and-billing.md" },
     surfaces: { rest: "https://app.beam.cloud/api/v1/gateway (partial)", sdk: ["@beamcloud/beam-js (npm)", "beam-client (PyPI)"], cli: "beam", mcp: "https://app.beam.cloud/api/v1/mcp" },
+    // `blockNetwork`, or an `allowList` of CIDRs (every port), on the constructor;
+    // `updateNetworkPermissions` replaces it on a running sandbox.
+    egress: {
+      control: "allowlist",
+      match: ["ip", "cidr4"],
+      maxEntries: 10,
+      setAt: "create",
+      // setNetwork can't read the policy back: the API only accepts it.
+      liveUpdate: "unconfirmed",
+      enforced: "outside",
+      source: "https://docs.beam.cloud/v2/sandbox/networking",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -63,6 +89,7 @@ export const beamProvider = defineProvider({
       // The SDK's default lifetime is 60 seconds.
       keepWarmSeconds: Math.max(1, Math.ceil(spec.timeoutSec)),
       gpu: ctx.options["gpu"],
+      ...(spec.compiledNetwork ? beamNetwork(spec.compiledNetwork) : {}),
     } as ConstructorParameters<BeamSdk["Sandbox"]>[0]);
     const instance = await sandbox.create();
     instances.set(instance.sandboxId, instance);
@@ -102,6 +129,13 @@ export const beamProvider = defineProvider({
   async setTimeout(id, timeoutSec, ctx) {
     // Resets the remaining lifetime.
     await (await get(id, ctx)).updateTtl(Math.max(1, Math.ceil(timeoutSec)));
+  },
+
+  async setNetwork(id, network, ctx) {
+    const want = beamNetwork(network);
+    const instance = await get(id, ctx);
+    if ("blockNetwork" in want) await instance.updateNetworkPermissions(true);
+    else await instance.updateNetworkPermissions(false, "allowList" in want ? want.allowList : []);
   },
 
   async kill(id, ctx) {

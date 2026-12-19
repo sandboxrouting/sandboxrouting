@@ -14,6 +14,7 @@
 //   SBR_SECRETS_KEY    optional, without SBR_KMS_KEY: 32 bytes base64 that seal them instead (self-hosting);
 //                      SBR_SECRETS_OLD_KEYS (comma-separated) still open rows sealed before a rotation.
 //                      Neither: saving provider keys is off.
+//                      With a seal, POST /v1/environments/:name/plan plans on the account's router.
 //   SBR_MIGRATE_ON_START  "0": don't migrate, only check, and refuse to start while a migration is
 //                      pending (for a role that can't change the schema; `cli migrate` runs them)
 //   DATABASE_POOL_MAX  connections this process opens at most (default 10)
@@ -26,6 +27,7 @@ import { openDb } from "./db.js";
 import { bootstrap } from "./keys.js";
 import { secretBoxFromEnv } from "./secrets.js";
 import { MigrationError, prepareSchema } from "./migrate.js";
+import { environmentBuilder, environmentPlanner } from "./hosted-router/server.js";
 
 const env = process.env;
 const url = env["DATABASE_URL"];
@@ -64,8 +66,16 @@ if (operatorToken && operatorToken.length < 32) {
 }
 
 const secrets = secretBoxFromEnv(env);
+// The environments page's compatibility table plans on the account's own router: its saved keys
+// (opened with the same seal), config and environments. Planning creates nothing.
+const planEnvironment = secrets ? environmentPlanner({ db, secrets, log: (msg, err) => console.error(msg, err) }) : undefined;
+// Its Builds tab reads the account's prepared builds there too; "Prepare now" queues them, and the
+// hosted router's sweep runs them.
+const environmentBuilds = secrets ? environmentBuilder({ db, secrets, log: (msg, err) => console.error(msg, err) }) : undefined;
 const app = createApp({
   db,
+  ...(planEnvironment ? { planEnvironment } : {}),
+  ...(environmentBuilds ? { environmentBuilds } : {}),
   sweepToken: env["SBR_SWEEP_TOKEN"] || undefined,
   ...(github ? { github } : {}),
   ...(secrets ? { secrets } : {}),

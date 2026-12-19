@@ -122,14 +122,16 @@ services:
     environment:
       SBR_SWEEP_TOKEN: ${SBR_SWEEP_TOKEN:?set SBR_SWEEP_TOKEN in deploy/.env to run the sweep}
     # Every 5 minutes the router's sweep (when the router profile is up; quiet otherwise), and
-    # back's once an hour.
+    # once an hour back's sweep and the router's scheduled environment checks (in the background:
+    # checks make boxes and may take up to their 20-minute budget).
     entrypoint:
       - /bin/sh
       - -c
       - >-
         i=0; while true;
         do curl -fsS -m 300 -X POST -H "authorization: Bearer $$SBR_SWEEP_TOKEN" http://router:8788/internal/sweep 2>/dev/null; echo;
-        if [ "$$i" -eq 0 ]; then curl -fsS -X POST -H "authorization: Bearer $$SBR_SWEEP_TOKEN" http://back:8787/v1/sweep; echo; fi;
+        if [ "$$i" -eq 0 ]; then curl -fsS -X POST -H "authorization: Bearer $$SBR_SWEEP_TOKEN" http://back:8787/v1/sweep; echo;
+        (curl -fsS -m 1800 -X POST -H "authorization: Bearer $$SBR_SWEEP_TOKEN" http://router:8788/internal/checks 2>/dev/null; echo) & fi;
         i=$$(( (i + 1) % 12 )); sleep 300; done
 
 volumes:

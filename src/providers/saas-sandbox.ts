@@ -37,6 +37,8 @@ const DEAD = ["failed", "deleting", "deleted"];
 export const saasSandboxProvider = defineProvider({
   info: {
     id: "saas-sandbox",
+    // Create takes no variables: the router adds the create's variables to every command (docs/environments.md).
+    envAtCreate: false,
     name: "Sandbox as a Service",
     homepage: "https://sandbox-as-a-service.com",
     env: ["AAS_API_KEY"],

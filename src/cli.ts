@@ -9,7 +9,9 @@ import type { RouterApi } from "./core/api.js";
 import { connectRouter, RemoteRouter } from "./client/remote.js";
 import { pullPaths, pushDir } from "./client/transfer.js";
 import { withRunMetadata } from "./client/github.js";
+import { ENVIRONMENT_HELP, environmentCommand } from "./cli-environment.js";
 import { strategyNameFor } from "./core/config.js";
+import { rowText } from "./core/environments/checks.js";
 import { NoProviderAvailableError, SandboxRouterError, classify } from "./core/errors.js";
 import { checkJobSpec } from "./core/jobs/state.js";
 import type { JobManagerApi, JobRunOptions, JobSpec, JobView, RunnerEvent, StepSpec } from "./core/jobs/types.js";
@@ -24,6 +26,8 @@ Usage:
   sbr strategies                     routing strategies; * marks the configured one
   sbr route [spec flags]             which provider a new sandbox would go to, and why
   sbr route --compare [spec flags]   the plan under every strategy
+  sbr route -E <name> --explain      every facet of every provider for an environment, and each
+                                     provider's last recorded check
   sbr create [spec flags]            create a sandbox; prints its id
   sbr run [spec flags] -- <command>  create, run one command, kill (exit code passes through)
   sbr exec <id> [--env K=V] -- <cmd> run a command in a sandbox
@@ -60,22 +64,40 @@ Usage:
                                      detached process that lives --hold s (default 90), outbound
                                      HTTPS (default https://example.com), files, a 6 h 15 min life.
                                      docs/runner-hosts.md
+  sbr environment check <ref> [--provider <id>]... [--json] [--no-record]
+                                     make a box from the environment on each provider and probe it:
+                                     allowed destinations reachable, others blocked (also after root
+                                     flushes the firewall), variables present. docs/environments.md.
+                                     Recorded: a failed network check downgrades the provider in
+                                     routing until a check passes (--no-record: don't record).
+                                     With SBR_ROUTER_URL, run on that router, where it allows it
+  sbr environment checks [--provider <id>] [--json]
+                                     the latest recorded check per provider and facet
   sbr sweep                          reconcile with providers (close what's gone) and reap boxes
                                      left behind by jobs
   sbr reset <provider>               clear quota/rate-limit/auth marks on a provider
   sbr secrets [vault] [item]         1Password vaults, a vault's items, or an item's fields, with
                                      their op:// references (never values); needs
                                      secrets.onepassword.allow in config
+  sbr environment prepare <ref> [--provider <id>]... [--wait]
+                                     set an environment up once per provider and keep the result;
+                                     later boxes start from it (docs/environments.md, Preparation)
+  sbr environment builds <ref>       an environment's prepared builds and their state
   sbr serve [--port 8787]            REST API; every 5 minutes it also resumes orphaned jobs
-  sbr broker [--port 7788] [--host 127.0.0.1] [--public-url <url>]
+  sbr broker [--port 7788] [--host 127.0.0.1] [--public-url <url>] [--proxy-url <url>]
+             [--ca-dir <dir>] [--no-forward-proxy]
                                      the brokered-secrets broker (docs/brokered-secrets.md); its
-                                     admin token is SBR_BROKER_TOKEN
+                                     admin token is SBR_BROKER_TOKEN. Also a forward proxy (TLS,
+                                     plain HTTP and SOCKS5 on the same port) with a CA kept in
+                                     --ca-dir (default $SBR_HOME/broker-ca)
   sbr mcp                            MCP server over stdio
   sbr --version                      the installed version
 
+${ENVIRONMENT_HELP}
+
 Remote router: with SBR_ROUTER_URL set (e.g. https://mcp.sandboxrouting.com), every command but
-job, check, reset, serve and mcp goes to that router, authenticated with SBR_TOKEN. Its keys,
-config and ledger are on the server.
+job, check, reset, serve and mcp goes to that router, authenticated with
+SBR_TOKEN. Its keys, config, environments and ledger are on the server.
 
 Spec flags:
   --provider <id>   (repeatable) only these    --exclude <id>  (repeatable)
@@ -95,6 +117,8 @@ Spec flags:
   --min-isolation <level>  container|gvisor|microvm|vm; weaker or unknown is skipped
   --exec-timeout <sec>     longest single command; providers that cut off sooner are skipped
   --os <os>                linux (default) or macos; providers running another OS are skipped
+  --environment, -E <name> a named environment (name or name@version): its fields are the
+                           defaults, these flags merge over them (docs/environments.md)
   --json            machine-readable output (job run: the final job, with step output on stderr)
 
 Job flags (spec flags choose the job's boxes):
@@ -141,6 +165,10 @@ const { values, positionals } = parseOrExit(() => parseArgs({
     "min-protection": { type: "string" },
     host: { type: "string" },
     "public-url": { type: "string" },
+    "proxy-url": { type: "string" },
+    "ca-dir": { type: "string" },
+    "no-forward-proxy": { type: "boolean" },
+    "no-record": { type: "boolean" },
     needs: { type: "string", multiple: true },
     strategy: { type: "string" },
     "min-isolation": { type: "string" },
@@ -157,6 +185,7 @@ const { values, positionals } = parseOrExit(() => parseArgs({
     reach: { type: "string", multiple: true },
     hold: { type: "string" },
     all: { type: "boolean" },
+    wait: { type: "boolean" },
     refresh: { type: "boolean" },
     out: { type: "string" },
     in: { type: "string" },
@@ -165,6 +194,11 @@ const { values, positionals } = parseOrExit(() => parseArgs({
     from: { type: "string" },
     run: { type: "string" },
     attempt: { type: "string" },
+    environment: { type: "string", short: "E" },
+    allow: { type: "string", multiple: true },
+    preset: { type: "string", multiple: true },
+    "setup-file": { type: "string" },
+    explain: { type: "boolean" },
     help: { type: "boolean", short: "h" },
     version: { type: "boolean", short: "v" },
   },
@@ -218,6 +252,7 @@ function spec(): SandboxSpec {
     execTimeoutSec: values["exec-timeout"] ? Number(values["exec-timeout"]) : undefined,
     // The router refuses an OS it doesn't know.
     os: values.os as SandboxOS | undefined,
+    environment: values.environment,
     // Inside GitHub Actions, the run it belongs to (for the dashboard and `sbr cleanup`).
     metadata: withRunMetadata(undefined),
   };
@@ -262,8 +297,31 @@ function localOnly(router: RouterApi, cmd: string): SandboxRouter {
   throw new SandboxRouterError("invalid", `sbr ${cmd} works only with a local router; unset SBR_ROUTER_URL to use it`);
 }
 
+/** `sbr environment prepare|builds <ref>`: a table, or JSON with --json. */
+async function environmentBuilds(router: SandboxRouter, sub: "prepare" | "builds", ref: string): Promise<number> {
+  const report =
+    sub === "prepare" ? await router.environments.prepare(ref, { ...(values.provider?.length ? { providers: values.provider } : {}), wait: values.wait === true }) : undefined;
+  const builds = report?.builds ?? (await router.environments.builds(ref));
+  if (values.json) return out(report ?? builds), 0;
+  const rows = [["PROVIDER", "STATUS", "VERSION", "ATTEMPTS", "BUILT IN", "NOTE"]];
+  for (const b of builds) {
+    const note = b.why ?? b.lastError ?? (b.current === false ? "superseded" : "");
+    rows.push([b.provider, b.status, b.hash, String(b.attempts), b.buildMs === undefined ? "" : `${Math.round(b.buildMs / 1000)} s`, note]);
+  }
+  for (const s of report?.skipped ?? []) rows.push([s.provider, "skipped", "", "", "", s.reason]);
+  out(rows.length > 1 ? table(rows) : `no prepared builds of ${ref}`);
+  // A one-shot command leaves no background work: without --wait the builds stay queued for a
+  // router that runs them (sbr serve, or a sweep with remote).
+  if (sub === "prepare" && !values.wait && builds.some((b) => b.status === "queued")) console.error("[sbr] queued; `sbr serve` builds them, or run this again with --wait");
+  return builds.some((b) => b.status === "failed") ? 1 : 0;
+}
+
 async function main(router: RouterApi): Promise<number> {
   const [cmd, a1, a2] = positionals;
+  // Preparation, ahead of the environment command's other subcommands.
+  if (cmd === "environment" && (a1 === "prepare" || a1 === "builds")) return environmentBuilds(localOnly(router, `environment ${a1}`), a1, need(a2, "environment"));
+  if (cmd === "environment" && a1 === "check") return environmentCheck(router, need(a2, "environment"));
+  if (cmd === "environment" && a1 === "checks") return environmentChecks(router);
   switch (cmd) {
     case "providers": {
       const status = await router.status({ refreshUsage: values.refresh });
@@ -289,6 +347,11 @@ async function main(router: RouterApi): Promise<number> {
     }
     case "route": {
       const s = spec();
+      // With an environment, --explain is the environment's plan: every facet of every provider, and its last check.
+      if (values.explain && typeof s.environment === "string" && s.environment) {
+        const rest: Record<string, unknown> = Object.fromEntries(Object.entries(s).filter(([k, v]) => v !== undefined && k !== "environment" && k !== "metadata"));
+        return environmentCommand(router, ["plan", s.environment], { json: values.json, explain: true }, { out, err: (line) => console.error(line) }, () => rest);
+      }
       if (values.compare) {
         // Planning once under the request's own strategy also refuses one that doesn't exist.
         const mine = (await router.plan(s)).strategy;
@@ -333,8 +396,9 @@ async function main(router: RouterApi): Promise<number> {
     }
     case "run": {
       if (!after.length) throw new Error("usage: sbr run [spec flags] -- <command>");
-      const sbx = await router.create(spec());
-      console.error(`[sbr] ${sbx.provider} ${sbx.id}`);
+      const s = spec();
+      const sbx = await router.create(s);
+      console.error(`[sbr] ${sbx.provider} ${sbx.id}${s.environment ? ` (environment ${s.environment})` : ""}`);
       try {
         const r = await sbx.commands.run(after.join(" "), {
           onStdout: (s) => process.stdout.write(s),
@@ -433,6 +497,24 @@ async function main(router: RouterApi): Promise<number> {
       if (!mine.length) out(`no live sandboxes for run ${run}${attempt ? ` attempt ${attempt}` : ""}`);
       return failed ? 1 : 0;
     }
+    case "environment":
+    case "environments": {
+      const defined = (o: object) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+      // plan merges the spec flags over the environment, as a create would (not --environment: the name is the argument).
+      const planSpec = () => {
+        const s: Record<string, unknown> = defined(spec());
+        delete s["environment"];
+        delete s["metadata"];
+        return s;
+      };
+      return environmentCommand(
+        router,
+        positionals.slice(1),
+        { json: values.json, from: values.from, image: values.image, allow: values.allow, preset: values.preset, setupFile: values["setup-file"], explain: values.explain },
+        { out, err: (line) => console.error(line) },
+        planSpec,
+      );
+    }
     case "job":
       return job(localOnly(router, "job"), a1, a2);
     case "check": {
@@ -523,6 +605,36 @@ async function main(router: RouterApi): Promise<number> {
       };
       const timer = setInterval(() => void sweep(), 5 * 60_000);
       timer.unref();
+      // Prepared environments: a create queues a build where there is none, and this long-lived
+      // process runs queued builds every 30 s (one pass at a time).
+      local.setPrepareDefault("lazy");
+      let building = false;
+      const builds = setInterval(() => {
+        if (building) return;
+        building = true;
+        void local.environments
+          .runBuilds()
+          .catch((e) => console.error(`[sbr] builds: ${(e as Error).message}`))
+          .finally(() => (building = false));
+      }, 30_000);
+      builds.unref();
+      // Scheduled checks (config environments.checks.schedule): due ones every 10 minutes, one
+      // pass at a time, none starting after 10 minutes into a pass.
+      if (local.config.environments.checks.schedule.length) {
+        let checking = false;
+        const checks = setInterval(() => {
+          if (checking) return;
+          checking = true;
+          void local.environments
+            .runScheduledChecks({ budgetMs: 10 * 60_000 })
+            .then((r) => {
+              if (r.ran.length || r.errors.length) console.error(`[sbr] scheduled checks: ${r.passed} passed, ${r.failed} failed, ${r.deferred} deferred${r.errors.length ? `; ${r.errors.map((e) => `${e.environment}: ${e.error}`).join("; ")}` : ""}`);
+            })
+            .catch((e) => console.error(`[sbr] scheduled checks: ${(e as Error).message}`))
+            .finally(() => (checking = false));
+        }, 10 * 60_000);
+        checks.unref();
+      }
       await new Promise(() => undefined);
       return 0;
     }
@@ -531,15 +643,21 @@ async function main(router: RouterApi): Promise<number> {
       const token = process.env["SBR_BROKER_TOKEN"];
       if (!token) throw new SandboxRouterError("invalid", "set SBR_BROKER_TOKEN (at least 16 characters): the router sends it to ask for grants");
       const { Broker } = await import("./broker/server.js");
+      const { loadOrCreateCa } = await import("./broker/ca.js");
+      const { defaultHome } = await import("./core/ledger.js");
+      const { join } = await import("node:path");
+      // The forward proxy's CA lives on disk, so boxes that trust it keep trusting a restarted broker.
+      const ca = values["no-forward-proxy"] ? undefined : await loadOrCreateCa(values["ca-dir"] ?? join(defaultHome(), "broker-ca"));
       const broker = new Broker({
         adminToken: token,
         // References are read here, with this machine's 1Password sign-in and allow list.
         secrets: local.secrets,
         ...(values["public-url"] ? { publicUrl: values["public-url"] } : {}),
+        ...(ca ? { proxy: { ca, ...(values["proxy-url"] ? { url: values["proxy-url"] } : {}) } } : {}),
         audit: (e) => console.error(JSON.stringify({ at: new Date().toISOString(), ...e })),
       });
       const url = await broker.listen(Number(values.port ?? process.env["PORT"] ?? 7788), values.host ?? "127.0.0.1");
-      console.error(`sbr broker on ${url} (gateway /g/…, admin /v1/grants)`);
+      console.error(`sbr broker on ${url} (gateway /g/…, admin /v1/grants${broker.proxyUrl ? `, forward proxy ${broker.proxyUrl}` : ""})`);
       await new Promise(() => undefined);
       return 0;
     }
@@ -554,6 +672,38 @@ async function main(router: RouterApi): Promise<number> {
       out(HELP);
       return cmd && cmd !== "help" ? 2 : 0;
   }
+}
+
+// ------------------------------------------------------------------ environment check
+
+// Local or over SBR_ROUTER_URL (the server runs the boxes, where it allows checks): the same output.
+
+async function environmentCheck(router: RouterApi, ref: string): Promise<number> {
+  const report = await router.environments.check(ref, { providers: values.provider, record: !values["no-record"] });
+  if (values.json) return out(report), report.failed ? 1 : 0;
+  out(`environment ${report.name}@${report.version}: ${report.passed} passed, ${report.failed} failed`);
+  for (const p of report.providers) {
+    const net = p.network ? ` · network ${p.network.mode} (${p.network.enforcement})` : "";
+    out(`\n${p.provider}: ${p.status}${p.reason ? ` (${p.reason})` : ""}${net}`);
+    if (p.rows.length) out(table([["CHECK", "TARGET", "EXPECT", "RESULT", "DETAIL"], ...p.rows.map((r) => [r.check, r.target ?? "", r.expect, r.result, r.detail ?? ""])]));
+  }
+  return report.failed || report.providers.some((p) => p.status === "failed") ? 1 : 0;
+}
+
+async function environmentChecks(router: RouterApi): Promise<number> {
+  const provider = values.provider?.[0];
+  const list = await router.environments.checks(provider ? { provider } : {});
+  if (values.json) return out(list), 0;
+  if (!list.length) return out(`no recorded checks${provider ? ` on ${provider}` : ""} (run sbr environment check <name>)`), 0;
+  const rows = [["PROVIDER", "FACET", "RESULT", "CHECKED", "ENVIRONMENT", "NOTE"]];
+  for (const r of list) {
+    const what = r.facet === "network" && r.enforcement ? `${r.mode ?? ""} (${r.enforcement})` : "";
+    // Whether it still counts is the router's to say (its environments.checks.maxAgeDays).
+    const note = [what, r.reason ?? "", r.failed?.[0] ? rowText(r.failed[0]) : "", r.ignored ?? ""].filter(Boolean).join(" · ");
+    rows.push([r.provider, r.facet, r.result, at(r.checkedAt), `${r.environment}@${r.version}`, note]);
+  }
+  out(table(rows));
+  return 0;
 }
 
 // ------------------------------------------------------------------ jobs

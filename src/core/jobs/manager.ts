@@ -34,14 +34,14 @@ export class JobManager implements JobManagerApi {
   }
 
   async submit(spec: JobSpec): Promise<JobView> {
-    const job = this.checked(spec);
+    const job = await this.pinned(this.checked(spec));
     const id = newJobId();
     const rec = await this.router.ledger.update((d) => (d.jobs[id] = newJob(id, job, this.router.now())));
     return this.view(rec);
   }
 
   async run(spec: JobSpec, opts?: JobRunOptions): Promise<JobView> {
-    const job = this.checked(spec);
+    const job = await this.pinned(this.checked(spec));
     const id = newJobId();
     // Recorded and claimed in one write: a crash right after leaves an orphan that a resume or
     // the sweep picks up, never a queued job that nobody will start.
@@ -172,6 +172,19 @@ export class JobManager implements JobManagerApi {
     if (problem) throw new SandboxRouterError("invalid", problem);
     jobPolicy(this.router, spec);
     return structuredClone(spec);
+  }
+
+  /**
+   * Pins the job's environment (named, or config's default) to the exact version it names now,
+   * `name@<version>`, in the spec the job keeps: every box the job moves to is made from the same
+   * definition, even if someone edits it meanwhile. An unknown environment is refused here.
+   */
+  private async pinned(spec: JobSpec): Promise<JobSpec> {
+    const sandbox = spec.sandbox ?? {};
+    const ref = sandbox.environment === undefined ? this.router.config.environments.default : sandbox.environment;
+    if (typeof ref !== "string" || ref === "") return spec;
+    const v = await this.router.lookupEnvironment(ref);
+    return { ...spec, sandbox: { ...sandbox, environment: `${v.name}@${v.version}` } };
   }
 
   private lease(spec: JobSpec, now: number): Lease {

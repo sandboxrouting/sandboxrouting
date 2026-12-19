@@ -38,6 +38,28 @@ A provider that fails any of these is skipped, with the reason recorded in `plan
 | 11 | Circuit open (repeated infrastructure failures), or half-open with its one probe in flight | ledger health samples |
 | 12 | Neither free usage nor paid usage can take it | free status (a quota mark in force, or a half-open free tier's probe in flight), lifetime cap, free concurrency, `allowPaid`, `maxPaidUsdPerMonth` |
 
+After filter 9 come the brokered-secrets check ([brokered-secrets.md](brokered-secrets.md)) and,
+for a request with an environment or a `network` policy, the environment facets: `start`,
+`network`, `setup`, `repos` and `env` ([environments.md](environments.md)). The **network facet**
+follows the exact-or-skip rule: the provider's own egress control (`info.egress`) must express the
+merged policy exactly, with nothing wider and nothing narrower, or the router's own enforcement
+must (Docker's egress proxy today; the router's forward proxy is phase 3). Otherwise the provider
+is skipped with the mismatch named: names vs addresses, ports, wildcard depth or apex, entry limits,
+DNS, a deny inside an allowed range, on/off-only controls, rules inside the box, policies set per
+template or account, `minEnforcement`, or a setup network wider than the runtime one on a provider
+that can't narrow it after setup. A provider whose policy is set after create gets it, confirmed,
+before bring-up starts; a failure there is the provider's (a health sample and failover).
+
+The network facet also reads recorded `sbr environment check` results (`LedgerData.environmentChecks`,
+[environments.md](environments.md), "Checking it"), on read like health and marks: a provider whose
+latest network check for an enforcement it would use (`provider`, its own egress control; `router`,
+a proxy) **failed** within `environments.checks.maxAgeDays` (default 30) is downgraded for it. A
+failed `provider` check rules out both its own control and a lock to the router's proxy (the same
+control); a failed `router` check rules out the proxy paths. `limited` and `none` then skip it with
+`its last network check failed on <date>: <row>` until a later check of that enforcement passes;
+`open` is unaffected, and so is a result past its maximum age. A check's own boxes are planned
+without the recorded results, so a downgraded provider can be checked again.
+
 Filter 12 also decides the *billing* of every surviving candidate: `free` (a free tier
 covers it), `self-hosted` (your hardware) or `paid`.
 
@@ -116,15 +138,17 @@ Every surviving provider becomes a `Candidate` carrying these facts, computed on
 | `priority` | `providers.<id>.priority` (lower first) |
 | `preferenceIndex` | Position in the request's `providers` list |
 | `preferred`, `avoided` | Soft hints: `prefer` (warm cache, same template) and `avoid` (just failed this job) |
+| `prepared` | The request names an environment and this provider holds a usable prepared build of it (docs/environments.md, Preparation): a box here skips setup |
+| `setupMs` | The environment's setup time on this provider: 0 when prepared or there is no script, else the median of its last 5 bring-ups here (any provider's when it has none). Derived on read from the ledger |
 
 ### Not built yet (and why)
 
 - **Region and caller latency**: only a few adapters take a region, and none reports
   latency, so `region` stays a pass-through hint.
 - **Native snapshots across boxes**: snapshot APIs are per provider (E2B, Morph, Runloop,
-  Freestyle…) and can't cross providers. A same-provider fast path (snapshot, then boot the
-  next box from it, installed packages included) is the next step for jobs. It needs an
-  optional `snapshot()` call on adapters.
+  Freestyle…) and can't cross providers. Prepared environments use them on one provider
+  (`snapshotForReuse`, docs/environments.md); jobs don't yet: booting a job's next box from
+  its last one's snapshot is the next step there.
 - **Live process migration**: no provider exposes CRIU or similar. Jobs move at step
   boundaries.
 
@@ -146,8 +170,9 @@ re-checks billing on every entry: a `paid` entry needs `paidAllowed`, a free one
 | `spread` | The same lanes as `free-first`. Within a free lane, the most free headroom first (lowest live/cap, fewest recent creates). For fan-out, so no single provider gets rate limited. In the paid lane, price comes first. |
 
 Every built-in breaks ties in the same order: lane, then `avoided` last, then config
-`priority`, then `preferred` first, then the request's `providers` order, then the
-strategy's score, then price, then name.
+`priority`, then `preferred` or `prepared` first, then the request's `providers` order, then
+the strategy's score, then price, then name. `fastest` and `balanced` also add `setupMs` to a
+provider's expected time to a ready box.
 
 A provider never tried has no latency yet. `balanced` and `fastest` assume it is as fast as
 the fastest one seen, so it gets one try and a median of its own. Assumed slow, it would
@@ -158,7 +183,8 @@ success rate.
 
 `npm run simulate` runs every strategy through the real router on a simulated month: the
 same seeded workload, providers modelled on the built-ins' terms, latencies and failure
-rates. Scenarios are `steady`, `flaky`, `outage`, `tight` and `external-usage`. For each
+rates. Scenarios are `steady`, `flaky`, `outage`, `tight`, `external-usage`, and
+`environments`/`environments-cold` (setups of 1 to 5 minutes, with and without preparation). For each
 strategy it reports:
 
 - requests served and unserved, and failovers;
@@ -182,6 +208,27 @@ credit unspent cuts them. Putting an unhealthy monthly tier after the one-time c
 failovers by 65%, but about $24 a month of its credit expired, $17 a month more one-time
 credit was spent, and `outage` served fewer requests. That is the trade `fastest` makes by
 design, so `balanced` keeps the free-first lanes.
+
+**Prepared builds.** In `environments` (half the requests name one of four environments whose
+setup takes 1 to 5 minutes; lazy preparation, builds run every 2 minutes as `sbr serve` does),
+a provider holding a build goes first in its lane, and `fastest`/`balanced` count setup time.
+Against the same strategies blind to builds (`prepared` and `setupMs` hidden from candidates),
+means over seeds 1–5 of 7 days:
+
+| strategy | env ready mean | env ready p95 | started prepared | build boxes | paid $ | free monthly $ |
+|---|--:|--:|--:|--:|--:|--:|
+| `free-first` | 5.2 s (blind: 95.2 s) | 3.8 s (263.0 s) | 98% (38%) | 15.2 (31.0) | 0 (0) | 26.05 (20.17) |
+| `cheapest` | 10.6 s (127.5 s) | 65.3 s (303.1 s) | 95% (23%) | 23.6 (32.4) | 0 (0) | 13.97 (13.57) |
+| `balanced` | 3.9 s (66.4 s) | 3.3 s (254.3 s) | 99% (58%) | 15.8 (26.6) | 0 (0) | 28.84 (24.84) |
+| `fastest` | 3.7 s (3.9 s) | 1.3 s (1.1 s) | 98% (98%) | 22.4 (25.6) | 0 (0) | 1.13 (0.62) |
+| `spread` | 4.6 s (61.6 s) | 4.0 s (261.5 s) | 98% (61%) | 17.0 (32.8) | 0 (0) | 29.56 (26.61) |
+
+Without preparation (`environments-cold`) those boxes take 155–173 s on average (p95 300–339 s).
+Blind to builds, a strategy spreads boxes over providers that have none, so it keeps paying setup
+and building more artifacts; `fastest` already sticks to its fastest provider. Holding builds
+moves boxes onto the providers that have them, so somewhat more monthly free credit is used; paid
+spend stays 0. The other scenarios (`steady`, `flaky`, `outage`, `tight`, `external-usage`) give
+identical results before and after over the same seeds: the signal only exists for environments.
 
 ### Choosing one
 

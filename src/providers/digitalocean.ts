@@ -18,7 +18,9 @@
 
 import { defineProvider, http, httpJson, HttpError } from "./util.js";
 import { insideRoots, pollMs, sbrName, sleep, shq, ENV_FILE, envFileBody, withEnvFile, inline } from "./rest-helpers.js";
+import { addresses } from "./egress.js";
 import type { ProviderContext } from "../core/types.js";
+import type { CompiledNetwork } from "../core/environments/types.js";
 
 const base = (ctx: ProviderContext) => String(ctx.env["DIGITALOCEAN_API_URL"] ?? "https://api.digitalocean.com").replace(/\/+$/, "");
 const auth = (ctx: ProviderContext) => ({ authorization: `Bearer ${ctx.env["DIGITALOCEAN_TOKEN"]}` });
@@ -52,10 +54,13 @@ const UP = ["SESSION_STATUS_READY", "SESSION_STATUS_DETACHED"];
 const DEAD = ["SESSION_STATUS_FAILED", "SESSION_STATUS_DESTROYED"];
 
 /** The environment spec as YAML: every value is a JSON string, which YAML reads as written. */
-export function digitaloceanSpec(name: string, size: string, labels: Record<string, string>, template?: string): string {
+export function digitaloceanSpec(name: string, size: string, labels: Record<string, string>, template?: string, network?: CompiledNetwork): string {
   const q = (s: string) => JSON.stringify(s);
   const lines = [`name: ${q(name)}`, "harness: none", `size: ${q(size)}`];
   if (template) lines.push(`template: ${q(template)}`);
+  // Only exact addresses: with allow_hosts the platform adds its own default hosts (info.egress).
+  if (network?.mode === "none") lines.push("egress: none");
+  else if (network?.mode === "limited") lines.push("egress:", "  allow_ips:", ...addresses(network.allow).map((a) => `    - ${q(a)}`));
   const pairs = Object.entries(labels);
   if (pairs.length) lines.push("labels:", ...pairs.map(([k, v]) => `  ${q(k)}: ${q(v)}`));
   return `${lines.join("\n")}\n`;
@@ -98,6 +103,17 @@ export const digitaloceanProvider = defineProvider({
     },
     pricing: { billing: "active-cpu", vcpuSecondUsd: 0.044 / 3600, gibSecondUsd: 0.0095 / 3600, defaultCpu: 2, defaultMemoryMiB: 4096, source: "https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/details/pricing/" },
     surfaces: { rest: "https://api.digitalocean.com/v2/harness-runtime", sdk: ["pydo (PyPI)", "@digitalocean/dots (npm)", "godo (Go)"], cli: "doctl harness-runtime" },
+    // The spec's `egress`: none, or allow_ips (exact IPv4 and IPv6 addresses). allow_hosts is
+    // refused: the platform unions its own default hosts into a host list.
+    egress: {
+      control: "allowlist",
+      match: ["ip", "ipv6"],
+      setAt: "create",
+      enforced: "outside",
+      refused: { host: "digitalocean adds its own default hosts (GitHub, its registry, model endpoints) to a host list, so only addresses are exact" },
+      source: "https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/concepts/egress/",
+      checked: "2026-12-19",
+    },
   },
 
   async create(spec, ctx) {
@@ -108,7 +124,7 @@ export const digitaloceanProvider = defineProvider({
       made = (
         await httpJson<{ session: Session }>(api(ctx, "/sessions"), {
           headers: { ...auth(ctx), "content-type": "application/x-yaml" },
-          raw: digitaloceanSpec(name, size.size, spec.metadata, spec.nativeTemplate),
+          raw: digitaloceanSpec(name, size.size, spec.metadata, spec.nativeTemplate, spec.compiledNetwork),
         })
       ).session;
     } catch (err) {

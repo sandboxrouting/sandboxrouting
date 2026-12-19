@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { fakeRun, lifecycle, mock, routerFor, type Reply, type Req } from "./restmock.js";
 import { classify } from "../src/core/errors.js";
 import { koyebProvider } from "../src/providers/koyeb.js";
+import { compileNetwork } from "../src/core/environments/compile.js";
 import type { ProviderAdapter, ProviderContext } from "../src/index.js";
 
 const spec = { cpu: 2, memoryMiB: 2048, timeoutSec: 120, env: { A: "1" }, metadata: { "sandboxrouting.id": "sbr_1" } };
@@ -184,6 +185,15 @@ describe("koyeb over HTTP", () => {
     const svc = api.bodies("POST /v1/services")[0]!.json();
     expect(svc.definition).toMatchObject({ docker: { image: "python:3.12" }, instance_types: [{ type: "nano" }], regions: ["fra"] });
     expect(svc.life_cycle).toEqual({ delete_after_create: 86400 });
+  });
+
+  it("a network policy goes in the definition: deny all, with the allowed ranges", async () => {
+    const api = await koyebMock();
+    await koyebProvider.create({ ...spec, compiledNetwork: compileNetwork({ mode: "limited", allow: ["203.0.113.7", "198.51.100.0/24"] }) }, ctxFor(api.url));
+    await koyebProvider.create({ ...spec, compiledNetwork: compileNetwork({ mode: "none" }) }, ctxFor(api.url));
+    const [limited, none] = api.bodies("POST /v1/services").map((b) => b.json().definition.network_policy);
+    expect(limited).toEqual({ egress: { mode: "EGRESS_POLICY_MODE_DENY_ALL", allow_list: [{ cidr: "203.0.113.7/32" }, { cidr: "198.51.100.0/24" }] } });
+    expect(none).toEqual({ egress: { mode: "EGRESS_POLICY_MODE_DENY_ALL" } });
   });
 
   it("asks the service for its deployment when the create reply names none", async () => {

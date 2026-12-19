@@ -3,6 +3,7 @@
 // decides, per provider, how each binding would be delivered and how well it would be protected.
 // Pure: no I/O. See docs/brokered-secrets.md.
 
+import { locksEgress } from "../environments/egress.js";
 import { randomBytes } from "node:crypto";
 import { SandboxRouterError } from "../errors.js";
 import { SECRET_PROTECTION_STRENGTH, type ProviderAdapter, type SecretBindingSpec, type SecretProtection } from "../types.js";
@@ -170,18 +171,31 @@ export interface SecretCapabilities {
   /** Why there is no broker, when config asked for one. */
   noBroker?: string;
   /**
-   * The request wants `sealed` or stronger: an adapter with `egressLock` then confines the box to
+   * The request wants `sealed` or stronger: an adapter that locks egress (`locksEgress`) then confines the box to
    * the broker. Without it the box keeps its network and the gateway counts as `brokered`.
    */
   seal?: boolean;
+  /**
+   * Whether the box would be held to the broker, worked out from its network path
+   * (`secretConfinement` in environments/network.ts): through the router's proxy a locked box is
+   * sealed whether or not it was asked for, and a policy that lets the box reach a host none of its
+   * secrets is bound to makes it `brokered`. Absent: an adapter that locks egress, asked for sealed.
+   */
+  confinement?: { sealed: boolean; why?: string };
+  /**
+   * Set while the provider's last `secrets` check failed (a box saw something other than its
+   * placeholder): its gateway delivery counts as `injected`, whatever the confinement, until a later
+   * check passes. Native delivery isn't checked this way and keeps its level.
+   */
+  checkFailure?: string;
   /** Config override for this provider's level (`providers.<id>.secretProtection`). */
   override?: SecretProtection;
 }
 
 /**
  * How this provider would carry each binding, or why it can't. Native when the provider injects
- * itself; else the router's gateway, `sealed` where the adapter can lock egress to the broker and
- * `brokered` elsewhere. A binding whose service has no base-URL variable needs native injection.
+ * itself; else the router's gateway, `sealed` where the box is held to the broker (`caps.confinement`)
+ * and `brokered` elsewhere. A binding whose service has no base-URL variable needs native injection.
  */
 export function planSecrets(adapter: ProviderAdapter, bindings: Binding[], caps: SecretCapabilities): SecretPlan | { reason: string } {
   const info = adapter.info;
@@ -193,7 +207,8 @@ export function planSecrets(adapter: ProviderAdapter, bindings: Binding[], caps:
       levels[b.name] = "native";
     } else if (caps.broker && b.baseUrlEnv && !b.hosts[0]!.startsWith("*.")) {
       delivery[b.name] = "gateway";
-      levels[b.name] = info.egressLock && caps.seal ? "sealed" : "brokered";
+      const sealed = caps.confinement ? caps.confinement.sealed : locksEgress(info) && caps.seal === true;
+      levels[b.name] = caps.checkFailure !== undefined ? "injected" : sealed ? "sealed" : "brokered";
     } else if (!caps.broker && b.baseUrlEnv) {
       return { reason: `can't broker ${b.name}: it doesn't inject secrets itself, and ${caps.noBroker ?? "no broker is configured (secrets.broker.url)"}` };
     } else {

@@ -554,6 +554,52 @@ job ends, the last one is the result: `sbr job download <id>` saves it.
 to a new box, then kills the old one. The design and every decision table are in
 [docs/routing.md](docs/routing.md).
 
+## Environments: one named setup, every provider
+
+An **environment** is a named, versioned description of the box a piece of work needs: what it
+starts from, its variables and secrets (as references), what it may reach, which repositories and
+files are in it, and a setup script that runs before anyone uses it. A request names it instead of
+repeating twenty fields, and the router makes that box on whichever provider it routes to, or says
+exactly why a provider can't.
+
+```jsonc
+// environments/python-ci.json, next to sandboxrouting.json (committable; reviewed like code)
+{
+  "image": "python:3.12-slim",
+  "template": { "e2b": "python-ci-base" },
+  "env": { "PYTHONUNBUFFERED": "1", "HF_TOKEN": "op://Sandbox/HuggingFace/read-token" },
+  "repos": [{ "url": "https://github.com/acme/app", "ref": "main" }],
+  "setup": { "script": { "file": "python-ci.setup.sh" }, "ready": { "command": "python -c 'import app'" } },
+  "minIsolation": "gvisor"
+}
+```
+
+```bash
+sbr environment create python-ci --image python:3.12-slim --setup-file setup.sh
+sbr environment plan python-ci --explain   # every provider: how it would start, set up and limit it, or why not
+sbr run -E python-ci -- pytest -q           # set up before the command runs
+sbr environment edit python-ci              # $EDITOR; prints what the new version allows that the old didn't
+```
+
+- **Merge rules.** The environment's fields are defaults; a request's own fields merge over them,
+  and security fields (isolation, secret protection, network) only tighten. `repos`, `files` and
+  `setup` are the environment's alone.
+- **Versions.** Every saved change is a new version (a content hash); a box records the version it
+  was made from, and a job pins the version at submit, so editing never changes a box under you.
+- **Setup on create.** Repositories (GitHub archives fetched by the router, so the box needs no
+  token), files, then the script, run detached and polled, so a ten-minute setup works on a provider
+  that cuts commands off at 30 seconds. A failed setup kills the box and doesn't fail over.
+- **Everywhere.** `router.environments` in the SDK, `sbr environment …` and `-E` in the CLI,
+  `/v1/environments` over REST (writes only with `environments.restWrites`), the MCP tools
+  `list_environments`, `get_environment` and `plan_environment` (within `environments.mcp.mayUse`),
+  `environment` on `create_sandbox`, `run_job`, jobs and the GitHub Action.
+- **A person widens.** An agent can't widen its own box: with `environments.mcp.mayPropose` it can
+  save a draft, which does nothing until a person runs `sbr environment promote`.
+
+Network limits (`limited`, `none`) are accepted but not enforced yet, so they leave no provider;
+preparing a box once per provider and starting from it is planned. The whole page, with every
+surface and the reasons a provider is skipped: [docs/environments.md](docs/environments.md).
+
 ## The four surfaces
 
 All four share one ledger (`~/.sandboxrouting/ledger.json`; `SBR_HOME` moves it). It is
@@ -561,7 +607,8 @@ locked for every update and written whole, so the CLI, the REST server and an MC
 running at once agree on what is live and what is spent.
 
 **SDK:** `create`, `connect(id)`, `list`, `kill`, `status`, `plan`, `sweep`, `move(id)`,
-`strategies()`, `registerStrategy(s)`, and `jobs` (`run`, `submit`, `resume`, `get`, `list`,
+`strategies()`, `registerStrategy(s)`, `environments` (`list`, `get`, `plan`, `save`, `delete`,
+`promote`), and `jobs` (`run`, `submit`, `resume`, `get`, `list`,
 `cancel`, `workspace`, `sweep`). A sandbox has:
 
 - `commands.run(cmd, {cwd, env, timeoutSec, onStdout, onStderr})`: `env` values may be `op://`
@@ -598,7 +645,9 @@ to require `Authorization: Bearer …`. The sandbox calls' contract (bodies, sta
 [src/server/http.ts](src/server/http.ts): `POST /v1/sandboxes`,
 `POST /v1/sandboxes/{id}/exec`, `GET|PUT /v1/sandboxes/{id}/files?path=`,
 `GET /v1/providers`, `POST /v1/route[?compare=1]`, `GET /v1/strategies`,
-`POST /v1/sandboxes/{id}/move`, `GET /v1/secrets` (1Password references callers may use), and the jobs: `POST /v1/jobs` (202 with the job's id; `?wait=1`
+`POST /v1/sandboxes/{id}/move`, `GET /v1/secrets` (1Password references callers may use),
+`GET /v1/environments[/{name}]`, `POST /v1/environments/{name}/plan` (and, with
+`environments.restWrites`, `PUT|DELETE /v1/environments/{name}`), and the jobs: `POST /v1/jobs` (202 with the job's id; `?wait=1`
 to wait for the end), `GET /v1/jobs[/{id}]`, `POST /v1/jobs/{id}/resume|cancel`,
 `GET /v1/jobs/{id}/workspace`. Every 5 minutes the server reconciles with the providers,
 reaps boxes left behind by finished jobs, and resumes orphaned jobs. `POST /v1/sweep` does it
@@ -607,7 +656,8 @@ on demand and returns `{ sandboxes, jobs }`.
 **MCP server:** `sbr mcp` (stdio). Its tools are `list_providers`, `list_strategies`,
 `create_sandbox`, `run_command`, `read_file`, `write_file`, `list_files`, `get_url`,
 `set_timeout`, `move_sandbox`, `list_sandboxes`, `kill_sandbox`, `list_secret_refs` (1Password
-references an agent can pass in `env`, never values), and for jobs `run_job`,
+references an agent can pass in `env`, never values), `list_environments`, `get_environment`,
+`plan_environment` (and `propose_environment_change` with `environments.mcp.mayPropose`), and for jobs `run_job`,
 `job_status`, `list_jobs`, `resume_job` and `cancel_job`. `run_job` waits up to `waitSec`,
 then returns the job's id to poll with `job_status`. For Claude Code:
 
@@ -789,9 +839,24 @@ That runs Postgres, back on port 8787 and the dashboard on port 3000. Sign in wi
 |---|---|
 | `DATABASE_URL` | back's database (required). It never migrates; it refuses to start while one is pending. |
 | `SBR_SECRETS_KEY` or `SBR_KMS_KEY` | The same key back seals saved provider keys with (required): this service opens them. |
-| `SBR_SWEEP_TOKEN` | Lets a cron call `POST /internal/sweep`: deletes sandboxes past deadlines their provider doesn't enforce, and boxes the ledger closed that still run. Run it every few minutes. |
+| `SBR_SWEEP_TOKEN` | Lets a cron call `POST /internal/sweep`: deletes sandboxes past deadlines their provider doesn't enforce, and boxes the ledger closed that still run; runs queued prepared builds of environments (a few per account per run). Run it every few minutes. The same token lets it call `POST /internal/checks`, which runs the environment checks accounts scheduled (`environments.checks.schedule`; a few per account per call, none after 20 minutes into it): run it hourly. |
 | `SBR_HOSTED_MAX_LIVE` | Live sandboxes an account may have at once. Default 10. |
 | `PORT` | Default 8788. |
+
+On Cloud Run, two Cloud Scheduler jobs drive it (nothing runs between requests), both with the
+sweep token as a bearer header:
+
+```bash
+gcloud scheduler jobs create http sbr-router-sweep --schedule "*/5 * * * *" --http-method POST \
+  --uri "$ROUTER_URL/internal/sweep" --headers "Authorization=Bearer $SBR_SWEEP_TOKEN" --attempt-deadline 30m
+gcloud scheduler jobs create http sbr-router-checks --schedule "17 * * * *" --http-method POST \
+  --uri "$ROUTER_URL/internal/checks" --headers "Authorization=Bearer $SBR_SWEEP_TOKEN" --attempt-deadline 30m
+```
+
+The checks job answers `{accounts, ran, passed, failed, deferred, errors}`: a failed network check
+downgrades that provider in that account's routing until a check passes
+([docs/environments.md](docs/environments.md), "Checking it"). `deferred` counts due checks left for
+the next hour. The compose file's `sweep` profile calls both.
 
 The hosted router serves `POST /mcp` (MCP over streamable HTTP, stateless) and the router's REST
 API under `/v1` (no jobs: they need a process that stays up), to router keys made on the API keys
@@ -835,8 +900,9 @@ or in config:
 `SBR_REPORT=0` turns it off for one run. `createRouter` (and so the CLI, REST server and MCP
 server) reports when it is on; for a router you construct yourself, wrap its ledger with
 `reportingLedger`. Only ids, provider ids, sizes, times, states and prices leave the machine,
-plus the metadata keys you list. Never commands, env, file contents, provider error messages
-or keys.
+plus the metadata keys you list, and the environment a box was made from
+(`sandboxrouting.environment`, `name@version`: the router's own key, for the dashboard's
+Environment column). Never commands, env, file contents, provider error messages or keys.
 
 After every ledger write, and when a router starts, the reporter compares the ledger with what
 it last queued and queues an event for each thing that changed, in an outbox at

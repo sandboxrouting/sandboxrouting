@@ -3,6 +3,7 @@
 // orders the candidates that survive them. See docs/routing.md.
 
 import type { ProviderAdapter, ProviderContext, ProviderInfo, ResolvedSpec } from "../types.js";
+import type { EnvironmentPlanContext } from "../environments/types.js";
 import type { ProviderConfig, RouterConfig } from "../config.js";
 import type { LedgerData } from "../ledger.js";
 import type { FreeStatus } from "../metering.js";
@@ -79,6 +80,17 @@ export interface Candidate {
   preferred: boolean;
   /** In the request's `avoid` list. */
   avoided: boolean;
+  /**
+   * A ready prepared build of the request's environment is on this provider: the box starts from
+   * it with setup already done. Ranked like `preferred`, within the lane (docs/routing.md).
+   */
+  prepared?: boolean;
+  /**
+   * What the environment's setup adds to the time to a ready box here: 0 when prepared or there is
+   * no setup script, else the measured median (environments/builds.ts `measuredSetupMs`);
+   * undefined when it never ran. `fastest` and `balanced` add it to the expected create time.
+   */
+  setupMs?: number;
   health: ProviderHealth;
 }
 
@@ -158,6 +170,8 @@ export interface PolicyInput {
   requested?: { cpu: number; memoryMiB: number };
   now: number;
   ctxFor(adapter: ProviderAdapter): ProviderContext;
+  /** The skip reason for a provider without credentials (RouterOptions.unconfigured). */
+  unconfigured?: (adapter: ProviderAdapter) => string;
   /** Remaining free credit the providers reported themselves, when they can. */
   reported?: Record<string, { remainingFreeUsd?: number }>;
   /**
@@ -165,4 +179,8 @@ export interface PolicyInput {
    * whether providers may inject natively. Absent: no broker, native allowed.
    */
   secretCaps?: { broker: boolean; nativeAllowed: boolean; noBroker?: string };
+  /** What the environment facets may know about the router (the router's proxy, declared egress). Absent: built from `secretCaps`. */
+  environmentCaps?: EnvironmentPlanContext;
+  /** Leave recorded check results out (the box a check makes, which may clear a downgrade). */
+  ignoreChecks?: boolean;
 }

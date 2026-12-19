@@ -2,9 +2,10 @@
 // free-tier terms and prices (they change, and accounts differ).
 
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { defaultHome } from "./ledger.js";
+import { ENVIRONMENT_NAME, environmentSourceSchema } from "./environments/schema.js";
 
 const freeTierSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("none") }),
@@ -148,6 +149,49 @@ export const jobPolicySchema = z
   })
   .strict();
 
+/** Environments: named, versioned box setups (docs/environments.md). */
+const environmentsSchema = z
+  .object({
+    /** Applied to a request that names no environment. Unset by default; a request's `environment: ""` opts out. */
+    default: z.string().min(1).optional(),
+    /** The directory of `<name>.json` definitions. Relative to the config file. Default `environments` next to it. */
+    dir: z.string().min(1).optional(),
+    /** A few small definitions inline, by name. The same name here and in `dir` is an error. */
+    definitions: z
+      .record(environmentSourceSchema)
+      .superRefine((defs, ctx) => {
+        for (const k of Object.keys(defs)) {
+          if (!ENVIRONMENT_NAME.test(k)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [k], message: `"${k}" is not an environment name (a-z, 0-9 and '-', at most 64)` });
+        }
+      })
+      .default({}),
+    /** Attempts per prepared build before it stays failed. */
+    maxBuildAttempts: z.number().int().positive().default(3),
+    /** Prepared artifacts kept per provider. */
+    maxPreparedPerProvider: z.number().int().positive().default(20),
+    /** More network presets, or overrides of the built-in ones, by name. */
+    networkPresets: z.record(z.object({ hosts: z.array(z.string().min(1)).min(1) }).strict()).default({}),
+    mcp: z
+      .object({
+        /** Environments an MCP client may name (globs). Default any. */
+        mayUse: z.array(z.string().min(1)).default(["*"]),
+        /** Let an MCP client save a draft version for a person to promote. */
+        mayPropose: z.boolean().default(false),
+      })
+      .strict()
+      .default({}),
+    /** Let `sbr serve` take writes to definitions over REST. Off: definitions are files. */
+    restWrites: z.boolean().default(false),
+    /**
+     * `lazy`: the first create on a provider queues a prepared build there. `explicit`: only
+     * `sbr environment prepare`. Unset: lazy for `sbr serve` and the hosted router, explicit for the
+     * one-shot CLI and the SDK. (Preparation is not built yet.)
+     */
+    prepare: z.enum(["lazy", "explicit"]).optional(),
+  })
+  .strict()
+  .default({});
+
 export const configSchema = z
   .object({
     /** Legacy name for `routing.strategy` (`free-first` or `cheapest`); `routing.strategy` wins. */
@@ -223,6 +267,7 @@ export const configSchema = z
      * SBR_REPORT_TOKEN). Only ids, providers, sizes, times, states and prices leave the machine,
      * plus the metadata keys listed here. See src/report/.
      */
+    environments: environmentsSchema,
     report: z
       .object({
         url: z.string().url().optional(),
@@ -239,6 +284,7 @@ export type RouterConfig = z.infer<typeof configSchema>;
 export type ProviderConfig = z.infer<typeof providerConfigSchema>;
 export type RoutingConfig = RouterConfig["routing"];
 export type JobPolicy = z.infer<typeof jobPolicySchema>;
+export type EnvironmentsConfig = RouterConfig["environments"];
 
 export const DEFAULT_STRATEGY = "free-first";
 
@@ -256,13 +302,20 @@ export function parseConfig(input: unknown): RouterConfig {
  * Missing files mean defaults. `SBR_ALLOW_PAID=1` turns on paid usage for one invocation.
  */
 export async function loadConfig(env: Record<string, string | undefined> = process.env, cwd = process.cwd()): Promise<RouterConfig> {
+  return (await loadConfigFile(env, cwd)).config;
+}
+
+/** As loadConfig, and which file it read (undefined: none, defaults). Relative paths in config are relative to it. */
+export async function loadConfigFile(env: Record<string, string | undefined> = process.env, cwd = process.cwd()): Promise<{ config: RouterConfig; path?: string }> {
   const candidates = env["SBR_CONFIG"]
     ? [env["SBR_CONFIG"]]
     : [join(cwd, "sandboxrouting.json"), join(defaultHome(env), "config.json")];
   let raw: unknown = {};
+  let found: string | undefined;
   for (const path of candidates) {
     try {
       raw = JSON.parse(await readFile(path, "utf8"));
+      found = path;
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT" && !env["SBR_CONFIG"]) continue;
@@ -278,5 +331,5 @@ export async function loadConfig(env: Record<string, string | undefined> = proce
     if (env["SBR_REPORT_TOKEN"]) report.token = env["SBR_REPORT_TOKEN"];
     if (env["SBR_REPORT"] === "0" || env["SBR_REPORT"] === "false") report.enabled = false;
   }
-  return config;
+  return found === undefined ? { config } : { config, path: resolve(cwd, found) };
 }

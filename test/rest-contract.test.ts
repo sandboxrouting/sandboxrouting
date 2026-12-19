@@ -33,11 +33,11 @@ function hubProvider(o: { createDelayMs?: number } = {}) {
   });
 }
 
-async function serve(o: { createDelayMs?: number; maxLive?: number } = {}) {
+async function serve(o: { createDelayMs?: number; maxLive?: number; config?: object } = {}) {
   const p = hubProvider({ createDelayMs: o.createDelayMs });
   const router = new SandboxRouter({
     providers: [p],
-    config: { serverToken: TOKEN },
+    config: { serverToken: TOKEN, ...o.config },
     ledger: new MemoryLedger(),
     env: {},
     ...(o.maxLive === undefined ? {} : { maxLive: o.maxLive }),
@@ -494,6 +494,37 @@ function shapeOf(v: unknown): unknown {
   if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === "metadata" ? "object" : shapeOf(x)]));
   return kindOf(v);
 }
+
+describe("REST contract: a sandbox made from an environment (not stable)", () => {
+  it("the sandbox object gains environment (name@version), only when it was made from one", async () => {
+    const { base } = await serve({ config: { environments: { definitions: { py: { cpu: 2, metadata: { team: "ml" } } } } } });
+    const made = await call(base, "POST", "/v1/sandboxes", { json: { environment: "py" } });
+    expect(made.status).toBe(201);
+    expectShape(made.body, { ...CREATED, environment: "string" });
+    expect(made.body.environment).toMatch(/^py@[0-9a-f]{12}$/);
+    expect(made.body.metadata["sandboxrouting.environment"]).toBe(made.body.environment);
+    expect(made.body.metadata.team).toBe("ml");
+    expect(made.body.cpu).toBe(2);
+    const got = await call(base, "GET", `/v1/sandboxes/${made.body.id}`);
+    expectShape(got.body, { ...LIVE, environment: "string" });
+    const killed = await call(base, "DELETE", `/v1/sandboxes/${made.body.id}`);
+    expectShape(killed.body, { ...STOPPED, environment: "string" });
+    // Without one, the object is exactly as before.
+    const plain = await call(base, "POST", "/v1/sandboxes", { json: {} });
+    expectShape(plain.body, CREATED);
+  });
+
+  it("an unknown environment, or an inline definition, is 400 invalid", async () => {
+    const { base } = await serve();
+    const unknown = await call(base, "POST", "/v1/sandboxes", { json: { environment: "nope" } });
+    expect(unknown.status).toBe(400);
+    expectShape(unknown.body, KINDED);
+    expect(unknown.body.error).toBe('environment "nope" not found');
+    const inline = await call(base, "POST", "/v1/sandboxes", { json: { environment: { name: "x", files: { a: { path: "/etc/passwd" } } } } });
+    expect(inline.status).toBe(400);
+    expect(inline.body.error).toMatch(/inline definitions are for the SDK only/);
+  });
+});
 
 describe("REST contract: docs/rest.md's examples, as written", () => {
   const all = examples();

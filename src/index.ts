@@ -12,12 +12,47 @@
 //   // Work that survives a box dying or running out: see docs/routing.md.
 //   await router.jobs.run({ steps: [{ run: "make" }, { run: "make test" }] });
 
-export { SandboxRouter, createRouter, checkCallerSpec, SECRETS_KEY, SECRET_PROTECTION_KEY, type RouterOptions, type CreateOptions, type ProviderStatus, type SandboxView, type StrategyInfo } from "./core/router.js";
+export {
+  SandboxRouter,
+  createRouter,
+  checkCallerSpec,
+  environmentStoreFor,
+  SECRETS_KEY,
+  SECRET_PROTECTION_KEY,
+  ENVIRONMENT_KEY,
+  type RouterOptions,
+  type CreateOptions,
+  type ProviderStatus,
+  type SandboxView,
+  type StrategyInfo,
+  type EnvironmentsApi,
+  type EnvironmentPlanReport,
+} from "./core/router.js";
+export type * from "./core/environments/types.js";
+export { LOCKABLE_FIELDS, NETWORK_MODE_WIDTH, NETWORK_ENFORCEMENT_STRENGTH } from "./core/environments/types.js";
+export {
+  FileEnvironmentStore,
+  MemoryEnvironmentStore,
+  loadEnvironment,
+  parseEnvironmentRef,
+  canonicalJson,
+  environmentHash,
+  contentVersion,
+  type EnvironmentStore,
+  type FileEnvironmentStoreOptions,
+} from "./core/environments/store.js";
+export { mergeEnvironment, narrows, type MergeResult } from "./core/environments/merge.js";
+export { environmentPlan, repoVia, isGitHub } from "./core/environments/plan.js";
+export { networkFacet } from "./core/environments/network.js";
+export { environmentSourceSchema, environmentStoredSchema, networkPolicySchema, ENVIRONMENT_NAME } from "./core/environments/schema.js";
+export { parseNetworkEntry, covers, type NetworkEntry } from "./core/environments/entries.js";
+export { BringUpError, fetchRepoArchive, type BringUpTransport, type BringUpOutcome } from "./core/environments/bringup.js";
+export { pushArchive } from "./client/transfer.js";
 export { Sandbox } from "./core/sandbox.js";
 export type { RouterApi, SandboxHandle } from "./core/api.js";
 export { connectRouter, RemoteRouter, RemoteSandbox, type ConnectOptions } from "./client/remote.js";
 export { staticToken, type Auth } from "./client/auth.js";
-export { loadConfig, parseConfig, configSchema, strategyNameFor, type RouterConfig, type ProviderConfig, type RoutingConfig, type JobPolicy } from "./core/config.js";
+export { loadConfig, loadConfigFile, parseConfig, configSchema, strategyNameFor, type RouterConfig, type ProviderConfig, type RoutingConfig, type JobPolicy, type EnvironmentsConfig } from "./core/config.js";
 export { FileLedger, MemoryLedger, type Ledger, type LedgerData, type ProviderMark, type HealthSample } from "./core/ledger.js";
 export { SandboxRouterError, NoProviderAvailableError, ConflictError, classify, type ErrorKind, type RouteAttempt } from "./core/errors.js";
 export { freeStatus, monthWindow, type FreeStatus } from "./core/metering.js";

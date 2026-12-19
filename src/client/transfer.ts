@@ -72,9 +72,21 @@ export async function pushDir(sbx: SandboxHandle, dir: string, opts: PushOptions
   const archive = list ? await local("tar", ["-czf", "-", "--null", "-T", "-"], { cwd: dir, input: list }) : await local("tar", ["-czf", "-", "."], { cwd: dir });
   const max = opts.maxBytes ?? 512 * 1024 * 1024;
   if (archive.byteLength > max) throw new SandboxRouterError("invalid", `${dir} packs to ${archive.byteLength} bytes, over the ${max}-byte limit`);
+  return pushArchive(sbx, archive, opts);
+}
+
+/**
+ * Sends a tar.gz already in memory into the box and unpacks it at `opts.to` (in parts, sha256
+ * checked, as pushDir). `stripComponents` drops leading directories (a GitHub archive's
+ * `<repo>-<sha>/`). Returns the archive's size.
+ */
+export async function pushArchive(sbx: SandboxHandle, archive: Uint8Array, opts: PushOptions & { stripComponents?: number } = {}): Promise<{ bytes: number; parts: number }> {
+  const max = opts.maxBytes ?? 512 * 1024 * 1024;
+  if (archive.byteLength > max) throw new SandboxRouterError("invalid", `the archive is ${archive.byteLength} bytes, over the ${max}-byte limit`);
   const size = opts.partBytes ?? MAX_BODY_BYTES;
   const scratch = `/tmp/sbr-xfer/${randomBytes(6).toString("hex")}`;
   const parts = Math.max(1, Math.ceil(archive.byteLength / size));
+  const strip = opts.stripComponents ? ` --strip-components=${Math.floor(opts.stripComponents)}` : "";
   try {
     for (let i = 0; i < parts; i++) {
       await sbx.files.write(`${scratch}/part-${String(i).padStart(4, "0")}`, archive.subarray(i * size, (i + 1) * size));
@@ -85,7 +97,7 @@ export async function pushDir(sbx: SandboxHandle, dir: string, opts: PushOptions
       sbx,
       `set -e; cd ${shellQuote(scratch)}; cat part-* > all.tgz; got=$(${SHA_CMD} < all.tgz | cut -d' ' -f1); ` +
         `if [ "$got" != unchecked ] && [ "$got" != ${sum} ]; then echo "archive arrived corrupt (sha256 $got)" >&2; exit 1; fi; ` +
-        `mkdir -p ${dest}; tar -xzf all.tgz -C ${dest}`,
+        `mkdir -p ${dest}; tar -xzf all.tgz -C ${dest}${strip}`,
       "unpacking the upload",
     );
   } finally {

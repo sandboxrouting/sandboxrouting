@@ -119,11 +119,13 @@ empty is left out, never sent as `null`.
 | `costUsd` | number | always: what it has cost so far, by the router's metering | |
 | `metadata` | object of strings | always | yes |
 | `error` | string | when `failed` | |
+| `environment` | string, `name@version` | when it was made from an environment ([environments.md](environments.md)) | |
 
 `expired` is a sandbox whose deadline has passed without a kill: the provider has stopped it, or will.
 
 `metadata` holds the caller's keys as sent, plus the router's own keys, which all start with `sandboxrouting.`
-(today `sandboxrouting.id`, and `sandboxrouting.idempotency` when a key was sent). A caller may not send a key
+(today `sandboxrouting.id`, `sandboxrouting.idempotency` when a key was sent, and `sandboxrouting.environment`, the
+same `name@version` as `environment`, for a sandbox made from an environment). A caller may not send a key
 that starts with `sandboxrouting.`: the create is refused with `400` (`kind: "invalid"`). A metadata value must be
 a string.
 
@@ -171,6 +173,8 @@ Without a key, every create makes a new sandbox, and a create retried after a lo
 | `strategy` | string | | A routing strategy (`docs/routing.md`). |
 | `avoid`, `prefer` | array of strings | | Rank these providers last, or first, within their lane. |
 | `os` | `linux` or `macos` | | Default `linux`. |
+| `environment` | string | | A named environment, `name` or `name@version` ([environments.md](environments.md)): its fields are the defaults and the body's fields merge over them. `""` opts out of the server's default environment. A name only: an object is `400`. |
+| `network` | object | | What the sandbox may reach (`{"mode": "open" \| "limited" \| "none", "allow": […]}`). With an environment it may only narrow the environment's. Only `open` is enforced so far: `limited` and `none` leave no provider. |
 
 An unknown field is ignored today; don't rely on that.
 
@@ -180,7 +184,7 @@ An unknown field is ignored today; don't rely on that.
 | --- | --- |
 | 201 | The sandbox object, plus `route`: the attempts it took, the last one `created`. |
 | 200 | The sandbox the key made, plus `route: []`. |
-| 400 | `{error, kind: "invalid"}`: a bad key, a reserved metadata key, an unknown `minIsolation`, and the like; `{error}` for a body that is not JSON. |
+| 400 | `{error, kind: "invalid"}`: a bad key, a reserved metadata key, an unknown `minIsolation`, an unknown environment, an environment whose setup failed (the error ends with its log's tail), and the like; `{error}` for a body that is not JSON. |
 | 402 | `{error, kind: "quota"}`: a limit on the router (live sandboxes, budget) refused it. |
 | 409 | `{error, kind: "conflict"}`, with `Retry-After: 2`. |
 | 503 | `{error, attempts}`: no provider could take it. A provider's own quota or rate limit shows up here, in its attempt. |

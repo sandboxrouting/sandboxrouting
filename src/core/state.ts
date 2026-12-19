@@ -11,6 +11,12 @@
 // Billing is a list of segments; a segment is open exactly while the state is `running`.
 // A failed record keeps the provider's id of any box its create made, so the remote sweep
 // can delete that box if killing it failed.
+//
+// A box made from an environment is `running` while the router brings it up (files, repos, setup)
+// and isn't handed to anyone until `environment.bringUp.state` is `done`. `bringUpFailed` ends it
+// as `failed`; the sweep sends that event for a bring-up that never finished (`bringUpOverdue`).
+
+import type { BringUpRecord, EnvironmentRecord } from "./environments/types.js";
 
 export type SandboxState = "creating" | "running" | "paused" | "stopped" | "failed";
 /** `expired` is never stored: a running sandbox past its deadline reads as expired. */
@@ -30,6 +36,8 @@ interface Base {
   metadata: Record<string, string>;
   /** How it is paid for, as planned when it was reserved: "free", "self-hosted" or "paid". */
   billing?: string;
+  /** The environment it was made from (set at reservation), and how its bring-up went. */
+  environment?: EnvironmentRecord;
 }
 
 export type SandboxRecord =
@@ -50,7 +58,11 @@ export type SandboxEvent =
   | { type: "resumed"; timeoutSec: number }
   | { type: "timeoutSet"; timeoutSec: number }
   | { type: "stopped"; reason: StopReason }
-  | { type: "lost"; error: string };
+  | { type: "lost"; error: string }
+  /** The environment's bring-up finished: the box can be handed over. */
+  | { type: "bringUpDone"; setupMs?: number; readyMs?: number; logTail?: string; asRoot?: BringUpRecord["asRoot"] }
+  /** The bring-up failed (or never finished): the box is over, and its record says why. */
+  | { type: "bringUpFailed"; error: string; setupMs?: number; logTail?: string; asRoot?: BringUpRecord["asRoot"] };
 
 export class InvalidTransitionError extends Error {
   constructor(from: SandboxState, event: SandboxEvent["type"]) {
@@ -65,6 +77,24 @@ const ms = (s: string) => Date.parse(s);
 export function effectiveState(rec: SandboxRecord, now: number): EffectiveState {
   if (rec.state === "running" && ms(rec.expiresAt) <= now) return "expired";
   return rec.state;
+}
+
+/** A bring-up gets its own time limit plus this long before the sweep gives up on it. */
+export const BRING_UP_MARGIN_SEC = 300;
+
+/** Whether the box is still being brought up (made from an environment, not yet handed over). */
+export function inBringUp(rec: SandboxRecord): boolean {
+  return rec.environment?.bringUp?.state === "pending" && (rec.state === "running" || rec.state === "paused");
+}
+
+/**
+ * A running box whose bring-up should have finished long ago (the process doing it exited): its
+ * time limit plus a margin since the box was created. Decided here, on read; the sweep acts on it.
+ */
+export function bringUpOverdue(rec: SandboxRecord, now: number): boolean {
+  if (rec.state !== "running" || !inBringUp(rec)) return false;
+  const since = ms(rec.segments[0]?.start ?? rec.createdAt);
+  return now - since > (rec.environment!.bringUp!.timeoutSec + BRING_UP_MARGIN_SEC) * 1000;
 }
 
 /** Whether the sandbox still holds a slot at the provider (counts against concurrency). */
@@ -93,6 +123,7 @@ export function transition(rec: SandboxRecord, ev: SandboxEvent, now: number): S
     createdAt: rec.createdAt,
     metadata: rec.metadata,
     ...(rec.billing === undefined ? {} : { billing: rec.billing }),
+    ...(rec.environment === undefined ? {} : { environment: rec.environment }),
   };
   const segments = rec.state === "creating" ? [] : rec.segments;
   const live = effectiveState(rec, now);
@@ -162,8 +193,40 @@ export function transition(rec: SandboxRecord, ev: SandboxEvent, now: number): S
         error: ev.error,
       };
     }
+    case "bringUpDone": {
+      if (!inBringUp(rec)) break;
+      const bringUp: BringUpRecord = { ...rec.environment!.bringUp!, state: "done", ...pickBringUp(ev) };
+      return { ...rec, environment: { ...rec.environment!, bringUp } } as SandboxRecord;
+    }
+    case "bringUpFailed": {
+      const env = rec.environment;
+      if (env?.bringUp?.state !== "pending") break;
+      const bringUp: BringUpRecord = { ...env.bringUp, state: "failed", error: ev.error, ...pickBringUp(ev) };
+      // Already over another way (killed, gone, failed): only the bring-up's outcome is new.
+      if (rec.state === "stopped" || rec.state === "failed") return { ...rec, environment: { ...env, bringUp } };
+      if (rec.state !== "running" && rec.state !== "paused") break;
+      const end = endOf(rec, now);
+      return {
+        ...base,
+        environment: { ...env, bringUp },
+        state: "failed",
+        providerSandboxId: rec.providerSandboxId,
+        segments: closeSegments(segments, end),
+        endedAt: iso(end),
+        error: ev.error,
+      };
+    }
   }
   throw new InvalidTransitionError(rec.state, ev.type);
+}
+
+function pickBringUp(ev: { setupMs?: number; readyMs?: number; logTail?: string; asRoot?: BringUpRecord["asRoot"] }): Partial<BringUpRecord> {
+  return {
+    ...(ev.setupMs === undefined ? {} : { setupMs: ev.setupMs }),
+    ...(ev.readyMs === undefined ? {} : { readyMs: ev.readyMs }),
+    ...(ev.logTail === undefined ? {} : { logTail: ev.logTail }),
+    ...(ev.asRoot === undefined ? {} : { asRoot: ev.asRoot }),
+  };
 }
 
 /** Checks the invariants the types cannot express (used when loading a ledger from disk). */

@@ -7,6 +7,7 @@ import type { SandboxRouter, SandboxView } from "./router.js";
 import { classify, SandboxRouterError, type RouteAttempt } from "./errors.js";
 import type { SandboxHandle } from "./api.js";
 import { hasSecretRefs } from "./secrets/index.js";
+import type { EnvironmentRecord } from "./environments/types.js";
 
 export const shellQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const UNSUPPORTED = Symbol("unsupported");
@@ -31,6 +32,8 @@ export class Sandbox implements SandboxHandle {
     readonly route: RouteAttempt[],
     /** True when a create returned the sandbox its idempotency key had already made. */
     readonly reused = false,
+    /** The environment it was made from (name, version, start, network) and how its bring-up went. */
+    readonly environment?: EnvironmentRecord,
   ) {
     this.commands = { run: (c, o) => this.run(c, o) };
     this.files = {

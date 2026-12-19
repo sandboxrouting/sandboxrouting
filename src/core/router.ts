@@ -3,12 +3,12 @@
 // every provider's infrastructure outcomes in the ledger, and routes later calls on a sandbox
 // back to the provider that owns it. Jobs (router.jobs) build on it to move work between boxes.
 
-import { join } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import { ISOLATION_STRENGTH, SANDBOX_OS, SECRET_PROTECTION_STRENGTH, type CreatedSandbox, type NativeSecret, type ProviderAdapter, type ProviderContext, type ProviderUsage, type ResolvedSpec, type SandboxSpec } from "./types.js";
 import { parseConfig, strategyNameFor, type RouterConfig } from "./config.js";
 import { defaultHome, FileLedger, MemoryLedger, newSandboxId, type HealthSample, type Ledger, type LedgerData, type MarkKind } from "./ledger.js";
 import { classify, NoProviderAvailableError, SandboxRouterError, type RouteAttempt } from "./errors.js";
-import { effectiveState, isLive, transition, type EffectiveState, type SandboxEvent, type SandboxRecord } from "./state.js";
+import { bringUpOverdue, effectiveState, inBringUp, isLive, transition, type EffectiveState, type SandboxEvent, type SandboxRecord } from "./state.js";
 import { billableSeconds, effectivePricing, freeStatus, monthKey, monthWindow, ratePerSecond, type FreeStatus } from "./metering.js";
 import { availability, freeCreateWorked, markRefusal, refusalKind, type Availability } from "./marks.js";
 import { billingProblem, eligibility, isConfigured, isEnabled, plan, type Plan } from "./policy.js";
@@ -26,6 +26,12 @@ import { hasSecretRefs, isSecretRef, onePasswordResolver, Secrets } from "./secr
 import { autoBrokerEnv, normalizeSecrets, planSecrets, SECRET_PRESETS, SECRET_PROTECTIONS, type Binding, type SecretPreset, type SecretPlan } from "./secrets/bindings.js";
 import { HttpBrokerClient, type BrokerClient, type GrantSecret } from "../broker/client.js";
 import { packageVersion } from "../version.js";
+import type { AppliedEnvironment, EnvironmentPlan, EnvironmentRecord, EnvironmentSpec, EnvironmentSummary, EnvironmentVersion, RepoSpec } from "./environments/types.js";
+import { contentVersion, FileEnvironmentStore, loadEnvironment, type EnvironmentStore } from "./environments/store.js";
+import { mergeEnvironment } from "./environments/merge.js";
+import { environmentPlan } from "./environments/plan.js";
+import { networkPolicySchema, formatIssues } from "./environments/schema.js";
+import { bringUp, BringUpError, bringUpTimeoutSec, fetchRepoArchive, needsBringUp, type BringUpTransport } from "./environments/bringup.js";
 
 export interface RouterOptions {
   config?: RouterConfig | unknown;
@@ -69,6 +75,14 @@ export interface RouterOptions {
    * natively. Default: from config `secrets.broker.url` with the admin token in SBR_BROKER_TOKEN.
    */
   broker?: BrokerClient;
+  /**
+   * Where named environments come from (`spec.environment`). Default: config
+   * `environments.definitions` only (createRouter adds the `environments/` directory and
+   * `$SBR_HOME/environments/versions`). The hosted router gives its own.
+   */
+  environments?: EnvironmentStore;
+  /** Fetch, clock and poll interval for bringing up boxes made from environments. For tests. */
+  bringUp?: BringUpTransport;
 }
 
 /** The router's own metadata namespace: keys it sets. A caller's request may not use it (`checkCallerSpec`). */
@@ -79,6 +93,8 @@ export const IDEMPOTENCY_KEY = "sandboxrouting.idempotency";
 export const SECRETS_KEY = "sandboxrouting.secrets";
 export const SECRET_PROTECTION_KEY = "sandboxrouting.secretProtection";
 export const BROKER_KEY = "sandboxrouting.broker";
+/** The environment a sandbox was made from: `name@version`. */
+export const ENVIRONMENT_KEY = "sandboxrouting.environment";
 /** A grant outlives its sandbox's deadline by this much, for clocks that disagree. */
 const GRANT_SLACK_MS = 60_000;
 /** How long an idempotency key keeps answering with the sandbox it made. */
@@ -101,6 +117,9 @@ export interface CreateOptions {
  */
 export function checkCallerSpec(spec: unknown): void {
   if (!spec || typeof spec !== "object") return;
+  const environment = (spec as { environment?: unknown }).environment;
+  // An inline definition can read files on the router's machine (`files: {path}`): the SDK's only.
+  if (environment !== undefined && typeof environment !== "string") throw new SandboxRouterError("invalid", "environment must be a name (name or name@version); inline definitions are for the SDK only");
   const secrets = (spec as { secrets?: unknown }).secrets;
   if (secrets && typeof secrets === "object") {
     for (const [k, v] of Object.entries(secrets)) {
@@ -167,6 +186,27 @@ export interface SandboxView {
   costUsd: number;
   metadata: Record<string, string>;
   error?: string;
+  /** `name@version` of the environment it was made from, when it was made from one. */
+  environment?: string;
+}
+
+/** Per provider, how it would honour an environment (`router.environments.plan`). */
+export interface EnvironmentPlanReport {
+  name: string;
+  version: string;
+  hash: string;
+  /** Every provider: its facets (with `problem` when a facet rules it out), and why routing skips it, if it does. */
+  providers: { provider: string; plan: EnvironmentPlan; skipped?: string }[];
+  /** The ranked plan for a request with this environment (and the request's own fields). */
+  route: Plan;
+}
+
+/** `router.environments`: the definitions this router can use, and how each provider would take one. */
+export interface EnvironmentsApi {
+  list(): Promise<EnvironmentSummary[]>;
+  /** `name`, `name@version`. Undefined when there is no such environment or version. */
+  get(ref: string): Promise<EnvironmentVersion | undefined>;
+  plan(environment: string | EnvironmentSpec, spec?: SandboxSpec): Promise<EnvironmentPlanReport>;
 }
 
 const DAY = 86_400_000;
@@ -193,6 +233,9 @@ export class SandboxRouter implements RouterApi {
   /** Why there is no broker, when config asked for one. */
   private readonly brokerProblem?: string;
   private readonly presets: Record<string, SecretPreset>;
+  /** Named environments (`spec.environment`). */
+  readonly environmentStore: EnvironmentStore;
+  private readonly bringUpTransport: BringUpTransport;
 
   constructor(opts: RouterOptions = {}) {
     this.config = parseConfig(opts.config ?? {});
@@ -231,6 +274,8 @@ export class SandboxRouter implements RouterApi {
         });
       } else this.brokerProblem = "secrets.broker.url is set, but SBR_BROKER_TOKEN (its admin token) isn't";
     }
+    this.environmentStore = opts.environments ?? new FileEnvironmentStore({ definitions: this.config.environments.definitions });
+    this.bringUpTransport = { ...opts.bringUp };
     this.registry = new StrategyRegistry();
     for (const s of opts.strategies ?? []) this.registry.register(s);
     for (const p of opts.providers ?? []) this.register(p);
@@ -262,8 +307,79 @@ export class SandboxRouter implements RouterApi {
 
   /** The plan for one request under every strategy, by strategy name (the request's own `strategy` doesn't matter). */
   async planAll(spec: SandboxSpec = {}): Promise<Record<string, Plan>> {
-    const plans = await Promise.all(this.strategies().map((s) => this.plan({ ...spec, strategy: s.name })));
+    // The environment once, so every strategy plans the same version.
+    const base = await this.resolveRequest(spec);
+    const data = await this.ledger.read();
+    const plans = this.strategies().map((s) => {
+      // The environment's own strategy is just a default here: every strategy is compared.
+      return this.planWith(data, { ...base, strategy: s.name });
+    });
     return Object.fromEntries(plans.map((p) => [p.strategy, p]));
+  }
+
+  /** The environments this router can use, and how each provider would honour one. */
+  get environments(): EnvironmentsApi {
+    return {
+      list: () => this.environmentStore.list(),
+      get: (ref) => this.environmentStore.get(ref),
+      plan: (environment, spec = {}) => this.planEnvironment(environment, spec),
+    };
+  }
+
+  private async planEnvironment(environment: string | EnvironmentSpec, spec: SandboxSpec): Promise<EnvironmentPlanReport> {
+    const resolved = await this.resolveRequest({ ...spec, environment });
+    const applied = resolved.environment!;
+    const route = this.planWith(await this.ledger.read(), resolved);
+    const skipped = new Map(route.skipped.map((s) => [s.provider, s.reason]));
+    const ctx = { secretCaps: this.secretCaps() };
+    return {
+      name: applied.name,
+      version: applied.version,
+      hash: applied.hash,
+      providers: this.providers().map((a) => {
+        const reason = skipped.get(a.info.id);
+        return { provider: a.info.id, plan: environmentPlan(resolved, a, ctx), ...(reason === undefined ? {} : { skipped: reason }) };
+      }),
+      route,
+    };
+  }
+
+  /** One environment version by reference or inline definition. Throws invalid when there is none. */
+  async lookupEnvironment(ref: string | EnvironmentSpec): Promise<EnvironmentVersion> {
+    if (typeof ref !== "string") {
+      if (!ref || typeof ref !== "object" || Array.isArray(ref)) throw new SandboxRouterError("invalid", "environment must be a name or, from the SDK, a definition object");
+      return contentVersion(await loadEnvironment(ref, { baseDir: process.cwd(), where: "environment", inline: true }));
+    }
+    const v = await this.environmentStore.get(ref);
+    if (!v) throw new SandboxRouterError("invalid", `environment ${JSON.stringify(ref)} not found`);
+    return v;
+  }
+
+  /**
+   * The request with its environment (named, inline, or config's default) merged in, as an
+   * ordinary spec plus what bring-up still has to do. Unknown environments and broken merge rules
+   * are invalid here, before anything touches the ledger.
+   */
+  private async applyEnvironment(spec: SandboxSpec): Promise<{ spec: SandboxSpec; applied?: AppliedEnvironment }> {
+    if (spec.network !== undefined) {
+      const n = networkPolicySchema.safeParse(spec.network);
+      if (!n.success) throw new SandboxRouterError("invalid", formatIssues(n.error, "network"));
+    }
+    const ref = spec.environment === undefined ? this.config.environments.default : spec.environment;
+    if (ref === undefined || ref === "") {
+      const rest = { ...spec };
+      delete rest.environment;
+      return { spec: rest };
+    }
+    return mergeEnvironment(await this.lookupEnvironment(ref), spec);
+  }
+
+  /** `resolve`, after merging the request's environment: what create and plan route. */
+  async resolveRequest(spec: SandboxSpec): Promise<ResolvedSpec> {
+    const { spec: merged, applied } = await this.applyEnvironment(spec);
+    const out = this.resolve(merged);
+    if (applied) out.environment = applied;
+    return out;
   }
 
   /** The strategy a request would use (its own `strategy`, else config). Throws if unknown. */
@@ -307,7 +423,12 @@ export class SandboxRouter implements RouterApi {
 
   // ------------------------------------------------------------------ routing
 
-  resolve(spec: SandboxSpec): ResolvedSpec {
+  /** Defaults and checks for a request whose environment is already merged (`resolveRequest` does both). */
+  resolve(request: SandboxSpec): ResolvedSpec {
+    const { environment, ...spec } = request;
+    if (environment !== undefined && environment !== "") {
+      throw new SandboxRouterError("invalid", "resolve() takes a request whose environment is merged already; use resolveRequest (create and plan do)");
+    }
     if (spec.minIsolation !== undefined && !Object.hasOwn(ISOLATION_STRENGTH, spec.minIsolation)) {
       // Unknown, it would compare as weaker than nothing and match every provider.
       throw new SandboxRouterError("invalid", `minIsolation "${spec.minIsolation}" is not one of ${Object.keys(ISOLATION_STRENGTH).join(", ")}`);
@@ -379,6 +500,7 @@ export class SandboxRouter implements RouterApi {
           ...(Object.values(sp.delivery).includes("gateway") ? { [BROKER_KEY]: "1" } : {}),
         }
       : {};
+    if (spec.environment) secretMeta[ENVIRONMENT_KEY] = spec.environment.ref;
     const out: ResolvedSpec = {
       ...spec,
       cpu: spec.cpu || pricing.defaultCpu,
@@ -388,6 +510,9 @@ export class SandboxRouter implements RouterApi {
       metadata: { ...spec.metadata, ...this.stamp, ...(this.owner ? { [OWNER_KEY]: this.owner.tag } : {}), ...secretMeta, "sandboxrouting.id": id },
     };
     delete out.secretBindings;
+    // Router-internal: bring-up is the router's job, and no adapter enforces a network policy yet.
+    delete out.environment;
+    delete out.network;
     return out;
   }
 
@@ -465,8 +590,9 @@ export class SandboxRouter implements RouterApi {
 
   /** The ranked plan for a request, without creating anything. */
   async plan(spec: SandboxSpec = {}): Promise<Plan> {
+    const resolved = await this.resolveRequest(spec);
     const data = await this.ledger.read();
-    return this.planWith(data, this.resolve(spec));
+    return this.planWith(data, resolved);
   }
 
   private policyInput(data: LedgerData, spec: ResolvedSpec): PolicyInput {
@@ -495,7 +621,7 @@ export class SandboxRouter implements RouterApi {
       throw new SandboxRouterError("invalid", "an idempotency key is 1 to 200 letters, digits, '.', '_', ':' or '-'");
     }
     await this.sweepLocal();
-    const resolved = this.resolve(key === undefined ? spec : { ...spec, metadata: { ...spec.metadata, [IDEMPOTENCY_KEY]: key } });
+    const resolved = await this.resolveRequest(key === undefined ? spec : { ...spec, metadata: { ...spec.metadata, [IDEMPOTENCY_KEY]: key } });
     const snapshot = await this.ledger.read();
     // Before planning: the sandbox this key made may be what now fills a free tier or `maxLive`.
     if (key !== undefined) {
@@ -517,12 +643,20 @@ export class SandboxRouter implements RouterApi {
     if (first.ordered.length) for (const b of bindings) if (b.ref !== undefined) this.secrets.checkRef(b.name, b.ref);
     let valuesP: Promise<Map<string, string>> | undefined;
     const values = () => (valuesP ??= this.bindingValues(bindings));
+    // Repository archives: fetched by the router once for every candidate, only when a box needs one.
+    const archives = new Map<RepoSpec, Promise<Uint8Array>>();
+    const archive = (repo: RepoSpec) => {
+      let p = archives.get(repo);
+      if (!p) archives.set(repo, (p = this.fetchArchive(resolved.environment!, repo)));
+      return p;
+    };
 
     for (const entry of first.ordered) {
       const adapter = this.adapter(entry.provider);
       const id = newSandboxId();
       const sp = this.secretPlan(resolved, adapter);
       const forProvider = this.resolveFor(resolved, adapter, id, sp);
+      const envRecord = resolved.environment ? this.environmentRecord(resolved.environment, environmentPlan(resolved, adapter, { secretCaps: this.secretCaps() })) : undefined;
 
       // Reserve under the lock: re-check this provider on fresh data so two callers can't both
       // take the last free slot or the last of a budget. A request planned as free never
@@ -554,6 +688,7 @@ export class SandboxRouter implements RouterApi {
           metadata: forProvider.metadata,
           billing: entry.billing,
           timeoutSec: forProvider.timeoutSec,
+          ...(envRecord ? { environment: envRecord } : {}),
         };
         return true;
       });
@@ -626,8 +761,19 @@ export class SandboxRouter implements RouterApi {
         problem = `recording it failed: ${err instanceof Error ? err.message : String(err)}`;
       }
       if (problem === undefined) {
+        let environment = envRecord;
+        if (needsBringUp(resolved.environment)) {
+          // Never hand over a half-set-up box: it is brought up here, or killed.
+          const handle = new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts);
+          const up = await this.bringUpBox(handle, adapter, resolved.environment, archive, granted);
+          if ("failed" in up) {
+            attempts.push({ provider: entry.provider, outcome: "failed", kind: "transient", detail: up.failed.slice(0, 300), until: this.now() });
+            continue;
+          }
+          environment = up.environment;
+        }
         attempts.push({ provider: entry.provider, outcome: "created", detail: entry.lane, lane: entry.lane, billing: entry.billing });
-        return new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts);
+        return new Sandbox(this, id, entry.provider, made.providerSandboxId, attempts, false, environment);
       }
       const error = `created ${made.providerSandboxId}, but ${problem}`;
       await this.discard(adapter, id, made.providerSandboxId, error);
@@ -638,6 +784,104 @@ export class SandboxRouter implements RouterApi {
     throw new NoProviderAvailableError(attempts);
   }
 
+  /** What a box made from `applied` records at reservation, on the provider `plan` is for. */
+  private environmentRecord(applied: AppliedEnvironment, plan: EnvironmentPlan): EnvironmentRecord {
+    return {
+      name: applied.name,
+      version: applied.version,
+      hash: applied.hash,
+      start: plan.start.via,
+      network: { mode: plan.network.mode, enforcement: plan.network.enforcement },
+      ...(needsBringUp(applied) ? { bringUp: { state: "pending" as const, timeoutSec: bringUpTimeoutSec(applied) } } : {}),
+    };
+  }
+
+  /** A repository's archive, fetched by the router with the binding's value when it names one (the box never sees it). */
+  private async fetchArchive(applied: AppliedEnvironment, repo: RepoSpec): Promise<Uint8Array> {
+    let token: string | undefined;
+    if (repo.auth) {
+      const name = repo.auth.secret;
+      const b = applied.secrets?.[name];
+      if (b?.value !== undefined) {
+        this.secrets.learn(b.value);
+        token = b.value;
+      } else if (b?.ref !== undefined) {
+        try {
+          token = (await this.secrets.callerEnv({ [name]: b.ref }))[name];
+        } catch (err) {
+          throw new BringUpError("environment", `reading ${name} for ${repo.url}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      } else throw new BringUpError("environment", `${repo.url}: auth.secret ${name} has no reference to read`);
+    }
+    return fetchRepoArchive(repo, token, this.bringUpTransport.fetch);
+  }
+
+  /**
+   * Brings up a box made from an environment (bringup.ts) and records how it went. The
+   * environment's own failure kills the box and throws invalid, with the setup log's tail: no
+   * mark, no health sample, no failover, since the next provider would most likely fail the same
+   * way. An infrastructure failure kills the box, counts against the provider's health, and
+   * answers `failed` so create tries the next candidate.
+   */
+  private async bringUpBox(
+    sbx: Sandbox,
+    adapter: ProviderAdapter,
+    applied: AppliedEnvironment,
+    archive: (repo: RepoSpec) => Promise<Uint8Array>,
+    granted: boolean,
+  ): Promise<{ environment: EnvironmentRecord } | { failed: string }> {
+    const id = sbx.id;
+    const provider = adapter.info.id;
+    let err: BringUpError;
+    try {
+      const out = await bringUp({ sbx, id, info: adapter.info, applied, archive, mask: (t) => this.secrets.mask(t), transport: this.bringUpTransport });
+      const done = await this.ledger.update((data): EnvironmentRecord | string => {
+        const rec = data.sandboxes[id];
+        // The sweep gave up on it, or someone killed it meanwhile: it isn't ours to hand over.
+        if (!rec || !inBringUp(rec)) return `its record was already ${rec?.state ?? "gone"}`;
+        const next = transition(rec, { type: "bringUpDone", ...out }, this.now());
+        data.sandboxes[id] = next;
+        return next.environment!;
+      });
+      if (typeof done !== "string") return { environment: done };
+      err = new BringUpError("infrastructure", `brought up, but ${done}`);
+    } catch (raw) {
+      err = raw instanceof BringUpError ? raw : new BringUpError("infrastructure", raw instanceof Error ? raw.message : String(raw), undefined, {}, { cause: raw });
+    }
+    const keep = this.config.routing.healthSamples;
+    await this.ledger
+      .update((data) => {
+        const rec = data.sandboxes[id];
+        const now = this.now();
+        if (rec?.environment?.bringUp?.state === "pending") {
+          data.sandboxes[id] = transition(
+            rec,
+            {
+              type: "bringUpFailed",
+              error: `environment ${applied.name}: ${err.message}`.slice(0, 2000),
+              ...(err.logTail === undefined ? {} : { logTail: err.logTail }),
+              ...(err.detail.setupMs === undefined ? {} : { setupMs: err.detail.setupMs }),
+              ...(err.detail.asRoot === undefined ? {} : { asRoot: err.detail.asRoot }),
+            },
+            now,
+          );
+        }
+        // Only the provider's trouble counts toward its health.
+        if (err.fault === "infrastructure") recordHealth(data, provider, { at: new Date(now).toISOString(), op: "create", ok: false, kind: "transient" }, keep);
+      })
+      .catch(() => undefined); // the kill goes ahead; the sweep reconciles the record
+    await this.contextFor(adapter)
+      .then((ctx) => adapter.kill(sbx.providerSandboxId, ctx))
+      .catch(() => undefined);
+    if (granted) await this.broker!.revoke(id).catch(() => undefined);
+    if (err.fault === "environment") {
+      // No provider on the error: it isn't the provider's, and a 400 stays {error, kind} (docs/rest.md).
+      const log = err.logTail ? `\n--- setup log (last 4 KiB) ---\n${err.logTail}` : "";
+      throw new SandboxRouterError("invalid", `environment ${applied.name}: ${err.message} (on ${provider}, sandbox ${id}, now killed)${log}`, undefined, { cause: err });
+    }
+    return { failed: `environment ${applied.name}: bring-up failed: ${err.message}` };
+  }
+
   /**
    * What a create with this idempotency key gets instead of a new sandbox: the live one the key
    * made (`reused`), a conflict while that one is still being made, or nothing (none, or it ended).
@@ -645,10 +889,10 @@ export class SandboxRouter implements RouterApi {
   private reuse(data: LedgerData, key: string): Sandbox | undefined {
     const hit = idempotentHit(data, key, this.owner?.tag, this.now());
     if (!hit) return undefined;
-    if (hit.state === "creating") throw new SandboxRouterError("conflict", `a create with idempotency key ${key} is still in progress; retry in a few seconds`);
+    if (hit.state === "creating" || inBringUp(hit)) throw new SandboxRouterError("conflict", `a create with idempotency key ${key} is still in progress; retry in a few seconds`);
     if (hit.state !== "running" && hit.state !== "paused") return undefined;
     if (effectiveState(hit, this.now()) === "expired") return undefined;
-    return new Sandbox(this, hit.id, hit.provider, hit.providerSandboxId, [], true);
+    return new Sandbox(this, hit.id, hit.provider, hit.providerSandboxId, [], true, hit.environment);
   }
 
   /**
@@ -681,8 +925,9 @@ export class SandboxRouter implements RouterApi {
     if (found && !rec) throw new SandboxRouterError("not_found", `no sandbox ${id}`);
     if (rec) {
       if (rec.state === "creating") throw new SandboxRouterError("invalid", `${id} is still being created`);
+      if (inBringUp(rec)) throw new SandboxRouterError("invalid", `${id} is still being set up (environment ${rec.environment!.name})`);
       if (!rec.providerSandboxId) throw new SandboxRouterError("not_found", `${id} never started (${rec.state})`);
-      return new Sandbox(this, id, rec.provider, rec.providerSandboxId, []);
+      return new Sandbox(this, id, rec.provider, rec.providerSandboxId, [], false, rec.environment);
     }
     const sep = id.indexOf(":");
     if (sep > 0) {
@@ -968,7 +1213,7 @@ export class SandboxRouter implements RouterApi {
     const now = this.now();
     const data = await this.ledger.read();
     const due = Object.values(data.sandboxes).some(
-      (r) => effectiveState(r, now) === "expired" || (r.state === "creating" && now - Date.parse(r.createdAt) > 10 * 60_000),
+      (r) => effectiveState(r, now) === "expired" || (r.state === "creating" && now - Date.parse(r.createdAt) > 10 * 60_000) || bringUpOverdue(r, now),
     );
     if (!due) {
       await this.compactIfDue(data);
@@ -987,6 +1232,11 @@ export class SandboxRouter implements RouterApi {
           stopped++;
         } else if (rec.state === "creating" && now - Date.parse(rec.createdAt) > 10 * 60_000) {
           d.sandboxes[id] = transition(rec, { type: "lost", error: "create never finished (process exited?)" }, now);
+          failed++;
+        } else if (bringUpOverdue(rec, now)) {
+          // Nobody will hand this box over: the process bringing it up is gone.
+          d.sandboxes[id] = transition(rec, { type: "bringUpFailed", error: `environment ${rec.environment!.name}: bring-up never finished (process exited?)` }, now);
+          if (rec.state === "running") toKill.push({ provider: rec.provider, psid: rec.providerSandboxId });
           failed++;
         }
       }
@@ -1044,18 +1294,37 @@ export class SandboxRouter implements RouterApi {
       costUsd: pricing ? secs * ratePerSecond(pricing, rec.cpu, rec.memoryMiB) : 0,
       metadata: rec.metadata,
       error: rec.state === "failed" ? rec.error : undefined,
+      ...(rec.environment ? { environment: `${rec.environment.name}@${rec.environment.version}` } : {}),
     };
   }
 }
 
+/**
+ * The local environment store: config `environments.definitions`, plus the `environments/`
+ * directory (`environments.dir`, relative to the config file; default next to it, or
+ * `$SBR_HOME/environments` without a config file), with used versions kept in
+ * `$SBR_HOME/environments/versions`.
+ */
+export function environmentStoreFor(config: RouterConfig, configPath: string | undefined, home: string): FileEnvironmentStore {
+  const base = configPath ? dirname(configPath) : undefined;
+  const dir = config.environments.dir ? resolvePath(base ?? process.cwd(), config.environments.dir) : base ? join(base, "environments") : join(home, "environments");
+  return new FileEnvironmentStore({
+    definitions: config.environments.definitions,
+    configDir: base ?? process.cwd(),
+    dir,
+    versionsDir: join(home, "environments", "versions"),
+  });
+}
+
 /** A router wired from the environment: config file, on-disk ledger, every built-in provider. */
 export async function createRouter(opts: Partial<RouterOptions> = {}): Promise<SandboxRouter> {
-  const { loadConfig } = await import("./config.js");
+  const { loadConfigFile } = await import("./config.js");
   const { builtinProviders } = await import("../providers/index.js");
   const { reportingLedger } = await import("../report/reporter.js");
   const env = opts.env ?? process.env;
   const home = defaultHome(env);
-  const config = parseConfig(opts.config ?? (await loadConfig(env)));
+  const loaded = opts.config === undefined ? await loadConfigFile(env) : undefined;
+  const config = parseConfig(opts.config ?? loaded!.config);
   // With `report` configured, every ledger write is also reported to a back end (src/report/).
   // The reporter asks for the router's providers only after this function has returned.
   const ledger = reportingLedger(opts.ledger ?? new FileLedger(join(home, "ledger.json")), {
@@ -1073,6 +1342,8 @@ export async function createRouter(opts: Partial<RouterOptions> = {}): Promise<S
     now: opts.now,
     strategies: opts.strategies,
     checkpoints: opts.checkpoints ?? new FileCheckpointStore(join(home, "checkpoints"), opts.now),
+    environments: opts.environments ?? environmentStoreFor(config, loaded?.path, home),
+    ...(opts.bringUp ? { bringUp: opts.bringUp } : {}),
   });
   return router;
 }

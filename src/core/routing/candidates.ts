@@ -24,6 +24,7 @@ import {
 import { availability, quotaProbeInFlight, quotaState } from "../marks.js";
 import { providerHealth } from "../health.js";
 import { planSecrets } from "../secrets/bindings.js";
+import { environmentPlan, needsEnvironmentPlan } from "../environments/plan.js";
 import type { Billing, Candidate, PolicyInput, Skip } from "./types.js";
 
 const HOUR = 3_600_000;
@@ -150,6 +151,11 @@ function assess(input: PolicyInput, adapter: ProviderAdapter, budget: Budget | u
     if (SECRET_PROTECTION_STRENGTH[sp.level] < SECRET_PROTECTION_STRENGTH[min]) {
       return { reason: `secret protection ${sp.level} is weaker than ${min}${sp.level === "brokered" ? " (it can't lock egress to the broker)" : ""}` };
     }
+  }
+  if (needsEnvironmentPlan(spec)) {
+    // The environment's facets (start, network, setup, repos), on the merged spec.
+    const ep = environmentPlan(spec, adapter, input.secretCaps ? { secretCaps: input.secretCaps } : {});
+    if (ep.problem) return { reason: ep.problem };
   }
   const avail = availability(data, id, now);
   if (!avail.ok) return { reason: `${avail.reason} (until ${iso(avail.until)})`, until: avail.until };

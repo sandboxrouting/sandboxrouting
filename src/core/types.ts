@@ -2,6 +2,7 @@
 // SDK, REST API, CLI and MCP server all share. One definition; nothing else redefines these.
 
 import type { Binding } from "./secrets/bindings.js";
+import type { AppliedEnvironment, EnvironmentSpec, NetworkPolicy } from "./environments/types.js";
 
 /** What the caller asks for. Everything is optional; adapters map it to their own API. */
 export interface SandboxSpec {
@@ -64,6 +65,19 @@ export interface SandboxSpec {
    * matches are eligible, so a request that doesn't ask for macOS never lands on a Mac.
    */
   os?: SandboxOS;
+  /**
+   * A named environment (`name`, `name@version`): its fields are the defaults, and this request's
+   * own fields merge over them by the rules in docs/environments.md. `""` opts out of the config's
+   * default environment. An inline definition (an object) is accepted from the SDK only, never from
+   * REST or MCP (`checkCallerSpec`).
+   */
+  environment?: string | EnvironmentSpec;
+  /**
+   * What the sandbox may reach. With an environment, a request may only narrow the environment's
+   * policy. Only `open` is honoured so far: `limited` and `none` skip every provider until network
+   * enforcement is built (docs/environments.md).
+   */
+  network?: NetworkPolicy;
 }
 
 /** A set of variables kept elsewhere: a 1Password Environment, by its id. */
@@ -257,6 +271,12 @@ export interface ProviderInfo {
    * (enforced outside the box), which makes the router's broker `sealed` there.
    */
   egressLock?: boolean;
+  /**
+   * Whether a process started detached (`setsid … &`) survives the exec that started it. Default:
+   * assumed yes. False makes an environment's setup run in the foreground, so a provider with a
+   * short `maxExecSec` can't run a long one (docs/runner-hosts.md has the audit).
+   */
+  detached?: boolean;
 }
 
 /** Usage the provider itself reports, when it has an API for it. */
@@ -307,7 +327,7 @@ export interface ProviderAdapter {
 }
 
 /** A spec after defaults are applied, as handed to an adapter. */
-export interface ResolvedSpec extends SandboxSpec {
+export interface ResolvedSpec extends Omit<SandboxSpec, "environment"> {
   cpu: number;
   memoryMiB: number;
   timeoutSec: number;
@@ -326,4 +346,9 @@ export interface ResolvedSpec extends SandboxSpec {
   egressAllow?: string[];
   /** The request's brokered secrets, normalized. Router-internal: adapters never get it. */
   secretBindings?: Binding[];
+  /**
+   * The environment the request named, already merged into the fields above: what bring-up still
+   * has to do after the box exists. Router-internal: adapters never get it.
+   */
+  environment?: AppliedEnvironment;
 }

@@ -602,6 +602,16 @@ those providers start from it:
   `oci-image` target when some provider routing would use can start from it, and says why not
   otherwise ("the image tier is off", "an image never bakes repositories", …). The sweep deletes
   retired images (`docker rmi`) and orphaned local ones it labelled.
+- **Deleting what was pushed.** A retired image is also deleted from the registry where the
+  registry lets it, through the registry API (Docker Registry HTTP API v2): the tag's manifest is
+  looked up and deleted by digest, with Docker's saved login for that registry (an inline `auth`
+  in `~/.docker/config.json`; credential helpers aren't read) when it asks for one. A registry can
+  only delete a manifest, which drops every tag on it, so a manifest another tag shares is kept.
+  A registry that refuses (deletion is off by default in `registry:2`, set
+  `REGISTRY_STORAGE_DELETE_ENABLED=true`; Docker Hub and GHCR don't delete through this API) keeps
+  the image until its own retention policy removes it, and the build record goes anyway; one that
+  can't be reached is tried again at the next sweep. Orphans are only looked for on this machine,
+  never listed from the registry.
 - Not on the hosted router: it would build with Docker on the router's own machine (hosted config
   refuses `imageBuilder`).
 

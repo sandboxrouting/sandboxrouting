@@ -15,8 +15,8 @@
 // `--network none`; `limited` isn't built, since `docker build` can't enforce an allowlist).
 
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { SandboxRouterError } from "../errors.js";
 import type { ExecResult, PreparedArtifact, PrepareRequest, ProviderAdapter, ResolvedSpec } from "../types.js";
@@ -38,6 +38,7 @@ export interface ImageBuilderOptions {
 }
 
 type Run = (args: string[], o?: { timeoutMs?: number }) => Promise<ExecResult>;
+type Fetch = typeof fetch;
 
 const runDocker: Run = (args, o = {}) =>
   new Promise((ok, fail) => {
@@ -95,7 +96,7 @@ const unsupported = () => {
 };
 
 /** The image tier's build target: an adapter that builds, lists and deletes images, and is never routed to. */
-export function imageBuilderTarget(opts: ImageBuilderOptions, run: Run = runDocker): ProviderAdapter {
+export function imageBuilderTarget(opts: ImageBuilderOptions, run: Run = runDocker, fetchImpl: Fetch = fetch): ProviderAdapter {
   const registry = opts.registry;
   return {
     info: {
@@ -136,10 +137,11 @@ export function imageBuilderTarget(opts: ImageBuilderOptions, run: Run = runDock
       return { ref: tag, ...(Number.isFinite(bytes) && bytes > 0 ? { bytes } : {}) };
     },
 
-    // The local copy only: a registry keeps what was pushed until its own retention deletes it.
+    // The local copy, then the pushed one where the registry lets us (deleteFromRegistry).
     async deletePrepared(ref: string) {
       const r = await run(["rmi", "-f", ref]);
       if (r.exitCode !== 0 && !/No such image/i.test(r.stderr)) throw new SandboxRouterError("transient", `docker rmi ${ref}: ${r.stderr.trim()}`, IMAGE_TARGET);
+      if (registry && ref.startsWith(`${registry}/`)) await deleteFromRegistry(ref, fetchImpl);
     },
 
     async listPrepared(prefix: string): Promise<PreparedArtifact[]> {
@@ -165,4 +167,122 @@ function imageTagOrUndefined(name: string, registry: string | undefined): string
   } catch {
     return undefined;
   }
+}
+
+// Deleting what was pushed (Docker Registry HTTP API v2, the distribution spec). A registry can
+// only delete a manifest, by digest, which drops every tag pointing at it; it can't drop one tag.
+// So the tag's manifest is deleted only when no other tag in its repository points at the same
+// digest (two builds of the same recipe on one machine can push the same image under two tags).
+// A registry that refuses (deletion off: 405; no permission: 401/403; Docker Hub and GHCR don't
+// delete through this API) keeps the image until its own retention deletes it, and the build
+// record goes anyway: retrying wouldn't change the answer. A registry that can't be reached throws
+// a transient error, so the sweep tries again next time.
+
+const MANIFEST_TYPES = [
+  "application/vnd.oci.image.index.v1+json",
+  "application/vnd.oci.image.manifest.v1+json",
+  "application/vnd.docker.distribution.manifest.list.v2+json",
+  "application/vnd.docker.distribution.manifest.v2+json",
+].join(", ");
+
+/** `host[:port]/repo/path:tag` split as Docker reads it: no host part means Docker Hub. */
+export function parseImageRef(ref: string): { host: string; base: string; repo: string; tag: string } {
+  const at = ref.lastIndexOf(":");
+  const slash = ref.indexOf("/");
+  if (at < 0 || at < ref.lastIndexOf("/")) throw new SandboxRouterError("invalid", `${ref} has no tag`, IMAGE_TARGET);
+  const first = slash < 0 ? "" : ref.slice(0, slash);
+  const hasHost = first.includes(".") || first.includes(":") || first === "localhost";
+  const host = hasHost ? first : "registry-1.docker.io";
+  const repo = ref.slice(hasHost ? slash + 1 : 0, at);
+  // Docker talks plain HTTP to a registry on the loopback interface; anything else is HTTPS.
+  const loopback = /^(localhost|127(\.\d+){3}|\[::1\])(:\d+)?$/.test(host);
+  return { host, base: `${loopback ? "http" : "https"}://${host}`, repo, tag: ref.slice(at + 1) };
+}
+
+/** The `auth` Docker saved inline for a registry (`docker login` without a credential helper), if any. */
+async function dockerLogin(host: string): Promise<string | undefined> {
+  const dir = process.env["DOCKER_CONFIG"] ?? join(homedir(), ".docker");
+  try {
+    const conf = JSON.parse(await readFile(join(dir, "config.json"), "utf8")) as { auths?: Record<string, { auth?: string }> };
+    const auths = conf.auths ?? {};
+    const keys = host === "registry-1.docker.io" ? ["https://index.docker.io/v1/", "docker.io", host] : [host, `https://${host}`];
+    for (const k of keys) if (auths[k]?.auth) return auths[k].auth;
+  } catch {
+    /* no config: anonymous */
+  }
+  return undefined;
+}
+
+/** A fetch against one registry repository that answers a 401 challenge (Basic, or a Bearer token) with Docker's saved login, once. */
+function registryClient(ref: ReturnType<typeof parseImageRef>, fetchImpl: Fetch) {
+  let authorization: string | undefined;
+  let tried = false;
+  const call = async (method: string, path: string): Promise<Response> => {
+    const url = `${ref.base}/v2/${ref.repo}${path}`;
+    let res: Response;
+    try {
+      res = await fetchImpl(url, { method, headers: { Accept: MANIFEST_TYPES, ...(authorization ? { Authorization: authorization } : {}) }, signal: AbortSignal.timeout(30_000) });
+    } catch (err) {
+      throw new SandboxRouterError("transient", `registry ${ref.host}: ${err instanceof Error ? err.message : String(err)}`, IMAGE_TARGET);
+    }
+    if (res.status !== 401 || tried) return res;
+    tried = true;
+    const login = await dockerLogin(ref.host);
+    const challenge = res.headers.get("www-authenticate") ?? "";
+    if (!login) return res;
+    if (/^basic/i.test(challenge)) authorization = `Basic ${login}`;
+    else if (/^bearer/i.test(challenge)) {
+      const params = Object.fromEntries([...challenge.matchAll(/(\w+)="([^"]*)"/g)].map((m) => [m[1]!.toLowerCase(), m[2]!]));
+      if (!params["realm"]) return res;
+      const realm = new URL(params["realm"]);
+      // The login goes only where Docker would send it: over HTTPS, or to the loopback registry itself.
+      if (realm.protocol !== "https:" && realm.origin !== ref.base) return res;
+      if (params["service"]) realm.searchParams.set("service", params["service"]);
+      realm.searchParams.set("scope", `repository:${ref.repo}:pull,delete`);
+      const t = await fetchImpl(realm, { headers: { Authorization: `Basic ${login}` }, signal: AbortSignal.timeout(30_000) }).catch(() => undefined);
+      const body = t?.ok ? ((await t.json().catch(() => ({}))) as { token?: string; access_token?: string }) : {};
+      const token = body.token ?? body.access_token;
+      if (!token) return res;
+      authorization = `Bearer ${token}`;
+    } else return res;
+    return call(method, path);
+  };
+  return call;
+}
+
+/** Whether a registry answer means "it won't do this" (left for its retention) rather than "try again". */
+const refused = (status: number) => status === 401 || status === 403 || status === 405 || status === 400;
+
+/**
+ * Delete a pushed image's manifest from its registry, unless another tag shares it. Returns what
+ * happened, for tests: `deleted`, `gone` (already), `shared` (kept for the other tag) or `refused`.
+ */
+export async function deleteFromRegistry(tagRef: string, fetchImpl: Fetch = fetch): Promise<"deleted" | "gone" | "shared" | "refused"> {
+  const ref = parseImageRef(tagRef);
+  const call = registryClient(ref, fetchImpl);
+  const digestOf = async (tag: string): Promise<string | undefined | "refused"> => {
+    const res = await call("HEAD", `/manifests/${tag}`);
+    if (res.status === 404) return undefined;
+    if (refused(res.status)) return "refused";
+    if (!res.ok) throw new SandboxRouterError("transient", `registry ${ref.host}: HEAD ${ref.repo}:${tag} answered ${res.status}`, IMAGE_TARGET);
+    return res.headers.get("docker-content-digest") ?? "refused";
+  };
+  const digest = await digestOf(ref.tag);
+  if (digest === undefined) return "gone";
+  if (digest === "refused") return "refused";
+  const list = await call("GET", "/tags/list");
+  if (refused(list.status)) return "refused";
+  if (!list.ok) throw new SandboxRouterError("transient", `registry ${ref.host}: listing ${ref.repo}'s tags answered ${list.status}`, IMAGE_TARGET);
+  const tags = ((await list.json().catch(() => ({}))) as { tags?: string[] | null }).tags ?? [];
+  for (const other of tags) {
+    if (other === ref.tag) continue;
+    const d = await digestOf(other);
+    if (d === "refused") return "refused";
+    if (d === digest) return "shared";
+  }
+  const del = await call("DELETE", `/manifests/${digest}`);
+  if (del.status === 202 || del.ok) return "deleted";
+  if (del.status === 404) return "gone";
+  if (refused(del.status)) return "refused";
+  throw new SandboxRouterError("transient", `registry ${ref.host}: deleting ${ref.repo}@${digest} answered ${del.status}`, IMAGE_TARGET);
 }

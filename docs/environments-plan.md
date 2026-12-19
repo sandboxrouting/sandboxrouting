@@ -1355,7 +1355,13 @@ Phase 6, as built:
   directory extracted), and `sbr environment create --from repo:` saves it as a draft only, printing
   what it would allow. The dashboard's Import (History tab) pastes the file and saves a draft.
 - Tests: `test/environments-switch-network.test.ts` (fake providers and real Docker),
-  `test/environments-image.test.ts` (real Docker, a local image), `test/environments-drafts-builds.test.ts`,
+  `test/environments-image.test.ts` (real Docker, a local image and a real local registry), `test/environments-drafts-builds.test.ts`,
   `back/test/hosted-builds.test.ts` (PGlite, fake adapters), `dashboard/test/environment-import.test.ts`.
-- Not yet: scheduled checks on the hosted catalog; pushing to a registry tested only by its code
-  path (no registry in the test environment); live network switching tested on docker only.
+- Registry push and deletion, closed after phase 6: `test/environments-image.test.ts` runs a real
+  `registry:2` on a free loopback port, prepares with `imageBuilder.registry` set, checks the tag and
+  manifest through the registry API, deletes the local tag, starts a docker box that pulls the image
+  (setup already done), and retires it. Design choice for retirement: the sweep deletes the pushed
+  manifest through the registry API (`deleteFromRegistry` in `image.ts`) when the registry allows
+  deletion and no other tag shares the digest, and otherwise leaves it to the registry's own
+  retention (a refusal isn't retried; an unreachable registry is, at the next sweep).
+- Not yet: scheduled checks on the hosted catalog; live network switching tested on docker only.

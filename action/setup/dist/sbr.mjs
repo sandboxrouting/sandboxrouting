@@ -7558,7 +7558,7 @@ function assess(input, adapter, budget) {
   if (info.selfHosted && config2.selfHosted === "never" && !spec2.providers?.includes(id2)) {
     return { reason: "self-hosted providers are off (selfHosted: never)" };
   }
-  if (!isConfigured(adapter, input.ctxFor(adapter))) return { reason: `not configured (set ${info.env.join(", ")})` };
+  if (!isConfigured(adapter, input.ctxFor(adapter))) return { reason: input.unconfigured?.(adapter) ?? `not configured (set ${info.env.join(", ")})` };
   const missing2 = (spec2.needs ?? []).filter((c) => !info.capabilities.includes(c));
   if (missing2.length) return { reason: `lacks ${missing2.join(", ")}` };
   const os = info.os ?? "linux";
@@ -30363,6 +30363,7 @@ var init_router = __esm({
       usageCache = /* @__PURE__ */ new Map();
       jobManager;
       maxLive;
+      unconfigured;
       owner;
       stamp;
       compactAfterMs;
@@ -30402,6 +30403,7 @@ var init_router = __esm({
         this.checkpoints = opts.checkpoints ?? new MemoryCheckpointStore(this.now);
         if (opts.maxLive !== void 0) this.maxLive = opts.maxLive;
         if (opts.owner) this.owner = opts.owner;
+        if (opts.unconfigured) this.unconfigured = opts.unconfigured;
         this.stamp = { ...opts.stamp };
         for (const k of Object.keys(this.stamp)) {
           if (k.startsWith(ROUTER_METADATA_PREFIX)) throw new Error(`stamp key ${k} is in the router's own namespace`);
@@ -30875,6 +30877,7 @@ var init_router = __esm({
           requested: { cpu: spec2.cpu, memoryMiB: spec2.memoryMiB },
           now: this.now(),
           ctxFor: (a) => this.ctxFor(a),
+          ...this.unconfigured ? { unconfigured: this.unconfigured } : {},
           reported: Object.fromEntries([...this.usageCache].map(([k, v]) => [k, v.usage])),
           secretCaps: this.secretCaps(),
           environmentCaps: this.environmentCaps(),

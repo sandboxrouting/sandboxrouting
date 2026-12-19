@@ -70,7 +70,7 @@ async function setup(hosted: Partial<HostedOptions> = {}) {
     environmentBuilds: { builds: (p, e) => builder().builds(p, e), prepare: (p, e, providers) => builder().prepare(p, e, providers) },
   }));
   expect((await f.call("PUT", "/v1/credentials/e2b", { body: { values: { E2B_API_KEY: "e2b_key" }, expectedVersion: 0 } })).status).toBe(200);
-  const server = createHostedServer({ db: f.db, secrets: box, adapters, sweepToken: "sweep-token", log: () => undefined, ...hosted });
+  const server = createHostedServer({ db: f.db, secrets: box, adapters, sweepToken: "sweep-token", log: () => undefined, bringUpPollMs: 10, ...hosted });
   servers.push(server);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

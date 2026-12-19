@@ -12,6 +12,7 @@ import type { Server } from "node:http";
 import { createServer, MemoryEnvironmentStore, MemoryLedger, SandboxRouter } from "../src/index.js";
 import { localShellProvider, type LocalShell } from "./localshell.js";
 
+// Each test starts the CLI several times (about 0.6 s each under tsx), so each has 30 s, not 5.
 const run = promisify(execFile);
 const temps: string[] = [];
 afterAll(async () => {
@@ -104,7 +105,7 @@ describe("sbr environment, local", () => {
     expect((await sbr("environment", "delete", "py")).stderr).toMatch(/not_found: environment "py" not found/);
     // A box made from the old version still resolves it.
     expect((await sbr("environment", "show", v2)).code).toBe(0);
-  });
+  }, 30_000);
 
   it("promotes a draft a person reviewed; route and create take --environment/-E", async () => {
     await mkdir(envDir, { recursive: true });
@@ -127,14 +128,14 @@ describe("sbr environment, local", () => {
     expect(known.stdout).toContain("no provider can take this request");
     expect((await sbr("create", "-E", "nope")).stderr).toContain('environment "nope" not found');
     expect((await sbr("environment", "frobnicate")).code).toBe(2);
-  });
+  }, 30_000);
 
   it("route --explain and environment checks: each provider's last check (none recorded here)", async () => {
     const [routeExplain, checks] = await Promise.all([sbr("route", "-E", "from-config", "--explain"), sbr("environment", "checks")]);
     expect(routeExplain.stdout).toMatch(/PROVIDER\s+START\s+NETWORK\s+SETUP\s+REPOS\s+ENV\s+CHECKED\s+VERDICT/);
     expect(routeExplain.stdout).toMatch(/\nexedev\s+.*never\s+skip: /);
     expect(checks.stdout.trim()).toBe("no recorded checks (run sbr environment check <name>)");
-  });
+  }, 30_000);
 });
 
 describe("sbr environment, remote", () => {
@@ -194,5 +195,5 @@ describe("sbr environment, remote", () => {
     expect(ran.code, ran.stderr).toBe(0);
     expect(ran.stdout.trim()).toBe("ready");
     expect(ran.stderr).toMatch(/\[sbr\] shell sbr_\S+ \(environment py\)/);
-  });
+  }, 30_000);
 });

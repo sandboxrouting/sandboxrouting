@@ -489,7 +489,8 @@ describe.skipIf(!dockerUp)("checkpoints between real Docker containers", () => {
       await a.files.write(`/root/work/it's a "quoted" name.txt`, "spaces and quotes\n");
       await a.files.write("/root/work/blob.bin", randomBytes(100_000));
       const made = await a.commands.run(
-        "cd /root/work && mkdir empty && ln -s src/deep/main.py link && printf '#!/bin/sh\\n' > run.sh && chmod 755 run.sh && chown -R 1234:1234 .",
+        // An explicit mode: what `mkdir` gives depends on the daemon's umask (0000 on some hosts).
+        "cd /root/work && mkdir -m 755 empty && ln -s src/deep/main.py link && printf '#!/bin/sh\\n' > run.sh && chmod 755 run.sh && chown -R 1234:1234 .",
       );
       expect(made).toMatchObject({ exitCode: 0 });
       const archive = await captureWorkspace(a, pa);

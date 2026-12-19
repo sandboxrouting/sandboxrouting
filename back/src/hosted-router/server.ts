@@ -76,6 +76,8 @@ export interface HostedOptions {
   /** How the 1Password SDK is loaded; tests pass a fake. */
   onePasswordSdk?: OpSdkOptions["load"];
   now?: () => number;
+  /** How often a box's detached setup is polled while it comes up (AccountRouterDeps.bringUpPollMs). For tests. */
+  bringUpPollMs?: number;
   log?: (msg: string, err?: unknown) => void;
 }
 
@@ -156,6 +158,7 @@ export function accountRouterDeps(opts: HostedOptions): AccountRouterDeps {
     ...(opts.brokerUrl ? { brokerUrl: opts.brokerUrl } : {}),
     ...(opts.adapters ? { adapters: opts.adapters } : {}),
     ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.bringUpPollMs !== undefined ? { bringUpPollMs: opts.bringUpPollMs } : {}),
   };
 }
 

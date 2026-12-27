@@ -18,7 +18,7 @@ await sbx.kill();
 
 ## Providers
 
-108 providers are built in: 105 cloud providers plus your own hardware (openci, OpenSandbox,
+109 providers are built in: 106 cloud providers plus your own hardware (openci, OpenSandbox,
 local Docker). One of them, `runloop`, is [off by default](#off-by-default). Terms were checked
 on 2026-11-11 or 2026-11-12 against each provider's pricing page, which its adapter links, and
 those that had changed, or were added since, on 2026-11-21 (each adapter's `checked` date says
@@ -61,6 +61,7 @@ over HTTP. The big clouds (`cloudrun`, `gke-agent-sandbox`, `azure-sandboxes`, `
 | `upstash` | 5 CPU-hours | 10 concurrent, 2 vCPU / 4 GB | $0.05/vCPU-h (active CPU only), memory free: $0.10/h for 2 vCPU / 4 GB busy | container |
 | `cloudflare` | 375 vCPU-min + 25 GiB-h (≈ $0.68) with Workers Paid ($5/mo) | — | $0.072/vCPU-h (active CPU only) + $0.009/GiB-h; 2 vCPU comes with 8 GiB, ≈ $0.22/h busy | container |
 | `tensorlake` | one 1 vCPU / 1 GB sandbox, always free | 1 sandbox, 1 h (2 h once verified) | $0.07/vCPU-h (active CPU only, 20% minimum) + $0.015/GB-h | Firecracker |
+| `uno` | 50 cloud h / month (≈ $0.60; no card) + keyless 30 min guest sandbox | 10 concurrent Instant VMs, 30 min guest | $0.012/cloud-h over-pool (Compute 2.0 from $5/mo RoW, $10 Americas, + VAT) | Firecracker |
 | `fly` | $5 / month shared with `sprites` (counted as $2.50 each[^2]; card required) | 3 machines | ~$0.035/h (2 shared vCPU / 4 GB) | Firecracker |
 | `sprites` | $5 / month shared with `fly` (counted as $2.50 each[^2]; card required) | 3 Sprites | $0.0385/vCPU-h (active CPU only) + $0.021875/GB-h; idle Sprites are free | Firecracker |
 | `solari` | $3 / month | 1 sandbox, 1 h | $0.171/h (2 vCPU / 4 GB) | Cloud Hypervisor |
@@ -324,6 +325,7 @@ Notes:
 | `sprites` | `SPRITES_TOKEN` | REST api.sprites.dev/v1 (the SDK needs Node 24) |
 | `morph` | `MORPH_API_KEY` | REST cloud.morph.so/api (no SDK) |
 | `together` | `TOGETHER_API_KEY` | REST api.bartender.codesandbox.io/v1 + the sandbox agent (no SDK) |
+| `uno` | `UNO_API_KEY` (optional for keyless guest) | REST console.uno.place/api/v1 (no SDK) |
 | `depot` | `DEPOT_TOKEN` | Connect at api.depot.dev (no SDK) |
 | `namespace` | `NSC_TOKEN` | Connect at {us,eu}.compute.namespaceapis.com (no SDK) |
 | `lambda-microvm` | `LAMBDA_MICROVM_IMAGE` + AWS credentials | REST lambda.&lt;region&gt;.amazonaws.com, SigV4-signed (no SDK), plus execd (templates/aws-lambda-microvm) |

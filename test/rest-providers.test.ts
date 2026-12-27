@@ -10,6 +10,7 @@ import { boatProvider, boatType } from "../src/providers/boat.js";
 import { agent37Provider } from "../src/providers/agent37.js";
 import { exedevProvider, parseExeNdjson } from "../src/providers/exedev.js";
 import { thunderProvider, thunderSshArgs } from "../src/providers/thunder.js";
+import { unoProvider } from "../src/providers/uno.js";
 
 describe("quivvo", () => {
   it("runs the lifecycle against its OpenAPI shapes", async () => {
@@ -312,5 +313,77 @@ describe("thunder", () => {
     expect(args).toContain("CertificateFile=/k/k-cert.pub");
     expect(args).toContain("StrictHostKeyChecking=accept-new");
     expect(args.slice(-3)).toEqual(["2222", "sbx@h.example", `sh -c 'echo '\\''hi'\\'''`]);
+  });
+});
+
+describe("uno", () => {
+  it("runs the full lifecycle against Uno's OpenAPI sandbox endpoints (authenticated and guest)", async () => {
+    const files = new Map<string, Buffer>();
+    const { url, seen } = await mock((r) => {
+      if (r.method === "POST" && r.path === "/api/v1/sandboxes") {
+        return {
+          status: 201,
+          json: {
+            api_key: "unoapikey_guest",
+            guest: true,
+            sandbox: { id: 42, name: r.json().name, status: "running", egress_policy: "deny" },
+          },
+        };
+      }
+      if (r.headers.authorization !== "Bearer unoapikey_guest" && r.headers.authorization !== "Bearer unoapikey_test") {
+        return { status: 401, json: { error: "unauthorized" } };
+      }
+      if (r.method === "POST" && r.path === "/api/v1/sandboxes/42/exec") {
+        const x = fakeRun(r.json().cmd);
+        return { json: { stdout: x.stdout, stderr: x.stderr, exit_code: x.code } };
+      }
+      if (r.path === "/api/v1/sandboxes/42/files" && r.method === "PUT") {
+        files.set(r.query.get("path")!, r.body);
+        return { json: { ok: true } };
+      }
+      if (r.path === "/api/v1/sandboxes/42/files" && r.method === "GET") {
+        return { raw: files.get(r.query.get("path")!) ?? "" };
+      }
+      if (r.path === "/api/v1/sandboxes/42/files/list" && r.method === "GET") {
+        return { json: { count: files.size, files: [...files.keys()].map((path) => ({ path, is_dir: false })) } };
+      }
+      if (r.method === "DELETE" && r.path === "/api/v1/sandboxes/42") {
+        return { json: { deleted: true } };
+      }
+      return undefined;
+    });
+    const { router } = routerFor(unoProvider, { UNO_API_KEY: "unoapikey_test", UNO_API_URL: url });
+    await lifecycle(router, { files: true });
+    expect(seen).toContain("DELETE /api/v1/sandboxes/42");
+  });
+
+  it("supports keyless guest sandbox creation when called directly without UNO_API_KEY", async () => {
+    const { url, seen } = await mock((r) => {
+      if (r.method === "POST" && r.path === "/api/v1/sandboxes") {
+        expect(r.headers.authorization).toBeUndefined();
+        return {
+          status: 201,
+          json: {
+            api_key: "unoapikey_guest",
+            guest: true,
+            sandbox: { id: 77, name: r.json().name, status: "running", egress_policy: "deny" },
+          },
+        };
+      }
+      if (r.headers.authorization !== "Bearer unoapikey_guest") return { status: 401, json: {} };
+      if (r.method === "POST" && r.path === "/api/v1/sandboxes/77/exec") {
+        return { json: { stdout: "ok\n", stderr: "", exit_code: 0 } };
+      }
+      if (r.method === "DELETE" && r.path === "/api/v1/sandboxes/77") {
+        return { json: { deleted: true } };
+      }
+      return undefined;
+    });
+    const ctx = { env: { UNO_API_URL: url }, options: {} };
+    const created = await unoProvider.create({ cpu: 1, memoryMiB: 512, timeoutSec: 300, env: {}, metadata: {} }, ctx);
+    const out = await unoProvider.exec(created.providerSandboxId, "echo ok", {}, ctx);
+    expect(out.stdout).toBe("ok\n");
+    await unoProvider.kill(created.providerSandboxId, ctx);
+    expect(seen).toContain("DELETE /api/v1/sandboxes/77");
   });
 });

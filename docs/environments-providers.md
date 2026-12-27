@@ -1140,6 +1140,16 @@ Together Code Sandbox. Confidence: medium.
 - Private image pull: ? (the image builder pulls `FROM <image>`; private registries unverified). Default image `python:3.12-slim`: has bash, tar, gzip, python3; lacks curl, git.
 - network_policy covers inbound only ('Outbound rules are not supported yet'). The adapter neither sends spec.env at create nor replays it per exec, so create-time env is lost today (fix in phase 1).
 
+### uno
+
+Uno. Confidence: high.
+
+- Network: control `none` (keyless guest sandboxes enforce hypervisor `egress_policy=deny`; outbound internet requires an active paid plan).
+- Prepare: `none`.
+- Env at create: `create-body`. Root exec: unknown. Files API: yes. Detached: unknown (exec cap 600 s).
+- Private image pull: no (no customImage capability declared in adapter).
+- Verified live `POST /api/v1/sandboxes` 10/10 HTTP 201 on 2026-12-27 (`python3` present). Americas plans run on a server in the Netherlands with a clean US exit IP.
+
 ### upstash
 
 Upstash Box. Confidence: high.

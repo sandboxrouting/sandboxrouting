@@ -1954,7 +1954,7 @@
       "planRequirement": "org-tier network limits apply on top; per earlier research 'essential services' (package registries) stay reachable even under an allowlist, which would widen a `limited` policy",
       "brokeredSecretsResearch": {
         "category": "A",
-        "control": "v0 API: networkBlockAll on/off, networkAllowList (CIDR), domainAllowList (hostnames) — per docs mutually exclusive; v2 API: network_policy {block_all, allow_cidrs, allow_domains, outbound_proxy}",
+        "control": "v0 API: networkBlockAll on/off, networkAllowList (CIDR), domainAllowList (hostnames) \u2014 per docs mutually exclusive; v2 API: network_policy {block_all, allow_cidrs, allow_domains, outbound_proxy}",
         "granularity": "hostname and *. wildcard; IPv4/CIDR; no ports",
         "checked": "2026-12-04"
       }
@@ -8966,6 +8966,91 @@
     ],
     "checked": "2026-12-19",
     "notes": "network_policy covers inbound only ('Outbound rules are not supported yet'). The adapter neither sends spec.env at create nor replays it per exec, so create-time env is lost today (fix in phase 1)."
+  },
+  {
+    "id": "uno",
+    "name": "Uno",
+    "adapter": "src/providers/uno.ts",
+    "customImage": false,
+    "egress": {
+      "control": "none",
+      "match": [],
+      "singleHost": false,
+      "hostnames": false,
+      "hostPorts": null,
+      "maxEntries": null,
+      "wildcard": null,
+      "denylist": null,
+      "none": false,
+      "setAt": "none",
+      "liveUpdate": {
+        "supported": false,
+        "api": null
+      },
+      "dnsWithAllowlist": null,
+      "enforced": null,
+      "planRequirement": "outbound internet requires an active paid plan",
+      "brokeredSecretsResearch": {
+        "category": "C",
+        "control": "guest sandboxes enforce hypervisor egress_policy=deny; internet enabled on authenticated paid plans",
+        "granularity": "n/a",
+        "checked": "2026-12-27"
+      }
+    },
+    "envAtCreate": {
+      "supported": true,
+      "adapter": "create-body",
+      "limits": null
+    },
+    "prepare": {
+      "mechanism": "none",
+      "api": null,
+      "also": [],
+      "buildTime": null,
+      "startTime": null,
+      "expiry": null,
+      "storagePrice": null,
+      "limits": null,
+      "keepsMemory": null
+    },
+    "privateImagePull": {
+      "supported": false,
+      "how": "no customImage capability declared in adapter"
+    },
+    "rootExec": {
+      "supported": null,
+      "how": null,
+      "note": null
+    },
+    "detached": {
+      "result": "unknown",
+      "source": "not measured (sbr check --runner-host)",
+      "maxExecSec": 600
+    },
+    "defaultImageTools": {
+      "image": null,
+      "bash": null,
+      "curl": null,
+      "git": null,
+      "tar": null,
+      "gzip": null,
+      "python3": true,
+      "confidence": "medium",
+      "note": "python3 verified live via POST /api/v1/sandboxes on 2026-12-27"
+    },
+    "filesApi": {
+      "native": true,
+      "note": "PUT/GET /api/v1/sandboxes/{id}/files and GET /api/v1/sandboxes/{id}/files/list"
+    },
+    "confidence": "high",
+    "sources": [
+      "https://uno.place/",
+      "https://uno.place/pricing",
+      "https://console.uno.place/llms.txt",
+      "https://console.uno.place/api/v1/openapi.yaml"
+    ],
+    "checked": "2026-12-27",
+    "notes": "Keyless 30-min guest sandboxes (512 MB / 1 vCPU, egress_policy=deny) verified 10/10 HTTP 201 on 2026-12-27. Americas plans run on a server in the Netherlands with a clean US exit IP."
   },
   {
     "id": "upstash",

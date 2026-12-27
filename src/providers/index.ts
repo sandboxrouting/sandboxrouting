@@ -73,6 +73,7 @@ import { tencentProvider } from "./tencent.js";
 import { tensorlakeProvider } from "./tensorlake.js";
 import { thunderProvider } from "./thunder.js";
 import { togetherProvider } from "./together.js";
+import { unoProvider } from "./uno.js";
 import { upstashProvider } from "./upstash.js";
 import { vercelProvider } from "./vercel.js";
 import { zipboxProvider } from "./zipbox.js";
@@ -181,6 +182,7 @@ export function builtinProviders(): ProviderAdapter[] {
     spritesProvider,
     morphProvider,
     togetherProvider,
+    unoProvider,
     depotProvider,
     namespaceProvider,
     lambdaMicrovmProvider,
@@ -307,6 +309,7 @@ export {
   tensorlakeProvider,
   thunderProvider,
   togetherProvider,
+  unoProvider,
   upstashProvider,
   vercelProvider,
   zipboxProvider,

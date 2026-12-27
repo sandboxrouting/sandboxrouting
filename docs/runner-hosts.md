@@ -230,6 +230,7 @@ template with the runner in it, which the hub doesn't use today. Listed so the p
 | `tangle` (Tangle Sandbox) | container | none declared | not measured (`skip`: no customImage) |
 | `tencent` (Tencent Cloud Agent Sandbox) | microvm | none declared | not measured (`skip`: no customImage) |
 | `tensorlake` (Tensorlake) | microvm | free tier 3,600 s | not measured (`skip`: no customImage) |
+| `uno` (Uno) | microvm | 1,800 s; free tier 1,800 s | not measured (`skip`: no customImage) |
 | `upstash` (Upstash Box) | container | 259,200 s | not measured (`skip`: no customImage) |
 | `vers` (Vers) | vm | none declared | not measured (`skip`: no customImage) |
 | `voidrun` (VoidRun) | microvm | none declared | not measured (`skip`: no customImage) |

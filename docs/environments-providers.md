@@ -391,6 +391,15 @@ Cloudflare Sandbox. Confidence: medium.
 - Private image pull: ?.
 - We own the bridge Worker (templates/cloudflare-worker), so egress fields are ours to add; `none` already works via internet: false.
 
+### chronovm
+
+ChronoVM. Confidence: medium.
+
+- Network: control `none`; set at none; live update no; enforced unknown.
+- Prepare: `snapshot-from-box` (checkpoint max 300 s): POST /edge/v1/sandboxes/:id/checkpoint (memory included); later VMs boot from checkpoint.
+- Env at create: `create-body`. Root exec: ?. Files API: yes. Detached: unknown.
+- Private image pull: ?.
+
 ### cloudrun
 
 Google Cloud Run sandboxes. Confidence: medium.

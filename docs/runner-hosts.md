@@ -175,6 +175,7 @@ template with the runner in it, which the hub doesn't use today. Listed so the p
 | `boxcompute` (BoxCompute) | vm | none declared | not measured (`skip`: no customImage) |
 | `buddy` (Buddy Sandboxes) | vm | none declared | not measured (`skip`: no customImage) |
 | `cloudflare` (Cloudflare Sandbox) | container | none declared | not measured (`skip`: no customImage) |
+| `chronovm` (ChronoVM) | vm | 2,592,000 s | not measured (`skip`: no customImage) |
 | `cloudrun` (Google Cloud Run sandboxes) | gvisor | none declared | not measured (`skip`: no customImage) |
 | `createos` (CreateOS Sandbox) | microvm | none declared | not measured (`skip`: no customImage) |
 | `cyqle` (Cyqle) | unknown | free tier 3,600 s | not measured (`skip`: no customImage) |

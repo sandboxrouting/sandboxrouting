@@ -1654,6 +1654,84 @@
     "notes": "We own the bridge Worker (templates/cloudflare-worker), so egress fields are ours to add; `none` already works via internet: false."
   },
   {
+    "id": "chronovm",
+    "name": "ChronoVM",
+    "adapter": "src/providers/chronovm.ts",
+    "customImage": false,
+    "egress": {
+      "control": "none",
+      "match": [],
+      "singleHost": null,
+      "hostnames": false,
+      "hostPorts": null,
+      "maxEntries": null,
+      "wildcard": null,
+      "denylist": null,
+      "none": false,
+      "setAt": "none",
+      "liveUpdate": {
+        "supported": false,
+        "api": null
+      },
+      "dnsWithAllowlist": null,
+      "enforced": "unknown",
+      "planRequirement": null
+    },
+    "envAtCreate": {
+      "supported": true,
+      "adapter": "create-body",
+      "limits": null
+    },
+    "prepare": {
+      "mechanism": "snapshot-from-box",
+      "api": "POST /edge/v1/sandboxes/:id/checkpoint (memory included); later VMs boot from checkpoint",
+      "also": [],
+      "buildTime": null,
+      "startTime": null,
+      "expiry": null,
+      "storagePrice": null,
+      "limits": "checkpoint max 300 s",
+      "keepsMemory": true
+    },
+    "privateImagePull": {
+      "supported": null,
+      "how": null
+    },
+    "rootExec": {
+      "supported": null,
+      "how": null,
+      "note": null
+    },
+    "detached": {
+      "result": "unknown",
+      "source": "not measured (sbr check --runner-host)",
+      "maxExecSec": null
+    },
+    "defaultImageTools": {
+      "image": null,
+      "bash": null,
+      "curl": null,
+      "git": null,
+      "tar": null,
+      "gzip": null,
+      "python3": null,
+      "confidence": "low",
+      "note": "default image not checked"
+    },
+    "filesApi": {
+      "native": true,
+      "note": null
+    },
+    "confidence": "medium",
+    "sources": [
+      "https://www.npmjs.com/package/@computesdk/chronovm",
+      "https://chronovm.com/docs",
+      "https://chronovm.com/pricing"
+    ],
+    "checked": "2026-12-29",
+    "notes": null
+  },
+  {
     "id": "cloudrun",
     "name": "Google Cloud Run sandboxes",
     "adapter": "src/providers/cloudrun.ts",

@@ -16,6 +16,7 @@ import { briqProvider } from "./briq.js";
 import { buddyProvider } from "./buddy.js";
 import { cathedralProvider } from "./cathedral.js";
 import { celestoProvider } from "./celesto.js";
+import { chronovmProvider } from "./chronovm.js";
 import { cloudflareProvider } from "./cloudflare.js";
 import { cloudrunProvider } from "./cloudrun.js";
 import { createosProvider } from "./createos.js";
@@ -136,6 +137,7 @@ export function builtinProviders(): ProviderAdapter[] {
     // One-time credit.
     daytonaProvider,
     blaxelProvider,
+    chronovmProvider,
     e2bProvider,
     tenkiProvider,
     boxliteProvider,
@@ -252,6 +254,7 @@ export {
   celestoProvider,
   cloudflareProvider,
   cloudrunProvider,
+  chronovmProvider,
   createosProvider,
   daytonaProvider,
   dedalusProvider,

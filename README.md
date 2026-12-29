@@ -18,7 +18,7 @@ await sbx.kill();
 
 ## Providers
 
-108 providers are built in: 105 cloud providers plus your own hardware (openci, OpenSandbox,
+109 providers are built in: 106 cloud providers plus your own hardware (openci, OpenSandbox,
 local Docker). One of them, `runloop`, is [off by default](#off-by-default). Terms were checked
 on 2026-11-11 or 2026-11-12 against each provider's pricing page, which its adapter links, and
 those that had changed, or were added since, on 2026-11-21 (each adapter's `checked` date says

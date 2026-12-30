@@ -18,7 +18,7 @@ await sbx.kill();
 
 ## Providers
 
-108 providers are built in: 105 cloud providers plus your own hardware (openci, OpenSandbox,
+109 providers are built in: 106 cloud providers plus your own hardware (openci, OpenSandbox,
 local Docker). One of them, `runloop`, is [off by default](#off-by-default). Terms were checked
 on 2026-11-11 or 2026-11-12 against each provider's pricing page, which its adapter links, and
 those that had changed, or were added since, on 2026-11-21 (each adapter's `checked` date says
@@ -39,9 +39,12 @@ servers that speak it. None has been run against the real service yet. Nor has `
 `hyperbrowser`, `lightcone`, `offstage`, `islo`), written the same way from each provider's
 docs, OpenAPI spec or official SDK and checked against its pages that day.
 
-Some of those speak another provider's API or reach theirs indirectly. `novita`, `tencent` and
-`volcengine` speak E2B's API and share the `e2b` adapter's code; `nirvana` serves OpenSandbox's
-API and shares the `opensandbox` adapter's code. `chalk`, and `primeintellect`'s commands, speak
+`phron` (added 2026-12-27) is written from its docs, and was checked against the real service
+that day (create, exec, write, read, list, kill).
+
+Some of those speak another provider's API or reach theirs indirectly. `novita`, `tencent`,
+`volcengine` and `phron` speak E2B's API and share the `e2b` adapter's code; `nirvana` serves
+OpenSandbox's API and shares the `opensandbox` adapter's code. `chalk`, and `primeintellect`'s commands, speak
 the Connect protocol's JSON form to services whose SDKs speak gRPC; `tama` and
 `gke-agent-sandbox`'s commands speak gRPC-Web. `openreward` speaks a session API known only from
 its SDK, and `machine0` has no REST API: its adapter calls the tools of machine0's MCP server
@@ -167,6 +170,7 @@ over HTTP. The big clouds (`cloudrun`, `gke-agent-sandbox`, `azure-sandboxes`, `
 | `nirvana` | $0.048/h (2 vCPU / 4 GB) | you pay for the sandbox cluster's nodes, idle or not; needs a cluster made first | container (on per-customer VM nodes) |
 | `machine0` | $0.052/h (2 vCPU / 4 GB) | prepaid; bills while stopped too, so pause suspends (image storage only); 5 min per command; MCP API only | VM |
 | `lightcone` | $0.38/vCPU-h (active CPU only, 6.25% minimum) + $0.095/GiB-h | computer-use desktops; screenshots and clicks aren't exposed through the router | VM |
+| `phron` | $0.001/vCPU-h + $0.00095/GiB-h ($0.0058/h for 2 vCPU / 4 GiB), disk billed apart | Standard Sandbox rate. `template.phron` `computer` starts a Standard Devbox, a full Linux machine ($0.011/h for 2 vCPU / 4 GiB), and `computer@cpu=performance` a Performance Devbox on faster processors, Germany only ($0.0152/h); [Devbox prices](https://phron.net/pricing/devbox/). Estimates and recorded costs use the lower rate | standard |
 
 ### Your own hardware
 
@@ -367,6 +371,7 @@ Notes:
 | `railway` | `RAILWAY_TOKEN` (project token), or `RAILWAY_API_TOKEN` + `RAILWAY_ENVIRONMENT_ID` | GraphQL backboard.railway.com/graphql/v2 |
 | `agentbay` | `AGENTBAY_API_KEY` (`AGENTBAY_REGION`, `AGENTBAY_IMAGE_ID` optional) | REST (OpenAPI RPC) agentbay.&lt;region&gt;.aliyuncs.com |
 | `tencent` | `TENCENT_AGS_API_KEY`, `TENCENT_AGS_TOOL` (`TENCENT_AGS_REGION` optional) | E2B's API (the `e2b` adapter's code), at &lt;region&gt;.tencentags.com |
+| `phron` | `PHRON_API_KEY` (`PHRON_DOMAIN` or `PHRON_API_URL` to override) | E2B's API (the `e2b` adapter's code), at api.phronsandbox.com |
 | `workpaper` | `WORKPAPER_API_KEY` (from `workpaper keys create`) | REST api.workpaper.co/v1/computers |
 | `rayrun` | `RAYRUN_TOKEN` (console API token) | REST api.rayrunos.com/v1 |
 | `tama` | `TAMA_TOKEN` | gRPC-Web gateway.tama.computer (api.v1.ApiService), hand-encoded protobuf |

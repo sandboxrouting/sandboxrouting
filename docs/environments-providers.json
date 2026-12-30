@@ -6425,6 +6425,90 @@
     "notes": null
   },
   {
+    "id": "phron",
+    "name": "Phron Sandboxes",
+    "adapter": "src/providers/phron.ts",
+    "customImage": false,
+    "egress": {
+      "control": "unknown",
+      "match": [],
+      "singleHost": null,
+      "hostnames": false,
+      "hostPorts": null,
+      "maxEntries": null,
+      "wildcard": null,
+      "denylist": null,
+      "none": null,
+      "setAt": "unknown",
+      "liveUpdate": {
+        "supported": null,
+        "api": null
+      },
+      "dnsWithAllowlist": null,
+      "enforced": null,
+      "planRequirement": null,
+      "brokeredSecretsResearch": {
+        "category": "unknown",
+        "control": "not researched; the E2B-compatible create refuses most network options",
+        "granularity": "unknown",
+        "checked": "2026-12-28"
+      }
+    },
+    "envAtCreate": {
+      "supported": true,
+      "adapter": "create-body",
+      "limits": "64 KiB. Kept only in the sandbox's memory: lost on a restart from disk, and not carried into saved templates."
+    },
+    "prepare": {
+      "mechanism": "none",
+      "api": null,
+      "also": [],
+      "buildTime": null,
+      "startTime": null,
+      "expiry": null,
+      "storagePrice": null,
+      "limits": null,
+      "keepsMemory": null
+    },
+    "privateImagePull": {
+      "supported": false,
+      "how": "no customImage capability: starts from provider templates only"
+    },
+    "rootExec": {
+      "supported": null,
+      "how": null,
+      "note": null
+    },
+    "detached": {
+      "result": "unknown",
+      "source": "not measured (sbr check --runner-host)",
+      "maxExecSec": null
+    },
+    "defaultImageTools": {
+      "image": null,
+      "bash": null,
+      "curl": null,
+      "git": null,
+      "tar": null,
+      "gzip": null,
+      "python3": null,
+      "confidence": "low",
+      "note": "default image not checked"
+    },
+    "filesApi": {
+      "native": true,
+      "note": "E2B's envd /files and ListDir"
+    },
+    "confidence": "low",
+    "sources": [
+      "https://phron.net/docs/sandboxes/e2b/",
+      "https://phron.net/docs/sandboxes/quotas-and-limits/",
+      "https://phron.net/pricing/sandboxes/"
+    ],
+    "checked": "2026-12-28",
+    "notes": "Create refuses volume mounts and most network options. Phron has an egress policy in its own API, which this adapter does not use."
+  },
+  {
     "id": "pilldrops",
     "name": "PillDrops",
     "adapter": "src/providers/pilldrops.ts",

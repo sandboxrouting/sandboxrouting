@@ -1,5 +1,5 @@
 // One adapter for every service that speaks E2B's sandbox API: E2B itself, and the clouds
-// that host an E2B-compatible endpoint (Novita, Tencent Cloud Agent Sandbox, Volcengine AgentKit).
+// that host an E2B-compatible endpoint (Novita, Tencent Cloud Agent Sandbox, Volcengine AgentKit, Phron).
 // All of them take the same HTTP calls with their own key and endpoint; no SDK is needed. The
 // services differ in what they implement, so each says which optional calls it has.
 //
@@ -14,7 +14,7 @@
 
 import { connectStream, connectUnary } from "./connect-rpc.js";
 import { defineProvider, http, HttpError, httpJson } from "./util.js";
-import type { NativeSecret, ProviderAdapter, ProviderContext, ProviderInfo } from "../core/types.js";
+import type { NativeSecret, ProviderAdapter, ProviderContext, ProviderInfo, ResolvedSpec } from "../core/types.js";
 import type { CompiledNetwork } from "../core/environments/types.js";
 import { cidrs, hostNames } from "./egress.js";
 
@@ -39,6 +39,8 @@ export interface E2bCompatibleOptions {
    * reachable from the process that created it, and paused ones can't be resumed.
    */
   reconnect?: boolean;
+  /** More fields for the create body, such as the size where the service takes it there. */
+  createFields?(spec: ResolvedSpec): Record<string, unknown>;
   pause?: boolean;
   setTimeout?: boolean;
   ports?: boolean;
@@ -208,6 +210,7 @@ export function e2bCompatible(o: E2bCompatibleOptions): ProviderAdapter {
           templateID: spec.prepared?.ref ?? spec.nativeTemplate ?? o.template?.(ctx) ?? DEFAULT_TEMPLATE,
           metadata: spec.metadata,
           envVars: spec.env,
+          ...o.createFields?.(spec),
           timeout: Math.ceil(spec.timeoutSec),
           ...net,
         },

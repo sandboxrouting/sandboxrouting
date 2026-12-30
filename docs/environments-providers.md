@@ -1,7 +1,7 @@
 # Environments: what each provider supports
 
 Phase 0 research for [environments-plan.md](environments-plan.md), section 15, done 2026-12-19. One record per
-built-in adapter (108) is in [environments-providers.json](environments-providers.json); `test/environments-providers.test.ts`
+built-in adapter (109) is in [environments-providers.json](environments-providers.json); `test/environments-providers.test.ts`
 holds it to the adapter list and the field rules.
 
 **How sure this is.** The same limits as the brokered-secrets research
@@ -14,23 +14,23 @@ from SDK method names and docstrings, and is the least certain field outside tho
 live box: the runner-host audit has measured only Docker, so `detached` is `unknown` everywhere else.
 `null` in the JSON means unknown, never no.
 
-Confidence: 26 high, 67 medium, 15 low.
+Confidence: 26 high, 67 medium, 16 low.
 
 ## Summary
 
-Counts per facet, out of 108. **Native**: the provider does it. **Router**: the router can supply it (meaning per
+Counts per facet, out of 109. **Native**: the provider does it. **Router**: the router can supply it (meaning per
 row below). **Declared**: only by an operator's one-time template, account or VPC policy, which config must declare and
 `sbr environment check` must verify. **Dropped**: the provider could, but our adapter loses it today.
 
 | Facet | Native | Router | Declared | Dropped | No | n/a | Unknown |
 |---|---|---|---|---|---|---|---|
-| Network `limited` with hostnames | 62 | 5 | 9 | 0 | 27 | 0 | 5 |
-| Network `none` | 61 | 11 | 3 | 0 | 28 | 0 | 5 |
-| Live egress update (setup network, then runtime) | 50 | 18 | 0 | 0 | 35 | 0 | 5 |
-| Preparation | 27 | 27 | 0 | 0 | 16 | 0 | 38 |
-| Private image pull | 6 | 0 | 0 | 0 | 0 | 64 | 38 |
-| Root exec | 25 | 13 | 0 | 0 | 1 | 0 | 69 |
-| Env at create | 77 | 21 | 0 | 10 | 0 | 0 | 0 |
+| Network `limited` with hostnames | 62 | 5 | 9 | 0 | 27 | 0 | 6 |
+| Network `none` | 61 | 11 | 3 | 0 | 28 | 0 | 6 |
+| Live egress update (setup network, then runtime) | 50 | 18 | 0 | 0 | 35 | 0 | 6 |
+| Preparation | 27 | 27 | 0 | 0 | 17 | 0 | 38 |
+| Private image pull | 6 | 0 | 0 | 0 | 0 | 65 | 38 |
+| Root exec | 25 | 13 | 0 | 0 | 1 | 0 | 70 |
+| Env at create | 78 | 21 | 0 | 10 | 0 | 0 | 0 |
 
 What the columns mean per facet:
 
@@ -181,6 +181,7 @@ Dropped from the plan's candidates: `runloop` (off by default: the API host is g
 | [`openreward`](#openreward) | native | native | native | image | unknown | create-body | no | medium |
 | [`opensandbox`](#opensandbox) | native | native | native | image | unknown | create-body | yes | high |
 | [`orble`](#orble) | native | router | native | snapshot-from-box | native | env-file | yes | medium |
+| [`phron`](#phron) | unknown | unknown | unknown | no | unknown | create-body | yes | low |
 | [`pilldrops`](#pilldrops) | native | router | router | unknown | unknown | create-body | yes | medium |
 | [`platinum`](#platinum) | native | native | native | image | unknown | create-body | yes | high |
 | [`primeintellect`](#primeintellect) | native | router | native | image | unknown | create-body | yes | high |
@@ -879,6 +880,15 @@ Orble. Confidence: medium.
 - Network: control `allowlist`, matches host, wildcard, ip, cidr4, wildcard apex ? depth ?; set at after-create; deny-all ?; live update yes (PUT /v1/boxes/{box}/egress); enforced unknown. Pro plan.
 - Prepare: `snapshot-from-box`: forks and snapshots (rules carry over); API unverified.
 - Env at create: `env-file`. Root exec: yes via user-root (user: root or the sudo-capable agent user). Files API: yes. Detached: unknown (exec cap 600 s).
+- Private image pull: no (no customImage capability: starts from provider templates only).
+
+### phron
+
+Phron Sandboxes. Confidence: low.
+
+- Network: control `unknown` (the E2B-compatible create refuses most network options; Phron's own egress policy API is not used).
+- Prepare: `none`.
+- Env at create: `create-body` (up to 64 KiB; kept only in the sandbox's memory, so lost on a restart from disk and not carried into saved templates). Root exec: unknown. Files API: yes. Detached: unknown.
 - Private image pull: no (no customImage capability: starts from provider templates only).
 
 ### pilldrops

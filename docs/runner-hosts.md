@@ -209,6 +209,7 @@ template with the runner in it, which the hub doesn't use today. Listed so the p
 | `offstage` (offstage cloud) | container | 86,400 s | not measured (`skip`: no customImage; runs macOS) |
 | `openpond` (OpenPond Sandboxes) | unknown | none declared | not measured (`skip`: no customImage) |
 | `orble` (Orble) | vm | none declared | not measured (`skip`: no customImage) |
+| `phron` (Phron Sandboxes) | gvisor | 31,536,000 s | not measured (`skip`: no customImage) |
 | `pilldrops` (PillDrops) | container | 86,400 s; free tier 14,400 s | not measured (`skip`: no customImage) |
 | `prized` (Prized Sandboxes) | microvm | 604,800 s; free tier 3,600 s | not measured (`skip`: no customImage) |
 | `promigence` (Promigence) | unknown | 2,592,000 s; free tier 3,600 s | not measured (`skip`: no customImage) |

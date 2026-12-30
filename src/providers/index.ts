@@ -56,6 +56,7 @@ import { openciProvider } from "./openci.js";
 import { opensandboxProvider } from "./opensandbox.js";
 import { orbleProvider } from "./orble.js";
 import { prizedProvider } from "./prized.js";
+import { phronProvider } from "./phron.js";
 import { pilldropsProvider } from "./pilldrops.js";
 import { promigenceProvider } from "./promigence.js";
 import { quaveProvider } from "./quave.js";
@@ -222,6 +223,7 @@ export function builtinProviders(): ProviderAdapter[] {
     nirvanaProvider,
     machine0Provider,
     lightconeProvider,
+    phronProvider,
     // Your own hardware.
     openciProvider,
     opensandboxProvider,
@@ -290,6 +292,7 @@ export {
   opensandboxProvider,
   orbleProvider,
   prizedProvider,
+  phronProvider,
   pilldropsProvider,
   promigenceProvider,
   quaveProvider,

@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "com.sandboxrouting/sandboxrouting",
   "title": "sandboxrouting",
-  "description": "One MCP server for 108 cloud sandbox providers: free tiers first, failover, jobs that move boxes.",
+  "description": "One MCP server for 109 cloud sandbox providers: free tiers first, failover, jobs that move boxes.",
   "websiteUrl": "https://sandboxrouting.com",
   "repository": {
     "url": "https://github.com/sandboxrouting/sandboxrouting",
